@@ -264,11 +264,21 @@ bodies stand inside furniture footprints.
 4. Seated: hip Y from seat height, feet reach the floor or footrest (existing high-stool
    branch is the model).
 **Accept:**
-- [ ] Sole never below `groundY - 1 mm` in stand/walk/jog/sit over 600 simulated frames.
-- [ ] Standing on a rug raises the actor by the rug thickness (≤ 6 mm) and the shadow
-      follows.
-- [ ] Jest: synthetic scene with floor + rug + bed surface asserts the clamp.
-- [ ] Verify in browser (CH 119 bed area, CH 110 rug).
+- [x] Sole never below `groundY - 1 mm` in stand/walk/jog/sit over 600 simulated frames.
+      (jest: 600-frame `stepActors` sims with the scene's `groundAt` + vertex scan of
+      appendCharacter3D across idle/walk/jog/sit × 4 gait seeds — min sole vertex ≥ −1 mm.)
+- [x] Standing on a rug raises the actor by the rug thickness (≤ 6 mm) and the shadow
+      follows. (jest: 600 frames standing on the home rug → y = 0.005 ±1 mm; live: Estelle
+      planted on the CH 1 rug, Cinema.)
+- [x] Jest: synthetic scene with floor + rug + bed surface asserts the clamp.
+      (`G1: walkable surfaces and planted feet (D5)` — groundAt rug/bed/counter/seat/floor
+      unit tests + 600-frame rug/bed-crossing sims.)
+- [x] Verify in browser (CH 119 bed area, CH 110 rug). Both channels were out at real
+      OSM cloned venues at verification time (1:30 AM ET + I3 noon override), so the same
+      home builder was verified on CH 1 (Lola Payne, home) — Cinema: actor planted on the
+      Persian rug, actor's feet on the bed top (not through the mattress edge), resident
+      planted at the dresser; Close: soles flat on the floorboards. Cloned venues checked
+      too (CH 119 Einstein Bros, CH 199 Starbucks): actors on tile, nobody inside counters.
 
 ### G2 🟡 P0 — Station approach slots and furniture collision
 **Why:** D6. Workers overlap counters because behaviour places them at a point that the

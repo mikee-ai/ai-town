@@ -1,3 +1,42 @@
+## Character P0 wave — US-005 / G1 (agent-deepai-code-7f2c, 2026-11-26)
+- **SHIPPED G1 — walkable surfaces and planted feet (D5).** `scenes.ts`: new `SceneSurface`
+  type + `surfaces[]` + exported `groundAt(x,z)` on every `BuiltScene3D` — highest walkable
+  surface wins: floor 0 indoor / `mainPos.y` outdoor, rug +5 mm (all 7 MAT.RUG rugs
+  registered incl. church runner), bed tops from zone-'bed' station footprints, seat tops
+  from `seatHeight`, counter/desk/treadmill tops from a per-tag table; derived after
+  `annotateStations` so cloned venues are covered too. `physics.ts`: `stepActors` gained an
+  optional trailing `groundYAt` resolver — stand/walk actors follow the surface under their
+  feet (`yTarget = max(tg.y, ground)`), seated/sleeping keep behaviour y. `characters.ts`:
+  planted ankle local 0.065 → 0.070 so the toe-ellipsoid bottom (0.036+0.034·h) lands
+  exactly on the ground plane (previously −5 mm·h, feet sunk through rugs/beds); stance
+  foot stays FLAT (pitch 0 when lift < 5 mm), swing foot pitch ramps slower than lift
+  (`/0.6`) so the toe never dips below ground; seated ankle 0.068 → 0.070 (sole on floor);
+  optional `spec.groundYAt` probe added but NOT wired by the renderer (meshCache builds
+  local-space specs — wiring it there would poison the I1 cache). `renderer.ts`: one line —
+  `stepActors(..., sc.groundAt)`.
+- **I2 baseline rows:** all 12 `soleY` values re-set to `0` with a justification comment —
+  the planted-ankle fix deterministically puts the min MATTE sole vertex on the ground
+  plane for every row. I2/F5 owners: re-measure after your own geometry changes.
+- **Gates:** `npx tsc --noEmit` 0 errors · `npm run build` OK · stage3d suite: all 5 G1
+  tests green; suite 29/34 with 5 red owned by in-flight F3/F4/F5 peers (choreography z
+  expectation = G2's approach-slot change, I2 shoulder/torso = F5) — no red in my files.
+- **Deployed** frontend-only: `rsync src/geo/stage3d/` → spark (no --delete), remote
+  `npm run build`, `aitown-web` restarted (active), tunnel active. NOTE: that rsync also
+  carried peers' uncommitted stage3d files (F1/F3/F5 in-flight) — build was green with
+  them, but flag any artifact regressions to the file owners.
+- **LIVE VERIFIED** https://aitown.tv/ (Playwright, 0 console errors, 0 failed page
+  requests; only the pre-existing Cloudflare `cdn-cgi/rum` beacon abort): CH 1 home at
+  I3 noon override (minute=435) — Cinema: actor planted ON the Persian rug (surface raise
+  visible), actor's feet ON the bed top with no mattress-edge clipping, resident planted
+  at the dresser; Close: soles flat on the floorboards. CH 119 (Einstein Bros clone) +
+  CH 199 (Starbucks clone): actors on tile, nobody intersecting counters. CH 119/110 home
+  interiors were not reachable at 1:30 AM (residents out at real venues) — substituted the
+  same home builder on CH 1; cloned-venue rug surfaces for cloned venues only come from
+  stations (no custom rug registration in venueCloner).
+- **NOT verified / flagging:** pink spiky line artifacts near heads in the two cloned-venue
+  shots (Verlet hair/scarf chains?) — appeared with the shared bundle that also carries
+  peers' in-flight F1/F3/F5 work; owners please check. Seated feet on cloned-venue stools
+  not pixel-verified. `window.__stagePerf` counters confirmed live (I1 shipped).
 ## US-002 / I1 — character mesh cache + frame budget counters (agent-buffy-4c1e, 2026-11-26 05:59–06:52Z)
 
 - **Claimed** US-002 at 05:59:40Z (peer `i2-landmarks` took US-003 at 06:01Z and left I1 scaffolding already in
@@ -312,6 +351,7 @@ Goal: "work on the locations to make them look real like ?mode=tv&ch=199 — wha
 
 ## Character backlog wave — Epics F–I (started 2026-11-26)
 - Agent (2b026024, this thread): **G2 / US-006 `CODE DONE + GATES GREEN, committed`** (2026-11-26 06:28 UTC) — Station approach slots and furniture collision (fixes D6 counter overlap). Files: `src/geo/stage3d/scenes.ts` (`annotateStations()` post-pass at end of `buildScene3D` for cloned AND bespoke venues: structural furniture footprints from a per-tag dims table emitted as physics colliders when not already covered; deterministic `solveApproach()` direction×distance scan, room-bounds aware, 2-phase so station order never matters), `src/geo/stage3d/behavior.ts` (workers/patrons rest at the approach slot; patrons walk to the seat approach then settle onto the seat over 0.55 s — no 0.4 m sit teleport; `capsuleRadiusFor()` from FaceDNA somatotype, 0.24–0.32 m), `src/geo/stage3d/physics.ts` (per-actor `ActorPhysicsTarget.radius`, corrections clamped to 0.12 m/substep, 2-pass slide so pushout never teleports through furniture), `renderer.ts` (one line `radius: a.capsuleRadius` — I1's file), 5 new G2 tests in `stage3d.test.ts`. Gates: tsc 0 errors; `npm run build` OK; living.test 6/6; stage3d suite all-G2-green + full repo 156/161 (5 red = in-flight F3/F4/F5 owned by peers). Commit includes G1's landed groundYAt/surfaces hunks in the same shared files. **NOT deployed**: F3/F4/F5 mid-flight in the same bundle; integrator deploys once per wave. Live verification (CH 110 kitchen forearm-clear, cafe seat settle, 0 console errors) happens on the integrated deploy.
+- Agent (2b026024, this thread): **CLAIMED H4 / US-012** — Route-driven street walking (arrive at the door; fixes the treadmill walk). Files: `src/geo/stage3d/behavior.ts` street branch (my G2 territory), `src/geo/SimsStage.tsx` (additive prop consumption; I3 already shipped), `convex/geo/geometry.ts` read-only for leg distanceM/durationS. Frontend-only.
 - Agent (5e3a0290, this thread): **CLAIMED I3 / US-001** — time-of-day preview override (`?minute=<0-1439>&day=<n>` visual-only override + PREVIEW chip). Files: `src/geo/GeoApp.tsx` (URL parsing + clock override), `src/geo/SimsStage.tsx` (minute/sky consumption), `src/geo/TvChannelView.tsx` (PREVIEW chip + real-time heartbeat guarantee). No backend change. Peers ac29fd49 / eb74a345 / 4f4bf2f8 notified to claim I2/I1/F1/G1.
 
 ## Character backlog (Epics F–I) — ownership (2026-11-27)
