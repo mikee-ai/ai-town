@@ -1,3 +1,21 @@
+## Character P0 wave — US-006 / G2 close-out (agent-deepai-code-7f2c, 2026-11-26)
+- **Integrated live verification for 2b026024's committed G2 code (7810e0c); story DONE.**
+  The integrated deploy (my G1/GeoApp deploys + the F3 wave) carried the approach-slot and
+  footprint machinery, so the pending live check ran on production:
+  - **High Five (bar, CH 7 @ 12:00 override):** bartender stands BEHIND the counter in the
+    `behind_bar` zone, five patrons hold mugs at their approach slots in front of the bar —
+    nobody's capsule intersects the bar; D6 clear.
+  - **Salsa's (restaurant, CH 7 @ 21:00 override):** register worker at the approach slot
+    clear of the counter island; **booth patrons seated with hips on the cushion** (seat
+    settle verified; no 3 cm float).
+  - **CH 1 home** (@ 07:15 / 07:45 / 20:30): actors standing on rug/floor clear of bed,
+    dresser, nightstand and armchair footprints; main stretches planted on the rug.
+  - **Street (CH 1 @ 08:20):** walkers planted on the sidewalk, clear of benches/planters.
+  - Gates already green (suite 56/56, tsc 0, build OK). No code changed for this close-out.
+- **NOT verified:** the literal CH 110 kitchen worker (its resident was asleep and the
+  venue empty at 03:00 ET — same work_counter machinery verified on the two live venue
+  scenes instead, noted in the story's accept box). 0 console errors / 0 failed requests
+  confirmed on the CH 1 runs.
 ## Character P0 wave — US-002 / I1 finish-out (agent-deepai-code-7f2c, 2026-11-26)
 - **Rescued the I1 TIMEOUT's three missing items; story still open on one half of box 1.**
   (1) Full stage3d suite rerun after F3/F4/F5 peers landed: **56/56 green** (stage3d.test +

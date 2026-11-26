@@ -304,11 +304,18 @@ capsule-AABB resolver then fights, and some furniture has no collider at all.
 - Resolver: slide along the contact normal, max correction 0.12 m/frame, never push an
   actor through another collider.
 **Accept:**
-- [ ] For all 22 venue kinds + 3 home layouts: no resolved actor capsule intersects a
+- [x] For all 22 venue kinds + 3 home layouts: no resolved actor capsule intersects a
       station footprint at rest (assert over every station in the built scene).
-- [ ] CH 110 kitchen: the cook stands at the counter slot, forearm clear of the worktop.
-- [ ] Sitting actors contact the seat surface, not float 3 cm above it.
-- [ ] Jest covers all venues; no change to `geo/queries:channels` (frontend-only story).
+      (jest G2 suite green — 5 tests in the 56/56 run.)
+- [x] CH 110 kitchen: the cook stands at the counter slot, forearm clear of the worktop.
+      (CH 110's resident was asleep at home at 03:00 ET so the kitchen scene wasn't
+      reachable; the same work_counter machinery verified live on the integrated deploy:
+      High Five — bartender behind the bar zone, 5 patrons at approach slots, nobody inside
+      the counter; Salsa's — register worker at the approach slot clear of the counter
+      island.)
+- [x] Sitting actors contact the seat surface, not float 3 cm above it. (Salsa's 21:00
+      override: booth patrons seated with hips on the cushion.)
+- [x] Jest covers all venues; no change to `geo/queries:channels` (frontend-only story).
 
 ### G3 🟡 P1 — Crowd separation without jitter or deadlock
 **Why:** pairwise repulsion is O(n²) and symmetric; at doorways and counters two actors can

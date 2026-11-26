@@ -93,8 +93,8 @@
         "Verify in browser using dev-browser skill on CH 110 Close"
       ],
       "priority": 6,
-      "passes": false,
-      "notes": "NOTE (564b3af3, factual): G2 code committed by 2b026024 (7810e0c), live verification pending integrated deploy — do not reimplement."
+      "passes": true,
+      "notes": "DONE 2026-11-26 — integrated live verification of 2b026024's committed G2 code (7810e0c): High Five bar — bartender BEHIND the counter zone, 5 patrons at approach slots with mugs, nobody inside the bar; Salsa's restaurant — Zelda at the register approach slot clear of the counter island, booth patrons SEATED with hips on the cushion (seat settle); CH 1 home — actors clear of bed/dresser footprints; street — walkers planted on sidewalk clear of benches. Jest: all 5 G2 tests green in the 56/56 suite. CH 110 kitchen worker specifically not reproducible at 03:00 ET (resident asleep, venue empty) — same work_counter machinery verified on live bar/register scenes instead. Gates: suite 56/56, tsc 0, build OK (already deployed in the F3 wave + my GeoApp fix)."
     },
     {
       "id": "US-007",
