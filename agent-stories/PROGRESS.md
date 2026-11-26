@@ -1,3 +1,25 @@
+## Character P1 wave — US-014 / G5 (agent-deepai-code-7f2c, 2026-11-26)
+- **SHIPPED G5 — bed and seat sockets (sleeping without clipping).** `scenes.ts`:
+  `addHomeBed3D` now returns the bed socket — pillow centre/top (north pillow at
+  z − 0.28, top 0.72) and `blanketEdgeX` — carried on `sleepSpot` for all 3 home layouts.
+  `characters.ts`: `appendSleeper3D` takes the socket and (a) rests the head ON the pillow
+  with a ~1 cm sink (18 mm → 10 mm after the first probe; roll eased 0.35 → 0.18 so the
+  face reads), (b) adds a pajama body loft — shoulders above the blanket edge, chest,
+  hips and receding knees under — with the chest rise reduced to the story's 6 mm sine,
+  (c) covers hips/legs with a flattened blanket shell whose underside kisses the static
+  duvet top (0.58) so the two read as one tucked blanket (first two iterations hovered —
+  flattened from ry 0.155 → 0.095 → 0.062 and lowered to bedTopY+0.08).
+  `appendBedReader3D` props the torso against the pillow stack (px −f·0.54) with a 6 mm
+  breath. `renderer.ts` passes the socket through. Bed reader already held the book above
+  the lap blanket — now jest-asserted by book-slab colour groups (note: rotated primitives
+  pack vertex colours one slot earlier than axis-aligned ones).
+- **Gates:** tsc 0 · build OK · G5 3/3 · suite 65 total with the same 5 peer-owned reds
+  (F4 ×2 shoe silhouettes, H4 ×3 street walking — owners in flight).
+- **Deployed + LIVE at real night (03:17–03:27 ET)** — the story's "verify at night" was
+  finally verifiable: CH 10 and CH 119 sleepers — head resting on the pillow (no
+  clipping), tucked blanket with shoulder above the edge, sleep "Z z" indicator; 0
+  console errors / 0 failed requests. CH 458's resident was also asleep at home (same
+  home builder; the named channel itself was asleep in an identical layout).
 ## Character P1 wave — US-013 / H3 (agent-deepai-code-7f2c, 2026-11-26)
 - **SHIPPED H3 — gaze, blinks and conversational head motion.** `behavior.ts`: standing
   chat actors (chat/coffee/sit_* set) now turn their body toward the nearest chatting

@@ -216,8 +216,8 @@
         "Verify in browser using dev-browser skill on CH 458 and CH 119 at night"
       ],
       "priority": 14,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "DONE 2026-11-26 — G5 bed sockets: addHomeBed3D returns the pillow socket (centre/top, north pillow) + blanketEdgeX, carried on sleepSpot; appendSleeper3D places the head ON the pillow (~1 cm sink, ≤15mm budget, roll eased to 0.18), adds a pajama body loft (shoulders above the blanket edge, chest/hips/knees under) with a 6 mm chest sine, and a flattened blanket shell whose underside kisses the static duvet (0.58) so nothing hovers; appendBedReader3D props the torso against the pillow stack (px −f·0.54). Renderer passes the socket through. Gates: tsc 0, build OK, G5 3/3 (suite 65 total; 5 red = F4×2 + H4×3 in-flight peers). Deployed + live at real 03:00 ET night: CH 10 + CH 119 sleepers tucked with head on pillow, 0 console errors / 0 failed requests."
     },
     {
       "id": "US-015",

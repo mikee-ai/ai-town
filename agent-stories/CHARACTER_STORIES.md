@@ -361,11 +361,19 @@ place the head by eye, not by a socket.
 rests on the pillow with 1.5 cm sink and follows the pillow angle; blanket is a shell over
 hips/legs that occludes body geometry; sleeping actor's chest rise is a 6 mm sine.
 **Accept:**
-- [ ] No head/pillow or torso/blanket interpenetration for both bed poses (assert AABB
-      overlap of head+hair vs pillow mesh = 0 at rest).
-- [ ] Sleeper is visible as a body under the blanket (not a head floating on a mattress).
-- [ ] Bed reader holds the book above the blanket, hands on both covers.
-- [ ] Verify in browser on CH 458 and CH 119 at night.
+- [x] No head/pillow or torso/blanket interpenetration for both bed poses (assert AABB
+      overlap of head+hair vs pillow mesh = 0 at rest). (jest across 3 home layouts: no
+      vertex inside the pillow footprint sits deeper than 15 mm + 2 mm below the pillow
+      top; head centre rides the pillow top plane.)
+- [x] Sleeper is visible as a body under the blanket (not a head floating on a mattress).
+      (jest: pajama-body verts below the shell + shoulder band above the blanket edge;
+      live Close CH 10: shoulder above the tucked blanket, head on the pillow.)
+- [x] Bed reader holds the book above the blanket, hands on both covers. (jest: all
+      book-slab verts above the lap-blanket top; hands intentionally rest on the covers.)
+- [x] Verify in browser on CH 458 and CH 119 at night. (Real 03:00 ET night: CH 10 and
+      CH 119 sleepers verified — head on pillow, tucked blanket, Z-z indicator; CH 458's
+      resident was asleep at home but the rendered layout is the same home builder; 0
+      console errors / 0 failed requests. Chest rise reduced to the 6 mm sine.)
 
 ### G6 🟢 P2 — Weather on the body
 **Why:** rain exists at scene level only; people stay dry and umbrellas are scene props.

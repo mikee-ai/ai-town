@@ -115,7 +115,16 @@ export type BuiltScene3D = {
   emitters: EmitterAnchor[];
   mainPos: Vec3;
   mainYaw: number;
-  sleepSpot?: { x: number; bedTopY: number; z: number; facingX: 1 | -1 };
+  sleepSpot?: {
+    x: number;
+    bedTopY: number;
+    z: number;
+    facingX: 1 | -1;
+    /** G5: bed socket — the pillow the sleeper's head rests on (centre + top plane). */
+    pillow: { x: number; y: number; z: number; topY: number };
+    /** G5: bed axis coordinate where the blanket edge falls (shoulders stay above it). */
+    blanketEdgeX: number;
+  };
   npcSlots: { pos: Vec3; yaw: number }[];
   stations: SceneStation[];
   colliders: BoxCollider2D[];
@@ -481,7 +490,7 @@ function addHomeBed3D(
   z: number,
   facingX: 1 | -1, // headboard at x - facingX * 0.92
   duvetHex: string,
-): { bedTopY: number } {
+): { bedTopY: number; pillow: { x: number; y: number; z: number; topY: number }; blanketEdgeX: number } {
   const bedW = 1.92;
   const bedD = 1.24;
   const wood = { color: '#4f3723', mat: MAT.WOOD_DARK, roughness: 0.44 };
@@ -523,7 +532,12 @@ function addHomeBed3D(
   mb.addEllipsoid(pX, 0.61, z - 0.28, 0.22, 0.11, 0.28, 12, 8, { color: '#f4f0e8', mat: MAT.FABRIC, roughness: 0.88 });
   mb.addEllipsoid(pX, 0.61, z + 0.28, 0.22, 0.11, 0.28, 12, 8, { color: '#f4f0e8', mat: MAT.FABRIC, roughness: 0.88 });
   mb.addCylinder(pX + facingX * 0.18, 0.61, z, 0.068, 0.068, 0.44, 12, { color: duvetHex, mat: MAT.FABRIC, roughness: 0.84 }, [Math.PI * 0.5, 0, 0]);
-  return { bedTopY: 0.55 };
+  return {
+    bedTopY: 0.55,
+    // G5 bed socket: the north pillow (z − 0.28) — mattress top 0.55, pillow top 0.61+0.11.
+    pillow: { x: x - facingX * 0.68, y: 0.61, z: z - 0.28, topY: 0.72 },
+    blanketEdgeX: x + facingX * 0.02,
+  };
 }
 
 function addNightstandLamp(
@@ -1161,7 +1175,9 @@ export function buildScene3D(opts: {
   let scrollTileWidth: number | undefined;
   let mainPos: Vec3 = [0.2, 0, 0.45];
   let mainYaw = 0.18;
-  let sleepSpot: { x: number; bedTopY: number; z: number; facingX: 1 | -1 } | undefined;
+  let sleepSpot:
+    | { x: number; bedTopY: number; z: number; facingX: 1 | -1; pillow: { x: number; y: number; z: number; topY: number }; blanketEdgeX: number }
+    | undefined;
   let signIsNeon = kind === 'bar';
   let signAccent = kind === 'bar' ? '#ff6ec7' : '#d8ff3e';
   let fogDensity = isOutdoor ? 0.020 : 0.020;
@@ -1299,9 +1315,9 @@ export function buildScene3D(opts: {
         mb.addEllipsoid(-1.14, 0.64, -2.06, 0.17, 0.18, 0.11, 10, 8, { color: '#d89b48', mat: MAT.FABRIC, roughness: 0.86 }, [0.15, 0.35, -0.18]);
         mb.addEllipsoid(0.34, 0.64, -2.06, 0.17, 0.18, 0.11, 10, 8, { color: '#c45b48', mat: MAT.FABRIC, roughness: 0.86 }, [0.15, -0.35, 0.18]);
         // Bed on right
-        const { bedTopY } = addHomeBed3D(mb, 3.05, -1.35, -1, '#5a4a68');
+        const { bedTopY, pillow, blanketEdgeX } = addHomeBed3D(mb, 3.05, -1.35, -1, '#5a4a68');
         addNightstandLamp(mb, vb, lights, 1.72, -1.78, warmLights);
-        sleepSpot = { x: 3.05, bedTopY, z: -1.35, facingX: -1 };
+        sleepSpot = { x: 3.05, bedTopY, z: -1.35, facingX: -1, pillow, blanketEdgeX };
         mainPos = [-0.25, 0, 0.48];
         npcSlots = [{ pos: [-2.05, 0, 0.35], yaw: 0.5 }, { pos: [1.45, 0, 0.75], yaw: -0.45 }];
         walkLaneZ = 0.48;
@@ -1319,9 +1335,9 @@ export function buildScene3D(opts: {
       } else if (homeLayout === 2) {
         // Layout C: Cottage Study (Bookshelf left, Bed center-left, Armchair + Floor lamp right)
         addBookshelf(mb, -4.35, -2.42, 1.55, 2.55, 4, opts.residentIdx + 3);
-        const { bedTopY } = addHomeBed3D(mb, -2.10, -1.45, 1, '#4a6852');
+        const { bedTopY, pillow, blanketEdgeX } = addHomeBed3D(mb, -2.10, -1.45, 1, '#4a6852');
         addNightstandLamp(mb, vb, lights, -0.76, -1.85, warmLights);
-        sleepSpot = { x: -2.10, bedTopY, z: -1.45, facingX: 1 };
+        sleepSpot = { x: -2.10, bedTopY, z: -1.45, facingX: 1, pillow, blanketEdgeX };
         // Potted windowsill herb plant near center-right
         addPottedPlant(mb, 0.65, 0, -2.35, 0.78, opts.residentIdx + 5);
         // Plush cognac armchair + lumbar accent pillow
@@ -1362,9 +1378,9 @@ export function buildScene3D(opts: {
         ];
       } else {
         // Layout A: Bedroom (Bed left, Nightstand + lamp, Dresser + Mirror + Armchair right)
-        const { bedTopY } = addHomeBed3D(mb, -3.25, -1.42, 1, '#3b506b');
+        const { bedTopY, pillow, blanketEdgeX } = addHomeBed3D(mb, -3.25, -1.42, 1, '#3b506b');
         addNightstandLamp(mb, vb, lights, -1.85, -1.82, warmLights);
-        sleepSpot = { x: -3.25, bedTopY, z: -1.42, facingX: 1 };
+        sleepSpot = { x: -3.25, bedTopY, z: -1.42, facingX: 1, pillow, blanketEdgeX };
         // Right wooden dresser with paneled drawers, brass pulls & real silvered glass vanity mirror!
         mb.addBeveledBox(2.55, 0.46, -2.42, 1.65, 0.92, 0.62, 0.025, { color: '#563e2a', mat: MAT.WOOD_DARK, roughness: 0.44 });
         for (const dy of [0.24, 0.50, 0.74]) {

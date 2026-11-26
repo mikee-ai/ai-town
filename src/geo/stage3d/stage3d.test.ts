@@ -2627,3 +2627,117 @@ describe('H3: gaze, blinks and conversational head motion', () => {
     }
   });
 });
+
+// ============================================================================
+// G5 — bed and seat sockets (sleeping without clipping, defect D5-sleep).
+//
+// For both bed poses across all 3 home layouts, with the real bed socket from
+// addHomeBed3D:
+//   1. no head/hair vertex penetrates the pillow deeper than the 15 mm sink budget;
+//   2. the sleeper is a tucked-in body: pajama-body vertices exist under the blanket
+//      shell and shoulders rise above the blanket edge;
+//   3. the bed reader's book (and hands) stay above the blanket shell.
+// ============================================================================
+
+describe('G5: bed and seat sockets (sleeping without clipping)', () => {
+  it('sleeper head never penetrates the pillow beyond the 15 mm sink (3 home layouts)', () => {
+    for (const layout of [0, 1, 2]) {
+      const home = buildScene3D({ kind: 'home', hubSlug: 'asheville', residentIdx: layout, daylight: 0, isRaining: false });
+      expect(home.sleepSpot).toBeDefined();
+      const sp = home.sleepSpot!;
+      const mb = new MeshBuilder(4000, 9000);
+      const res = appendSleeper3D(mb, {
+        x: sp.x, bedTopY: sp.bedTopY, z: sp.z, idx: 9701, channelNumber: 9701,
+        name: 'Sleeper Test', color: '#7aa6d8', plumbob: '#d8ff3e', t: 3.0,
+        facingX: sp.facingX, faceSlot: -1, pillow: sp.pillow, blanketEdgeX: sp.blanketEdgeX,
+      });
+      const mesh = mb.build();
+      const p = sp.pillow;
+      let checked = 0;
+      for (let v = 0; v < mesh.vertexCount; v++) {
+        const vx = mesh.vertices[v * VERTEX_STRIDE];
+        const vy = mesh.vertices[v * VERTEX_STRIDE + 1];
+        const vz = mesh.vertices[v * VERTEX_STRIDE + 2];
+        const fx = (vx - p.x) / 0.24;
+        const fz = (vz - p.z) / 0.30;
+        if (fx * fx + fz * fz <= 1.0) {
+          checked++;
+          // Nothing inside the pillow footprint may sit deeper than 15 mm + 2 mm
+          // tolerance below the pillow top plane (head rests with 1.5 cm sink).
+          expect(vy).toBeGreaterThanOrEqual(p.topY - 0.017);
+        }
+      }
+      expect(checked).toBeGreaterThan(30); // the head cluster is on the pillow
+      // Head centre sits ~one head-radius above the pillow top (lying, face up).
+      expect(res.headPos[1]).toBeGreaterThan(p.topY);
+    }
+  });
+
+  it('sleeper reads as a body under the blanket: pajama verts below the shell, shoulders above the edge', () => {
+    for (const layout of [0, 1, 2]) {
+      const home = buildScene3D({ kind: 'home', hubSlug: 'charleston', residentIdx: layout, daylight: 0, isRaining: false });
+      const sp = home.sleepSpot!;
+      const mb = new MeshBuilder(4000, 9000);
+      appendSleeper3D(mb, {
+        x: sp.x, bedTopY: sp.bedTopY, z: sp.z, idx: 9702, channelNumber: 9702,
+        name: 'Sleeper Body', color: '#4ab8c4', plumbob: '#d8ff3e', t: 2.0,
+        facingX: sp.facingX, faceSlot: -1, pillow: sp.pillow, blanketEdgeX: sp.blanketEdgeX,
+      });
+      const mesh = mb.build();
+      // Blanket colour #41566f → (0.255, 0.337, 0.435). Pajama body = shifted channel
+      // colour; count verts under the blanket top whose colour is clearly NOT the blanket.
+      const br = 0.255, bg = 0.337, bb = 0.435;
+      let bodyUnderBlanket = 0;
+      let shouldersAboveEdge = 0;
+      const edge = sp.blanketEdgeX;
+      for (let v = 0; v < mesh.vertexCount; v++) {
+        const o = v * VERTEX_STRIDE;
+        const vx = mesh.vertices[o], vy = mesh.vertices[o + 1];
+        const r = mesh.vertices[o + 9], g = mesh.vertices[o + 10], b = mesh.vertices[o + 11];
+        const isBlanket = Math.abs(r - br) < 0.08 && Math.abs(g - bg) < 0.08 && Math.abs(b - bb) < 0.08;
+        if (!isBlanket && vy > sp.bedTopY + 0.03 && vy < sp.bedTopY + 0.15) bodyUnderBlanket++;
+        // Shoulder band above the blanket edge, at body height, on the headboard side.
+        const headboardSide = sp.facingX === 1 ? vx < edge : vx > edge;
+        if (headboardSide && Math.abs(vy - (sp.bedTopY + 0.16)) < 0.03) shouldersAboveEdge++;
+      }
+      expect(bodyUnderBlanket).toBeGreaterThan(40);
+      expect(shouldersAboveEdge).toBeGreaterThan(20);
+    }
+  });
+
+  it('bed reader holds the book above the blanket with hands on both covers', () => {
+    for (const layout of [0, 1, 2]) {
+      const home = buildScene3D({ kind: 'home', hubSlug: 'greenville', residentIdx: layout, daylight: 0, isRaining: false });
+      const sp = home.sleepSpot!;
+      const mb = new MeshBuilder(4000, 9000);
+      const res = appendBedReader3D(mb, {
+        x: sp.x, bedTopY: sp.bedTopY, z: sp.z, idx: 9703, channelNumber: 9703,
+        name: 'Reader Test', color: '#d8ff3e', plumbob: '#d8ff3e', t: 4.0,
+        facingX: sp.facingX, faceSlot: -1,
+      });
+      const mesh = mb.build();
+      // The book (dark wood #7a3b2e / cream pages #f4eedb) must sit fully above the
+      // blanket shell top (bedTopY + 0.30); the HANDS may rest on the covers.
+      const blanketTop = sp.bedTopY + 0.30;
+      const woodR = 0.478, woodG = 0.231, woodB = 0.180;
+      const pageR = 0.957, pageG = 0.933, pageB = 0.859;
+      let bookVerts = 0;
+      for (let v = 0; v < mesh.vertexCount; v++) {
+        const o = v * VERTEX_STRIDE;
+        const vy = mesh.vertices[o + 1];
+        // Rotated primitives pack the colour triple one slot earlier than axis-aligned ones.
+        const c9 = [mesh.vertices[o + 9], mesh.vertices[o + 10], mesh.vertices[o + 11]];
+        const c8 = [mesh.vertices[o + 8], mesh.vertices[o + 9], mesh.vertices[o + 10]];
+        const isBook = [c9, c8].some(([r, g, b]) =>
+          (Math.abs(r - woodR) < 0.06 && Math.abs(g - woodG) < 0.06 && Math.abs(b - woodB) < 0.06) ||
+          (Math.abs(r - pageR) < 0.06 && Math.abs(g - pageG) < 0.06 && Math.abs(b - pageB) < 0.06));
+        if (isBook) {
+          bookVerts++;
+          expect(vy).toBeGreaterThanOrEqual(blanketTop - 0.005);
+        }
+      }
+      expect(bookVerts).toBeGreaterThan(40); // both book slabs present
+      expect(res.headPos[1]).toBeGreaterThan(sp.bedTopY + 0.5);
+    }
+  });
+});

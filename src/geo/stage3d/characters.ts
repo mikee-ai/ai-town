@@ -1526,10 +1526,12 @@ export function appendBedReader3D(
   });
   const f = opts.facingX;
   const yaw = f === 1 ? Math.PI * 0.5 : -Math.PI * 0.5;
-  const px = opts.x - f * 0.44;
+  // G5: prop the reader back against the pillow stack (pillow centre x − f·0.68, rx 0.22
+  // reaches x − f·0.46 — the torso leans on its footboard face).
+  const px = opts.x - f * 0.54;
   const py = opts.bedTopY + 0.06;
   const pz = opts.z;
-  const breath = Math.sin(opts.t * 1.7 + opts.idx) * 0.010;
+  const breath = Math.sin(opts.t * 1.7 + opts.idx) * 0.006;
 
   const skinMat: MatSpec = { color: dna.skinHex, mat: MAT.CHARACTER, roughness: 0.47, metallic: dna.melanin };
   const pjMat: MatSpec = { color: shiftHue(opts.color || '#5b7088', 15, 0.36, 0.68), mat: MAT.FABRIC, roughness: 0.85 };
@@ -1614,6 +1616,9 @@ export function appendSleeper3D(
     t: number;
     facingX: 1 | -1;
     faceSlot?: number;
+    /** G5: bed socket from the built scene (falls back to the historical by-eye layout). */
+    pillow?: { x: number; y: number; z: number; topY: number };
+    blanketEdgeX?: number;
   },
 ): { headPos: Vec3 } {
   const dna = resolveCharacterDna({
@@ -1621,17 +1626,28 @@ export function appendSleeper3D(
     idx: opts.idx,
     name: opts.name,
   });
-  const breath = Math.sin(opts.t * 1.8) * 0.020;
-  const hx = opts.x - opts.facingX * 0.42;
-  const hy = opts.bedTopY + 0.14;
-  const hz = opts.z;
+  // G5 bed socket: head rests ON the pillow with a 1.5 cm sink and follows the pillow
+  // plane (flat → slight face-up pitch); the chest rise is a 6 mm sine. A pajama body
+  // loft sits under the blanket shell so the sleeper reads as a tucked-in body, not a
+  // head floating on a mattress.
+  const breath = Math.sin(opts.t * 1.8) * 0.006;
+  const f = opts.facingX;
+  const pillow = opts.pillow ?? {
+    x: opts.x - f * 0.68,
+    y: opts.bedTopY + 0.06,
+    z: opts.z - 0.28,
+    topY: opts.bedTopY + 0.17,
+  };
+  const hx = pillow.x + f * 0.10;
+  const hy = pillow.topY + 0.096; // head half-height (~0.105) − ~1 cm pillow sink (≤ 15 mm budget)
+  const hz = pillow.z;
 
   appendBiometricHead3D(mb, {
     dna,
     headCenter: [hx, hy, hz],
     yaw: opts.facingX === 1 ? Math.PI * 0.5 : -Math.PI * 0.5,
     pitch: -0.32,
-    roll: 0.35,
+    roll: 0.18,
     scale: 0.96,
     faceLayer: opts.faceSlot ?? -1,
     blink: 1.0, // Eyes peacefully closed!
@@ -1641,7 +1657,28 @@ export function appendSleeper3D(
     smile: 0.1,
   });
 
-  mb.addEllipsoid(opts.x + opts.facingX * 0.22, opts.bedTopY + 0.14 + breath, hz, 0.56, 0.18 + breath * 0.7, 0.35, 14, 10, {
+  // G5: tucked-in pajama body under the blanket — shoulders (above the blanket edge),
+  // chest, hips and receding legs, so the silhouette reads as a sleeping person.
+  const edgeX = opts.blanketEdgeX ?? opts.x + f * 0.02;
+  const shoulderX = edgeX - f * 0.26;
+  const bodyX = edgeX - f * 0.04;
+  const hipX = edgeX + f * 0.22;
+  const kneeX = edgeX + f * 0.52;
+  const bodyMat: MatSpec = { color: shiftHue(opts.color || '#5b7088', 15, 0.36, 0.68), mat: MAT.FABRIC, roughness: 0.85 };
+  mb.addSuperellipsoidLoft(
+    [
+      { c: [shoulderX, opts.bedTopY + 0.14, hz], rx: 0.155, rz: 0.115, yaw: Math.PI * 0.5 },
+      { c: [bodyX, opts.bedTopY + 0.11 + breath, hz], rx: 0.150, rz: 0.118, yaw: Math.PI * 0.5 },
+      { c: [hipX, opts.bedTopY + 0.085, hz], rx: 0.140, rz: 0.115, yaw: Math.PI * 0.5 },
+      { c: [kneeX, opts.bedTopY + 0.065, hz], rx: 0.115, rz: 0.100, yaw: Math.PI * 0.5 },
+    ],
+    12,
+    bodyMat,
+  );
+
+  // G5: blanket shell over the hips/legs — occludes the body geometry from the chest down;
+  // its underside kisses the static duvet top (0.58) so the two read as one tucked blanket.
+  mb.addEllipsoid(hipX + f * 0.16, opts.bedTopY + 0.08, hz, 0.60, 0.062, 0.33, 14, 10, {
     color: hexToRgb('#41566f'),
     mat: MAT.FABRIC,
     roughness: 0.88,

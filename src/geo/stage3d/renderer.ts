@@ -1120,6 +1120,8 @@ export class Stage3DRenderer {
           t: input.t,
           facingX: sc.sleepSpot.facingX,
           faceSlot: i < 12 ? this.assignFaceSlot(i, ch.channelNumber) : -1,
+          pillow: sc.sleepSpot.pillow,
+          blanketEdgeX: sc.sleepSpot.blanketEdgeX,
         });
         const pr = projectPoint3D(headPos, viewProj, this.lastCssW, this.lastCssH);
         if (pr.visible) {
