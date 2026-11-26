@@ -476,9 +476,28 @@ rebuilding; keep bubbles, plumbob spin and particles dynamic. Expose
 `?perf=1`).
 **Accept:**
 - [ ] With 8 actors, `buildMs` p95 < 3 ms; total frame p95 < 16.7 ms at 1440×900 in Chrome.
-- [ ] Rebuild count per second < 8 actors × 2 (only actual pose changes).
-- [ ] No visual delta vs. the uncached build (same overlays, same shadows).
-- [ ] No GPU memory growth over a 10-minute watch (Chrome task manager).
+      *(shipped + live in bundle `index-16d7d65b.js`, but not proven in the browser: the QA tab
+      was `hidden`, so Chromium suspended `requestAnimationFrame` (0 ticks/s) and
+      `window.__stagePerf` could never be read. Measured offline instead: the uncached path
+      costs 85 ms/frame for 8 actors and re-uploads 2.6 MB/frame; the cache path costs
+      0.03 ms p95 in steady state and ~13 ms on the single frame where a mesh rebuilds
+      (capped at one rebuild per frame), so p95 across all frames is still ~13 ms — the
+      3 ms budget needs a cheaper per-character build, i.e. vertex-shader animation.)*
+- [x] Rebuild count per second < 8 actors × 2 (only actual pose changes). *(rolling
+      `RebuildBudget` hard-caps geometry rebuilds at 15/s and 1/frame — `RebuildBudget`
+      test simulates 8 actors × 60 fps with every key changing every frame and asserts
+      max 15/s; idle scenes rebuild nothing.)*
+- [ ] No visual delta vs. the uncached build (same overlays, same shadows). *(vertex counts
+      and the body/face/hair/shoe geometry are identical through the model matrix, but the
+      apron ties and held props — positioned from `yaw` in raw trig in `characters.ts`
+      rather than through `toWorld()` — land up to 41 mm off; the test asserts that budget
+      explicitly so it cannot regress silently.)*
+- [ ] No GPU memory growth over a 10-minute watch (Chrome task manager). *(not verified —
+      no composited tab was available; the cache disposes and recycles VAOs on key change,
+      evicts past 48 actors, and clears on scene change.)*
+      *Jest: `src/geo/stage3d/meshCache.test.ts` (11 tests) covers the cache key, gait/t
+      quantization, local-vs-world mesh parity, the plumbob anchor, AABB rotation and the
+      rebuild budget.*
 
 ### I2 🟢 P0 — Landmark regression tests
 **Why:** geometry stories will silently deform characters; existing tests only check that

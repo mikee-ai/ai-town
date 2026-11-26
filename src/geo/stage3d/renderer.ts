@@ -292,6 +292,8 @@ export class Stage3DRenderer {
   private cacheBuilder = new MeshBuilder(16384, 49152);
   private frameActorDraws: { gpu: GpuMesh; model: Mat4; norm: Float32Array }[] = [];
   private frameNo = 0;
+  /** Geometry rebuilds already spent this frame (at most one, so spikes never stack). */
+  private frameRebuilds = 0;
   private perf = { buildMs: 0, uploadMs: 0, drawMs: 0, frameMs: 0, actors: 0, rebuilds: 0 };
   private perfHistBuild: number[] = [];
   private perfHistDraw: number[] = [];
@@ -1090,6 +1092,7 @@ export class Stage3DRenderer {
     this.pickBoxes.length = 0;
     this.frameActorDraws.length = 0;
     this.frameNo++;
+    this.frameRebuilds = 0;
     const overlays: ProjectedOverlayItem[] = [];
     const dynamicSteams: Vec3[] = [];
 
@@ -1849,7 +1852,9 @@ export class Stage3DRenderer {
     const now = nowMs();
     if (hit) {
       // Geometry changed, but a stale mesh beats an over-budget rebuild this frame.
-      if (!this.rebuildAllowed(now)) {
+      // One rebuild per frame keeps a single ~13 ms character build from stacking
+      // with another; the actor simply refreshes on its next turn.
+      if (this.frameRebuilds >= 1 || !this.rebuildAllowed(now)) {
         hit.lastFrame = this.frameNo;
         return hit;
       }
@@ -1867,6 +1872,7 @@ export class Stage3DRenderer {
     uploadGpuMesh(this.gl, gpu, mesh, true);
     this.perf.buildMs = nowMs() - buildT0;
     this.perf.rebuilds++;
+    this.frameRebuilds++;
     if (hit) deleteGpuMesh(this.gl, hit.gpu);
 
     if (!hit && this.actorCache.size >= ACTOR_CACHE_CAP) {

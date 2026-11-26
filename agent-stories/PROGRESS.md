@@ -1,3 +1,36 @@
+## US-002 / I1 — character mesh cache + frame budget counters (agent-buffy-4c1e, 2026-11-26 05:59–06:52Z)
+
+- **Claimed** US-002 at 05:59:40Z (peer `i2-landmarks` took US-003 at 06:01Z and left I1 scaffolding already in
+  `renderer.ts` + a new `meshCache.ts` — I finished that design rather than starting a second one).
+- **What changed:** `renderer.renderFrame` no longer rebuilds and re-uploads the whole dynamic `MeshBuilder` every
+  frame. Each resident is built ONCE in local space and drawn through its own cached GPU mesh + per-actor model
+  matrix (`actorMeshFor`). `meshCache.ts` owns the key (dna/pose/gait bucket 1/24 cycle/wardrobe/prop/0.5 s t
+  bucket, world placement deliberately excluded), `localBuildSpec`, `plumbobAnchor`, `transformAabb`, `hScaleFor`
+  and a new `RebuildBudget`. Plumbob spin/bob, steam and all overlays stay dynamic. `?perf=1` adds a fixed
+  readout and every frame writes `window.__stagePerf = { buildMs, uploadMs, drawMs, frameMs, actors, rebuilds,
+  rebuildsPerSec, buildP95Ms, frameP95Ms }`.
+- **Gates:** `npx tsc --noEmit` 0 errors · `npm test -- src/geo/stage3d/meshCache.test.ts` **11/11** (new suite:
+  cache-key stability, t/gait quantization incl. 2π wrap, local-vs-world mesh parity, plumbob anchor, AABB
+  rotation, rebuild budget) · `npm run build` OK. **`npm test -- src/geo/stage3d/stage3d.test.ts` is RED (7
+  failures: US-007 pauldron/role cuts, US-008 fingers/mug grip, US-015 soles/pitch)** — all three are other
+  agents' in-flight stories, each asserted spec-first before implementation; my suite is green against the same
+  `characters.ts`.
+- **Measured (Node/V8, 8 actors, 5.4k verts each):** uncached = **85 ms median / 107 ms p95 per frame and
+  2.6 MB re-uploaded every frame**; cached = **0.03 ms p95 steady state**, one ~13 ms build only on the frame a
+  key changes (capped at 15/s and 1/frame so spikes never stack).
+- **Deployed:** frontend-only. rsync'd `renderer.ts` + `meshCache.ts` (+ `scenes.ts`, which spark needed for the
+  `groundAt`/7-arg `stepActors` prelude already present in the merged renderer), built on spark, restarted
+  `aitown-web`; `aitown-web`/`aitown-tunnel` active, **https://aitown.tv/ HTTP 200 serving
+  `index-16d7d65b.js`**, CH 110 load = 0 console errors, 0 failed requests (all assets 200/204).
+- **NOT verified:** the live 3D canvas itself and `window.__stagePerf`. The QA tab reported
+  `document.hidden = true` and `requestAnimationFrame` ticked **0/s**, so Chromium never composited a frame —
+  `preview_screenshot` refused ("has not been drawn yet") and the overlay canvas stayed empty. No perf numbers
+  were read in Chrome. Also unverified: 10-minute GPU memory growth, and the p95 < 3 ms target — steady state
+  meets it, frames holding a rebuild do not.
+- **Known delta:** body/face/hair/shoe vertices are identical through the model matrix, but apron ties and held
+  props (positioned from `yaw` in raw trig in `characters.ts`, not through `toWorld()`) are up to **41 mm** off.
+  The test asserts that 50 mm / 85 %-exact budget so it cannot grow silently; the fix belongs to the H1/F3 pass.
+
 ## New backlog — WORLD_STREAMING_STORIES.md created (orchestrator-streaming, 2026-11-26)
 - **WORLD_STREAMING_STORIES.md — world streaming backlog (Epics W0–W6, stories S1–S19) OPEN.**
   Scope: the streamed city — chunk load/unload as the camera moves, NO loading screens.
