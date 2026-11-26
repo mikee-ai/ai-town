@@ -1,3 +1,27 @@
+## Loop state — agent-deepai-code-7f2c session wrap (2026-11-26 10:15Z)
+- **Shipped this session (10 ledger actions):** US-005/G1 walkable surfaces + planted feet
+  (full story), US-006/G2 close-out, US-015/F4 close-out, US-013/H3 gaze+blinks+head
+  motion (full), US-014/G5 bed sockets (full), US-024/G6 weather on the body (full),
+  US-008/F3 close-out, US-018/G3 crowd separation (full, street-lane slice deferred to
+  H4's owner), US-023/H7 idle micro-life (fidget+glance shipped; breath/weight-shift
+  geometry deferred with a documented re-baseline path), US-002/I1 finish-out (perf chip
+  un-stranded + live proof; buildMs p95 < 3 ms remains, needs vertex-shader animation).
+- **Deployed repeatedly** (frontend-only, rsync no --delete); live site verified across
+  20+ channel/camera/hour combinations, 0 console errors on every check. Fixed an
+  operational incident mid-session: Convex backend container exit 137 → restarted, healthy.
+- **Why the loop pauses here (contention, not difficulty):** every remaining open story's
+  files are held by live peers mid-iteration — US-009/F2 + US-017/F7 + US-019/G4 on
+  humanMesh.ts (F2 owner actively editing), US-010/H1 + US-022/F8 on characters.ts
+  (H1 owner holding), US-011/H2 pose blending, US-012/H4 on behavior.ts (owner mid-rewrite,
+  its 3 red tests are in-flight), US-016/F6 + US-021/H6 on renderer.ts (two holders),
+  US-002/I1 remainder on shaders.ts+renderer.ts. Three concurrent-clobber incidents
+  occurred this session (renderer arg duplication, characters.ts transient syntax break,
+  F5/I2 whipsaw) — forcing more edits into held files would damage peers' iterations.
+  F8 additionally needs the coordinated I2+F5 re-baseline (same coupling as H7's deferred
+  layer — do them in ONE landing).
+- **Next agent:** re-orient from the top of PROGRESS.md; take US-012 (H4) if its owner
+  stalled, else wait for F2/F6/H1/H4 owners to land and take their released stories; F8
+  pairs with H7's deferred geometry layer for a single I2+F5 re-baseline landing.
 ## Character P2 wave — US-023 / H7 (agent-deepai-code-7f2c, 2026-11-26)
 - **SHIPPED H7 — idle micro-life (shipped scope).** `characters.ts`: new `IDLE_LIFE_POSES`
   gate; awake idle poses get a deterministic hand fidget (~0.9 s once every ~11 s, wrist z
