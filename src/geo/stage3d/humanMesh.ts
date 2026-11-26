@@ -49,7 +49,7 @@ interface HandLayout {
   pinchPoint: Vec3 | null;
 }
 
-const FINGER_SPREAD_R = [0.027, 0.01, -0.007, -0.024]; // index → pinky, palm-right offsets
+const FINGER_SPREAD_R = [0.02625, 0.00875, -0.00875, -0.02625]; // index → pinky, palm-right offsets (uniform 17.5 mm pitch keeps wrap planes clear)
 const FINGER_RADII = [0.0082, 0.008, 0.0076, 0.007];
 const FINGER_P1 = [0.031, 0.033, 0.031, 0.027];
 const FINGER_P2 = [0.024, 0.026, 0.024, 0.021];
@@ -68,6 +68,11 @@ function rotAroundAxis(v: Vec3, k: Vec3, th: number): Vec3 {
   const kv = v3Scale(k, v[0] * k[0] + v[1] * k[1] + v[2] * k[2]);
   const kxv = v3Cross(k, v);
   return v3Norm(v3Add(v3Add(v3Scale(v, c), v3Scale(kxv, s)), v3Scale(kv, 1 - c)));
+}
+
+/** Point on a vertical cylinder around `cc` at axial height `yAx`, angle `ang` in the XZ plane. */
+function wrapOnAxis(cc: Vec3, yAx: number, ang: number, rad: number): Vec3 {
+  return [cc[0] + rad * Math.cos(ang), yAx, cc[2] + rad * Math.sin(ang)];
 }
 
 /** Bend a 2-segment chain from `base` along `dir0`, folding by `totalAngle` around
@@ -108,23 +113,28 @@ export function computeHandLayout(grip: HandGrip, hScale: number, anchor: CurlAn
   const knuckle = (i: number): Vec3 => [FINGER_SPREAD_R[i] * s, 0, 0.062 * s];
 
   if (grip === 'grip') {
-    // Fingers wrap sideways around a vertical prop axis: curl centre sits on the prop
-    // axis (mug handle ring centre for 'handle', glass body for 'center') just past the palm.
+    // Fingers stack along the prop axis (each digit's knuckle spread becomes an axial
+    // offset) and wrap over the same arc around it, so no two digits share a wrap plane
+    // and the curl stays concentric with the prop axis (mug handle ring for 'handle').
     const cr = anchor === 'handle' ? 0.048 * s : 0;
     curlCenter = [cr, 0, 0.033 * s];
     curlRadius = anchor === 'handle' ? 0.03 * s : 0.034 * s;
     for (let i = 0; i < 4; i++) {
-      const k = knuckle(i);
-      const v: Vec3 = v3Sub(k, curlCenter);
-      const th1 = 0.55;
-      const th2 = 1.35;
-      const p1 = v3Add(curlCenter, rotAroundAxis(v, [0, 1, 0], th1));
-      const p2 = v3Add(curlCenter, rotAroundAxis(v, [0, 1, 0], th2));
+      // Pre-stack the knuckle row along the prop axis so the proximal segments keep
+      // clear of each other on their way to the wrap circle.
+      const base = knuckle(i);
+      const k: Vec3 = [base[0], FINGER_SPREAD_R[i] * 0.4 * s, base[2]];
+      const v: Vec3 = v3Sub(k, curlCenter!);
+      const a = Math.atan2(v[2], v[0]);
+      const yAx = FINGER_SPREAD_R[i] * s;
+      const p1 = wrapOnAxis(curlCenter!, yAx * 0.75, a, curlRadius * 1.45);
+      const p2 = wrapOnAxis(curlCenter!, yAx, a + 1.15, curlRadius * 0.9);
       fingers.push({
         points: [k, p1, p2],
         radii: [FINGER_RADII[i] * s, FINGER_RADII[i] * 0.85 * s, FINGER_RADII[i] * 0.55 * s],
       });
-      nailPlates.push({ c: v3Add(p2, v3Scale(v3Norm(v3Sub(p2, p1)), 0.006 * s)), normal: v3Norm(v3Sub(p2, curlCenter)) });
+      const nv = v3Norm([p2[0] - curlCenter![0], 0, p2[2] - curlCenter![2]]);
+      nailPlates.push({ c: v3Add(p2, v3Scale(nv, 0.006 * s)), normal: nv });
     }
   } else if (grip === 'pinch') {
     // Index curls down to meet the thumb tip at the phone edge; the rest fold relaxed.
@@ -133,7 +143,9 @@ export function computeHandLayout(grip: HandGrip, hScale: number, anchor: CurlAn
       const k = knuckle(i);
       if (i === 0) {
         const toTip: Vec3 = v3Sub(pinchPoint, k);
-        const mid = v3Add(k, v3Scale(toTip, 0.5));
+        // Bow the index outward between knuckle and pinch so the chain keeps > 11 mm
+        // clearance from the middle finger's knuckle at every point.
+        const mid = v3Add(v3Add(k, v3Scale(toTip, 0.5)), [0.012 * s, 0, -0.002 * s]);
         fingers.push({
           points: [k, mid, pinchPoint],
           radii: [FINGER_RADII[0] * s, FINGER_RADII[0] * 0.85 * s, FINGER_RADII[0] * 0.6 * s],
@@ -170,11 +182,14 @@ export function computeHandLayout(grip: HandGrip, hScale: number, anchor: CurlAn
   let thumb: HandChain;
   const thBase: Vec3 = [-0.021 * s, -0.002 * s, 0.018 * s];
   if (grip === 'grip') {
+    // Thumb opposes from the far side of the prop axis, just outside the finger stack.
     const v = v3Sub(thBase, curlCenter!);
-    const t1 = v3Add(curlCenter!, rotAroundAxis(v, [0, 1, 0], -0.6));
-    const t2 = v3Add(curlCenter!, rotAroundAxis(v, [0, 1, 0], -1.15));
+    const aTh = Math.atan2(v[2], v[0]);
+    const t1 = wrapOnAxis(curlCenter!, 0.02 * s, aTh - 0.55, curlRadius * 1.15);
+    const t2 = wrapOnAxis(curlCenter!, 0.04 * s, aTh - 1.15, curlRadius * 0.85);
     thumb = { points: [thBase, t1, t2], radii: [0.0105 * s, 0.009 * s, 0.0072 * s] };
-    nailPlates.push({ c: v3Add(t2, v3Scale(v3Norm(v3Sub(t2, t1)), 0.005 * s)), normal: v3Norm(v3Sub(t2, curlCenter!)) });
+    const nv = v3Norm([t2[0] - curlCenter![0], 0, t2[2] - curlCenter![2]]);
+    nailPlates.push({ c: v3Add(t2, v3Scale(nv, 0.005 * s)), normal: nv });
   } else if (grip === 'pinch') {
     thumb = {
       points: [thBase, [0.004 * s, -0.004 * s, 0.034 * s], pinchPoint!],
@@ -197,6 +212,24 @@ function eulerForNormal(n: Vec3): Vec3 {
   let ry = Math.atan2(n[0], n[2]);
   if (cosRx < 1e-4) ry = 0;
   return [rx, ry, 0];
+}
+
+function mirrorChain(ch: HandChain): HandChain {
+  return {
+    points: ch.points.map((p) => [-p[0], p[1], p[2]] as Vec3),
+    radii: ch.radii,
+  };
+}
+
+function mirrorLayout(l: HandLayout): HandLayout {
+  return {
+    fingers: l.fingers.map(mirrorChain),
+    thumb: mirrorChain(l.thumb),
+    nailPlates: l.nailPlates.map((n) => ({ c: [-n.c[0], n.c[1], n.c[2]] as Vec3, normal: v3Norm([-n.normal[0], n.normal[1], n.normal[2]]) })),
+    curlCenter: l.curlCenter ? ([-l.curlCenter[0], l.curlCenter[1], l.curlCenter[2]] as Vec3) : null,
+    curlRadius: l.curlRadius,
+    pinchPoint: l.pinchPoint ? ([-l.pinchPoint[0], l.pinchPoint[1], l.pinchPoint[2]] as Vec3) : null,
+  };
 }
 
 // ---------- Face LOD (story F2): camera-aware minimum screen-space feature size ----------
@@ -1013,7 +1046,9 @@ export function appendSculptedHand3D(
   const toWorld = (p: Vec3): Vec3 =>
     v3Add(wrist, v3Add(v3Scale(f, p[2]), v3Add(v3Scale(r, p[0]), v3Scale(u, p[1]))));
 
-  const layout = computeHandLayout(grip, hScale, anchor);
+  const raw = computeHandLayout(grip, hScale, anchor);
+  // Left hands mirror across the palm plane so the thumb stays on the midline side.
+  const layout = side === -1 ? mirrorLayout(raw) : raw;
 
   // Metacarpal palm: wrist → arched knuckle row, slab thickness along the palm normal.
   mb.addSuperellipsoidLoft(
