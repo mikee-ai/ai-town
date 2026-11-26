@@ -1,0 +1,314 @@
+{
+  "project": "AI Town Carolinas - Rendering",
+  "branchName": "ralph/rendering-lighting-weather-lod",
+  "description": "Rendering pass for aitown.tv: lighting, weather, day/night, LODs, crowd & vehicle instancing, performance budgeting. Target is the pure-WebGL2 stage3d renderer (src/geo/stage3d/). Backlog: agent-stories/RENDERING_STORIES.md (Epics J-O, ground truth + defects D-R1..D-R6 there). Order: Epic J perf budget first (foundation), then P0s, then P1s, then P2s.",
+  "userStories": [
+    {
+      "id": "RS-101",
+      "title": "J1: Per-pass timing + budget HUD",
+      "description": "As an agent I want per-pass frame timing so later rendering stories can prove they did not cost frame rate. Backlog: J1 in agent-stories/RENDERING_STORIES.md. Files: src/geo/stage3d/renderer.ts (wrap each pass in renderFrame), new src/geo/stage3d/budgets.ts. Build: CPU performance.now() deltas around each GL pass (shadow, sky, scene, volumetric, particles, SSAO, bloom, composite), EXT_disjoint_timer_query_webgl2 when available; merge into existing window.__stagePerf (keep I1 keys, add passMs/drawCalls/verts/dpr/tier); budgets.ts exports one BUDGET table (frame 16.7ms, per-pass caps, drawCalls <= 24); extend ?perf=1 HUD with per-pass table, red when over budget.",
+      "acceptanceCriteria": [
+        "?perf=1 shows per-pass ms + budget + tier, moving with ?minute= day/night and rain",
+        "I1's existing __stagePerf keys still present; jest suite green",
+        "No allocations in the per-frame timing path (reused scratch object)",
+        "Typecheck passes"
+      ],
+      "priority": 1,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-102",
+      "title": "J2: Adaptive resolution + quality tiers",
+      "description": "As a viewer on a slow device I want the stage to scale resolution and drop expensive passes instead of stuttering. Backlog: J2. Files: renderer.ts (tier flag checked per pass + resize), SimsStage.tsx (dpr passthrough), budgets.ts. Build: tiers T0 full (dpr<=2, SSAO on, volumetrics on, shadow 1024, full particles), T1 (dpr<=1.25, SSAO off, shadow 1024, particles x0.5), T2 (dpr<=0.85 CSS, SSAO+blur off, volumetrics off, shadow 512, particles x0.25); rolling p95 of J1 frame ms with hysteresis (2s over down, 8s under with 20% headroom up, 5s cooldown); ?perf=tier2 dev override; passes skip cleanly with no dangling framebuffers.",
+      "acceptanceCriteria": [
+        "?perf=tier2 disables SSAO/volumetrics and still renders a correct scene (no black frame, no FB leaks)",
+        "Sustained >17ms frames auto-downgrade and recover without oscillation (tier changes logged)",
+        "Jest: tier -> pass-set mapping unit tested",
+        "Typecheck passes"
+      ],
+      "priority": 2,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-103",
+      "title": "J3: Kill the daylight-bucket rebuild pop (D-R1)",
+      "description": "As a viewer I want dawn and dusk to ramp continuously, because today crossing daylight buckets 0.28/0.62 rebuilds and re-uploads the whole static scene (sceneKey includes dayBucket ~L929 in renderer.ts) causing a hitch and visible pop. Files: renderer.ts sceneKey composition, scenes.ts buildScene3D. Build: remove dayBucket from sceneKey; replace any daylight-dependent geometry/emissive in buildScene3D with night-invariant geometry plus a u_nightLamps uniform ramp (lamps always built, intensity scales with 1-daylight via lampOn curve); keep computeSkyState per-frame lighting uniforms as-is.",
+      "acceptanceCriteria": [
+        "?minute=400..430 and ?minute=1010..1040: zero rebuilds (I1 rebuilds counter), no visible pop, lamps ramp on",
+        "Day and night scene look unchanged vs before (screenshot diff at 13:00 and 02:00)",
+        "Jest green; typecheck passes"
+      ],
+      "priority": 3,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-104",
+      "title": "K1: Streetlight network at night (D-R5)",
+      "description": "As a viewer I want night street scenes lit by lamp posts, because today they rely only on the moon key light. Files: scenes.ts street branch of buildScene3D (reuse addPendantLamp/addVolumetricCone), renderer.ts lamp ramp (pairs with RS-103). Build: lamp posts every ~8m along walkLaneZ opposite side (pole, head, warm 2200K PointLight3D, downward volumetric cone); intensity = lampOn(daylight) * flicker(hash(idx)) with lampOn rising through dusk 1020-1170 and dawn 330-465; cap 4 added lights nearest camera; neon sign stays on all night without exceeding the light budget.",
+      "acceptanceCriteria": [
+        "?minute=1230 on a street channel shows lit cones and warm sidewalk pools; ?minute=780 shows lamps fully off",
+        "u_lightCount never exceeds budget (test builds a street scene and counts lights)",
+        "Jest green; typecheck passes"
+      ],
+      "priority": 4,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-105",
+      "title": "K2: Nearest-N point light selection",
+      "description": "As a renderer I should evaluate at most MAX_LIGHTS point lights per fragment, because the shaders loop over every scene light today. Files: renderer.ts where lCount/lights upload (~L1401); no shader change. Build: per frame sort PointLight3D[] by squared distance to camera target (star position in close mode), upload first MAX_LIGHTS=8 (constant in budgets.ts); lights within 2m of the main resident always win tie-break; skip sort when lights.length <= MAX_LIGHTS.",
+      "acceptanceCriteria": [
+        "Unit test: 12 lights, camera near light #11, uploaded array contains #11 and excludes the 4 farthest",
+        "Scene pass ms drops measurably on a lamp-dense interior; visually indistinguishable side-by-side",
+        "Typecheck passes"
+      ],
+      "priority": 5,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-106",
+      "title": "N1: Actor LOD tiers (D-R2)",
+      "description": "As a renderer I want three actor LOD tiers so incidental crowd costs far fewer vertices than the star resident. Files: characters.ts (appendCharacter3D gains lod: 0|1|2), renderer.ts (compute per actor), humanMesh.ts (respect LOD in face/hair emission), meshCache key gains lod. Build: LOD0 = main or screen height >= 220px (full detail); LOD1 = >= 60px (no hands/face/props, hair cap silhouette, segments x0.6); LOD2 = < 60px or incidental beyond 8 (torso+head+legs silhouette, no Verlet springs, no faceSlot). Never LOD the star.",
+      "acceptanceCriteria": [
+        "Jest: vertex count LOD0 > LOD1 > LOD2 for the same DNA row; LOD2 emits zero hand/face groups",
+        "No visible pop on the star during ?minute walkthrough; ?perf=1 verts drop >= 60% with 6 incidental actors",
+        "meshCache.test.ts extended for lod keys, green; typecheck passes"
+      ],
+      "priority": 6,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-107",
+      "title": "N2: Dynamic actor frustum + micro culling",
+      "description": "As a renderer I should not append or draw actors behind the camera or under 6px tall. Files: renderer.ts actor loop (reuse projectPoint3D). Build: compute camera-space position + projected screen height before appendCharacter3D; skip (nothing appended, no pick box) when outside frustum with 12m margin or screen height < 6px unless isMain; physics stepping continues so re-entering actors are positionally correct.",
+      "acceptanceCriteria": [
+        "Camera orbited so 3 NPCs are behind: ?perf=1 actor/rebuild counters drop; turning back re-renders them at correct positions (no snap)",
+        "Unit test with synthetic viewProj; jest green; typecheck passes"
+      ],
+      "priority": 7,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-108",
+      "title": "O1: Crowd budget + tiered crowd",
+      "description": "As a renderer I want crowd size tied to the perf tier, because today crowdAllowed is binary and every crowd member renders at full detail. Files: behavior.ts resolveSceneActors gains crowdBudget, renderer.ts tier -> budget, budgets.ts, tests. Build: crowdBudget = {T0: 6, T1: 4, T2: 2}; crowd always lod >= 1 (pairs with N1); actors beyond budget do not spawn (deterministic pick by hash(idx)); star never counts against budget.",
+      "acceptanceCriteria": [
+        "Unit test: tier-2 scene resolves <= 2 incidental actors, deterministic across calls with same seed",
+        "?perf=1 crowd verts within BUDGET on all tiers; typecheck passes"
+      ],
+      "priority": 8,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-109",
+      "title": "M1: Snow (particles + ground accumulation)",
+      "description": "As a viewer in a mountain hub (Asheville/Greenville/Spartanburg) I want real snowfall with accumulating ground. Files: physics.ts particle kind 3 = snow, renderer.ts StageFrameInput.isSnowing + u_snowAccum, shaders.ts SCENE_FS ground tint, characters.ts isSnowing wardrobe branch. Build: spawn rate x0.6 of rain, fall 0.9-1.6 m/s with per-flake sway; u_snowAccum ramps ~0.01/min during snow, decays ~0.02/min; ground mixes toward white by accum x horizontalMask, roofs x1.5; isSnowing = tempF <= 1 && code in {71,73,75,77,85,86}.",
+      "acceptanceCriteria": [
+        "Unit test for the isSnowing predicate",
+        "Forced snow at a mountain hub: drifting flakes, whitening ground over minutes, no snow indoors",
+        "Particle budget respected by tier caps (J2); jest green; typecheck passes"
+      ],
+      "priority": 9,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-110",
+      "title": "L1: Moon phase + star density",
+      "description": "As a viewer I want a cycling moon and stars that dim with clouds, because today computeSkyState has no moon phase and stars ignore rain. Files: scenes.ts computeSkyState (add moonPhase/moonBrightness/starAlpha to SkyState), renderer.ts SKY_FS uniforms, shaders.ts moon/star terms. Build: moonPhase from real town day ((dayOf+epoch)%29.5)/29.5, 8 phases; night keyColor scales with moonBrightness (new moon darker); starAlpha = (1-clouds)*(1-isRaining*0.8) using the existing FBM cloud uniform.",
+      "acceptanceCriteria": [
+        "Jest: extend the L719 sky rows - new-moon night keyColor < full-moon night keyColor; starAlpha <= 0.2 when raining",
+        "Visual: ?day sweep at minute=180 shows cycling moon and varying stars; no NaN at phase boundaries",
+        "Typecheck passes"
+      ],
+      "priority": 10,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-111",
+      "title": "K3: Neighbor-building window glow at night",
+      "description": "As a viewer I want neighbor buildings' windows to light up at night, because today they are dark slabs. Files: scenes.ts neighbor facade emission, renderer.ts window uniform, shaders.ts optional per-window mask. Build: per-window emissive from deterministic schedule lit = hash(windowIdx, hour) < p(hour) with p peaking ~0.5 at 20:00-23:00, ~0.1 by 01:00, small ~0.15 dawn bump at 05:30; warm color variance per window; emissive only, no extra point lights (bloom does the glow).",
+      "acceptanceCriteria": [
+        "?minute=1400: mixed lit/dark windows, deterministic across reloads",
+        "?minute=180: <= 15% lit; ?minute=480: day appearance unchanged",
+        "Unit test for p(hour) shape; typecheck passes"
+      ],
+      "priority": 11,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-112",
+      "title": "K4: Shadow quality tiers + actor-fit span",
+      "description": "As a renderer I want shadow resolution tied to the quality tier and the outdoor shadow frustum fitted to active actors, because a fixed 1024 map with span 12.5 spreads resolution thin. Files: renderer.ts shadow light-view setup (~L1013) + FB allocation, budgets.ts. Build: tiers T0/T1 1024, T2 512 (FBs recreated on tier change only); outdoor orthoSpan fits active-actor bounding box + 2m padding (clamp 8-16), recomputed only on > 20% change to avoid shimmer; PCF radius 1.5 texels T0/T1, 2.5 T2; close camera may shrink span.",
+      "acceptanceCriteria": [
+        "?perf=tier2 shows 512 shadows without artifacts; 10 tier toggles leak no framebuffers (GPU memory flat)",
+        "High-sun street scene at ?minute=830 has visibly crisper shadows vs fixed span",
+        "Typecheck passes"
+      ],
+      "priority": 12,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-113",
+      "title": "L2: Interior night regime polish (bedside/lights_out)",
+      "description": "As a viewer I want late-night interiors to read as one lamp on, not a fully lit room with a small cone. Files: renderer.ts roomLighting uniform path, scenes.ts bedside lamp intensity, characters.ts if emissive props need a hook. Build: in lights_out drop hemi to ~0.35x, key = bedside lamp only (warm point at sleepSpot), faint cool window-moon spill, slight exposure raise; subtle hash-driven TV-style blue emissive flicker from the living-room direction 22:00-01:00.",
+      "acceptanceCriteria": [
+        "?minute=180 interior: bedside lamp pool + dark corners; hemi/key multipliers asserted in a unit test",
+        "?minute=1230 interior unchanged in look",
+        "Typecheck passes"
+      ],
+      "priority": 13,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-114",
+      "title": "L3: Sky continuity regression test (guards D-R1)",
+      "description": "As a maintainer I want a test that fails if anyone reintroduces a daylight discontinuity. Files: src/geo/stage3d/stage3d.test.ts new describe block. Build: sweep computeSkyState minute-by-minute 0-1440 asserting (1) exposure changes <= 2% between adjacent minutes, (2) keyColor/skyTop L2 distance <= 0.012 between adjacent minutes with explicit asserts at the old 0.28/0.62 boundaries, (3) sunDir continuous through the sunrise/sunset clamps.",
+      "acceptanceCriteria": [
+        "Test fails when the bucket key is temporarily reintroduced (prove, then restore)",
+        "npm test -- src/geo/stage3d/stage3d.test.ts green"
+      ],
+      "priority": 14,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-115",
+      "title": "M2: Lightning (storm flash, deterministic)",
+      "description": "As a viewer I want the sky to flash during severe storms, because the storm director (E3) already fires on weatherCode >= 95 but nothing renders. Files: renderer.ts flash scheduler + u_flash uniform, shaders.ts COMPOSITE_FS exposure add, budgets.ts. Build: when isRaining && code >= 95, seeded PRNG schedule of 1 flash per 18-45s: 2-frame double-strike + brief key-intensity spike (shadows visibly shift); u_flash added to composite exposure clamped <= +0.9; ?minute override pins the schedule for repeatable verification.",
+      "acceptanceCriteria": [
+        "Unit test: seeded schedule deterministic, no flash when code < 95",
+        "Visual: >= 1 flash in 45s during a storm segment; exposure never blows out (ACES clamp holds)",
+        "Typecheck passes"
+      ],
+      "priority": 15,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-116",
+      "title": "M3: Wind-angled rain streaks",
+      "description": "As a viewer I want rain to shear with the wind, because windMph is already in the input but rain falls straight down. Files: physics.ts rain velocity from wind, shaders.ts PARTICLE_FS streak stretch along projected velocity, renderer.ts wind vector pass. Build: rain horizontal velocity = windVec * (0.35 + gustNoise), gustNoise = 0.25*sin(t/3.1+seed) + 0.15*sin(t/7.7); screen-space streaks stretched along velocity; splashes land downwind.",
+      "acceptanceCriteria": [
+        "windMph=5 vs 30 side-by-side show visibly different slant; splash offsets follow wind",
+        "Jest: gust multiplier bounds 0.35-0.75 asserted; typecheck passes"
+      ],
+      "priority": 16,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-117",
+      "title": "O3: Vehicles & traffic on street scenes (D-R3)",
+      "description": "As a viewer I want parked and moving cars on Carolinas main streets, because today zero vehicles exist anywhere in stage3d. Plan sub-tasks before starting. Files: geometry.ts appendCar3D (body, cabin glass, 4 wheels, tail/head lights), scenes.ts street branch (parked cars at curb from sceneKey seed, road lane definition), new src/geo/stage3d/traffic.ts (loop paths, speed 4-7 m/s, wrap, ease in/out), physics.ts BoxCollider2D per car body (walkers yield), behavior.ts crowd avoids road lane, renderer.ts night headlights (2 emissive quads + 2 PointLight3D + forward volumetric cone reusing addVolumetricCone) + brake-light brighten on deceleration; cars count against the K2 light budget.",
+      "acceptanceCriteria": [
+        "?minute=830: parked cars visible, one car completes a loop without clipping a walker (60s physics sim, no actor inside a car AABB)",
+        "?minute=1230: headlights + cones on within light budget; moving car casts shadows",
+        "Jest: traffic loop math (wrap, speed, ease) unit tested; ?perf=1 frame stays in budget with 4 cars + 6 crowd; typecheck passes"
+      ],
+      "priority": 17,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-118",
+      "title": "O2: GPU instancing for the LOD2 crowd",
+      "description": "As a renderer I want the distant crowd drawn as instances of a silhouette prototype, because even LOD2 silhouettes are per-member vertex data in dynGpu today. Files: new src/geo/stage3d/instancer.ts, renderer.ts second draw path in scene + shadow passes, shaders.ts SCENE_VS gains a_iModel/a_iColor via gl.vertexAttribDivisor, geometry.ts builds the LOD2 prototype once. Build: 3 prototype variants per body-type bucket; per frame small instance buffer (mat4 TRS + color seed + walk phase); drawElementsInstanced; cap 64 instances; merge into the dyn draw order (same program, one extra bind).",
+      "acceptanceCriteria": [
+        "8 LOD2 crowd members: ?perf=1 dyn verts drop to prototype-only, drawCalls +2 max, instance buffer <= 64",
+        "Shadow pass renders instanced crowd correctly (no missing or double shadows)",
+        "Instance buffer packing unit test; jest green; typecheck passes"
+      ],
+      "priority": 18,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-119",
+      "title": "M4: Wet ground after rain",
+      "description": "As a viewer I want pavement to stay wet for minutes after rain and reflect the sky, because today the street is instantly dry. Files: renderer.ts u_wetness ramp/decay, shaders.ts SCENE_FS ground branch, scenes.ts wetMask region per scene (road/sidewalk bands near walkLaneZ). Build: u_wetness -> 1 at 0.08/min raining, decays 0.04/min; darker albedo (x0.55), roughness -> 0.12, fresnel-weighted skyColor sheen (sample skyBot/horizonTint, no reflection pass); 2-4 deterministic puddle ellipses per street scene weighted strongest.",
+      "acceptanceCriteria": [
+        "Rain on: street darkens and shines within ~1 min; 5 min after rain stops it is dry",
+        "u_wetness=0 appearance identical to today (no branch cost); jest for ramp/decay rates; typecheck passes"
+      ],
+      "priority": 19,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-120",
+      "title": "N3: Static mesh chunk culling",
+      "description": "As a renderer I want the static venue drawn in frustum-tested chunks, because street scenes draw buildings 90m away in one drawElements today. Files: geometry.ts MeshBuilder chunked emission (~2k tris/chunk with per-chunk AABB), renderer.ts per-chunk frustum test + batched draws (same for scrollMesh), single-draw fallback when chunks == 1 (interiors).",
+      "acceptanceCriteria": [
+        "?perf=1 drawCalls/verts drop on street scenes; interiors unchanged (single draw)",
+        "Screenshot diff of a full street orbit identical to tolerance; AABB unit tests (fully outside frustum -> not drawn)",
+        "Typecheck passes"
+      ],
+      "priority": 20,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-121",
+      "title": "J4: Amortize the venue-change rebuild",
+      "description": "As a viewer I want tune-ins without a dropped frame, because a sceneKey change builds and uploads 4 meshes synchronously today. Files: renderer.ts sceneKey branch, budgets.ts. Build: build into scratch MeshBuilders, upload into a second GPU mesh set, swap pointers at end of frame; if buildMs would exceed the J1 budget this frame, defer the swap one frame (current scene stays).",
+      "acceptanceCriteria": [
+        "Tune-in frame budget never exceeded in ?perf=1 across 10 channel hops",
+        "No GPU memory growth over 20 hops (Chrome task manager)",
+        "Typecheck passes"
+      ],
+      "priority": 21,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-122",
+      "title": "L4: Seasonal sun (latitude-correct days)",
+      "description": "As a viewer I want day length and sun altitude to differ between hubs and seasons, because the sun arc is a fixed bell today. Files: scenes.ts computeSkyState gains optional {month, latDeg} (hub lat from realworld.ts RealHubMeta.lat), renderer.ts call sites + tests. Build: decl = 23.44 deg * sin(2pi(dayOfYear-81)/365); day length via cos(hourAngle) = -tan(lat)*tan(decl) driving dawn/dusk band edges; existing bands remain the fallback when month unknown.",
+      "acceptanceCriteria": [
+        "Jest: Asheville June noon sun elevation exceeds December noon by ~22 deg; Charleston June dawn starts earlier than Asheville's",
+        "Without month data, behaviour identical to today (default args)",
+        "Typecheck passes"
+      ],
+      "priority": 22,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-123",
+      "title": "N4: Smooth LOD transitions",
+      "description": "As a viewer I want no pops when actor LODs switch during camera moves. Files: shaders.ts SCENE_VS/FS distance dither, renderer.ts band uniforms. Build: 3m screen-door dither crossfade band (alpha discard by hash) between LOD1/LOD2; LOD0->LOD1 switches fade by feature screen height rather than binary swaps.",
+      "acceptanceCriteria": [
+        "Camera dolly through a crowd at ?minute=830: no single-frame pop on screen-record; no z-fighting in the dither band",
+        "Typecheck passes"
+      ],
+      "priority": 23,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "RS-124",
+      "title": "O4: Vehicle variety & weather behaviour",
+      "description": "As a viewer I want car variety and weather-aware cars, because one repeated shape reads as a PS1 asset. Files: traffic.ts, geometry.ts appendCar3D variants (sedan/pickup/van/delivery box truck by hash), realworld.ts brand palette hook, renderer uniforms. Build: delivery vans take bp.brand palette when a real blueprint is present, parked near their venue; rain: headlights always on, x0.8 speed, paint wet sheen from M4; snow: u_snowAccum roof whitening.",
+      "acceptanceCriteria": [
+        "All four variants distinguishable at close camera; delivery van near a real venue carries that venue's brand hex",
+        "Rain and snow change car appearance; typecheck passes"
+      ],
+      "priority": 24,
+      "passes": false,
+      "notes": ""
+    }
+  ]
+}
