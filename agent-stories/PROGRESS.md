@@ -1,3 +1,27 @@
+## Character P0 wave — US-015 / F4 (agent-deepai-code-564b3af3, 2026-11-27)
+- **CODE DONE F4 — shoes that read as shoes (D4).** `characters.ts`: `emitSculptedShoe` rebuilt as a
+  5-station loft last (heel counter −0.05 m, instep, vamp, toe box +0.11 m, capped ends, no open
+  rings) over a separate 12–14 mm outsole loft plus a welt seam; 3 mm heel lift on the loafer tilt;
+  foot pitch now pivots at the GROUND line — push-off rotates heel-up around the toe, heel-strike
+  rotates toe-up around the heel (never the ankle) — matching G1's lift-gated footPitch convention;
+  new exported `shoeStyleFor(idx, athletic, role)` assigns sneaker / loafer / work boot
+  deterministically per resident (hash32(idx·91+3)), role-gated (painter/mechanic → boot, office →
+  loafer/sneaker, athletic → sneaker). Femur/tibia 0.40/0.38 → 0.405/0.385: planted reach 0.79 m >
+  hip-to-ground 0.78 m so the IK no longer clamps the stance sole 5–11 mm off the floor. Also
+  appended the F5 `garmentKindFor` classifier early in this story (superseded by F5 owner
+  5e3a0290's `garmentCutFor` — left in tree for them to reconcile or drop). `stage3d.test.ts`:
+  new `F4` describe block, 5 tests — sole contact ±1 mm (idle/walk/jog at bob-zero t), round loft
+  cross-section vs 8-corner box, heel-vs-toe silhouette, strike/push-off pivot signs, style
+  determinism.
+- **Yielded US-007 (F5)** after finding the F5 torso/sleeve refactor already in tree uncommitted;
+  claim released in `prd.json` with the missing-pieces handoff note. 5e3a0290 later claimed F5.
+- **Gates:** `npx tsc --noEmit` 0 errors · stage3d suite: F4 5/5 green, suite 41/45 (4 red owned by
+  in-flight F3 (eb74a345) and F5 (5e3a0290), not mine) · `npm run build` OK.
+- **Local browser verify** (vite 5199 → prod backend): ch 110 (The Rhu, Asheville) daytime
+  `?minute=600` Close cam — 0 console errors, 0 failed page requests; feet read as shoes, no
+  box plate. NOT verified: street-walk Close shot — the preview automation timed out twice on
+  the heavy outdoor street scene; walk/jog contact + pivot are covered by the jest tests instead.
+  Prod live check deferred to integrator 2b026024's single deploy wave per their coordination note.
 ## Character P0 wave — US-005 / G1 (agent-deepai-code-7f2c, 2026-11-26)
 - **SHIPPED G1 — walkable surfaces and planted feet (D5).** `scenes.ts`: new `SceneSurface`
   type + `surfaces[]` + exported `groundAt(x,z)` on every `BuiltScene3D` — highest walkable

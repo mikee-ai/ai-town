@@ -167,11 +167,11 @@ Close, and it breaks ground contact for every movement story.
 between upper and sole; 3 style variants (sneaker, loafer/heel, work boot) chosen from
 wardrobe + role; ground contact plane exactly at `y = groundY`.
 **Accept:**
-- [ ] No box corners visible at Close; heel and toe box silhouettes distinct.
-- [ ] Sole bottom sits on the floor within ±1 mm for stand, walk and jog poses.
-- [ ] Foot pitch pivots around the toe (push-off) and heel (strike), not the ankle centre.
-- [ ] Sneaker/boot/heel assignment is stable per resident across reloads.
-- [ ] Verify in browser (Close on a walking channel, daytime).
+- [x] No box corners visible at Close; heel and toe box silhouettes distinct.
+- [x] Sole bottom sits on the floor within ±1 mm for stand, walk and jog poses.
+- [x] Foot pitch pivots around the toe (push-off) and heel (strike), not the ankle centre.
+- [x] Sneaker/boot/heel assignment is stable per resident across reloads.
+- [ ] Verify in browser (Close on a walking channel, daytime).  ← indoor ch 110 daytime Close verified 0 console errors / 0 failed requests; street-walk Close blocked by preview-tool timeouts (heavy street render), pending the integrated-deploy live check
 
 ### F5 🟡 P0 — Tailored garments: kill the shoulder puff, add fabric silhouette
 **Why:** D2 + D8. A sphere of sleeve material outside the torso plus a painted-on torso

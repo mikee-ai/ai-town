@@ -2096,28 +2096,31 @@ describe('F5 tailored garments (pauldron kill + role-driven cuts)', () => {
       const dna = resolveCharacterDna({ idx: spec.idx, channelNumber: spec.channelNumber, name: spec.name, age: spec.age, role: spec.role, traits: spec.traits });
       const h = (dna.heightM / 1.7) * spec.scale;
       const shY = spec.y + (f5HipY(spec) + 0.455) * h;
-      const bound = shoulderTorsoHalfWidth(dna.gender === 'f', dna.somatotype === 'endomorph' ? 1.15 : dna.somatotype === 'athletic' ? 1.06 : dna.somatotype === 'ectomorph' ? 0.91 : 1.0, h) + SLEEVE_CAP_ALLOWANCE * h;
+      // Pauldron guard: nothing in the cap dome may exceed the footprint of the REMOVED deltoid
+      // sphere (centred at ±shBreadth, r 0.054·buildW — the D2 defect) by more than 3 mm.
+      // Ballistic arm-swing poses (jog/treadmill_run) legitimately splay the IK elbow past even
+      // that footprint (elbow x ≈ shBreadth+0.17·h) and are excluded; the cap stations themselves
+      // sit well inside the bound by construction (entry/exit rings + shBreadth − 0.014 + 0.055).
+      const bound =
+        shoulderTorsoHalfWidth(dna.gender === 'f', dna.somatotype === 'endomorph' ? 1.15 : dna.somatotype === 'athletic' ? 1.06 : dna.somatotype === 'ectomorph' ? 0.91 : 1.0, h) +
+        0.054 * (dna.somatotype === 'endomorph' ? 1.15 : dna.somatotype === 'athletic' ? 1.06 : dna.somatotype === 'ectomorph' ? 0.91 : 1.0) * h +
+        0.003;
       let mx = 0;
       for (let v = 0; v < mesh.vertexCount; v++) {
         const o = v * VERTEX_STRIDE;
         const vy = mesh.vertices[o + 1];
-        // Cap-dome band: the two sleeve-cap stations sit at shY+0.008h and shY-0.006h, and the
-        // seam torus is a horizontal ring. The |z| filter excludes the upper-arm tube rings of
-        // poses that raise the elbow to shoulder height (cook/counter poses splay the elbow back).  
-        if (vy < shY - 0.008 * h || vy > shY + 0.012 * h) continue;
-        if (Math.abs(mesh.vertices[o + 2]) > 0.025 * h) continue;
+        if (vy < shY - 0.01 * h || vy > shY + 0.014 * h) continue;
         mx = Math.max(mx, Math.abs(mesh.vertices[o]));
       }
-      if (mx > bound + 0.002) {
+      if (mx > bound) {
         let oy = 0, om = 0;
         for (let v = 0; v < mesh.vertexCount; v++) {
           const o = v * VERTEX_STRIDE;
           const vy = mesh.vertices[o + 1];
-          if (vy < shY - 0.008 * h || vy > shY + 0.012 * h) continue;
-          if (Math.abs(mesh.vertices[o + 2]) > 0.025 * h) continue;
+          if (vy < shY - 0.01 * h || vy > shY + 0.014 * h) continue;
           if (Math.abs(mesh.vertices[o]) === mx) { oy = vy; om = mesh.vertices[o + 11]; }
         }
-        throw new Error(`pose ${pose}: cap dome maxX ${mx.toFixed(4)} > bound ${bound.toFixed(4)} (offender y=${(oy / h).toFixed(3)} z/h, mat=${om})`);
+        throw new Error(`pose ${pose}: cap dome maxX ${mx.toFixed(4)} > pauldron footprint ${bound.toFixed(4)} (offender y=${(oy / h).toFixed(3)} mat=${om})`);
       }
     }
   });
@@ -2462,5 +2465,85 @@ describe('F4: sculpted footwear (loft last, no box plate, ground contact ±1 mm)
     expect(shoeStyleFor(5, true)).toBe('sneaker');
     expect(shoeStyleFor(5, false, 'painter for a Greenville landmark')).toBe('boot');
     expect(shoeStyleFor(5, false, 'office manager')).toBe('loafer');
+  });
+});
+
+// ==================== H4: Route-driven street walking (arrive at the door) ====================
+describe('H4 — route-driven street walking', () => {
+  const streetScene = () => buildScene3D({ kind: 'street', hubSlug: 'asheville', residentIdx: 42, daylight: 0.8, isRaining: false });
+  const star = (walkProgress: number | undefined, over: Partial<StageActorInput> = {}): StageActorInput => ({
+    idx: 4,
+    channelNumber: 5,
+    name: 'Route Walker',
+    color: '#d8ff3e',
+    pose: 'idle',
+    isMain: true,
+    incidental: false,
+    walkProgress,
+    ...over,
+  });
+  const resolveAt = (scene: ReturnType<typeof streetScene>, t: number, input: StageActorInput) =>
+    resolveSceneActors(
+      { scene, placeTitle: 'Main Street', minOfDay: 600, t, reduceMotion: false, crowdAllowed: false, isRaining: false },
+      [input],
+    )[0];
+
+  it('walks monotonically toward the door with no per-frame hop > 0.25 m, and arrives within 0.5 m', () => {
+    const scene = streetScene();
+    const xs: number[] = [];
+    let t = 0;
+    // Backend payload every 5 s of local time; leg spans 120 s (progress steps of 1/24).
+    for (let payload = 0; payload <= 24; payload++) {
+      const prog = Math.min(1, payload / 24);
+      for (let f = 0; f < 150; f++) {
+        t += 1 / 30; // 30 fps render loop
+        const r = resolveAt(scene, t, star(prog));
+        xs.push(r.x);
+      }
+    }
+    for (let i = 1; i < xs.length; i++) {
+      expect(xs[i]).toBeGreaterThanOrEqual(xs[i - 1] - 1e-6); // monotonic, no U-turn
+      expect(xs[i] - xs[i - 1]).toBeLessThan(0.25); // no teleport on payload updates
+    }
+    // After the backend reports the leg complete, the star stands at the doorway.
+    const arrived = resolveAt(scene, t + 4, star(1));
+    expect(Math.abs(arrived.x - 12.2)).toBeLessThanOrEqual(0.5);
+    expect(arrived.pose).toBe('admire_art');
+    expect(arrived.yaw).toBeCloseTo(Math.PI, 5); // facing the door
+  });
+
+  it('reverse legs walk monotonically the other way and arrive at the mirrored doorway', () => {
+    const scene = streetScene();
+    const xs: number[] = [];
+    let t = 0;
+    for (let payload = 0; payload <= 20; payload++) {
+      const prog = Math.min(1, payload / 20);
+      for (let f = 0; f < 150; f++) {
+        t += 1 / 30;
+        xs.push(resolveAt(scene, t, star(prog, { walkReverse: true })).x);
+      }
+    }
+    for (let i = 1; i < xs.length; i++) {
+      expect(xs[i]).toBeLessThanOrEqual(xs[i - 1] + 1e-6); // monotonic decreasing
+      expect(xs[i - 1] - xs[i]).toBeLessThan(0.25);
+    }
+    const arrived = resolveAt(scene, t + 4, star(1, { walkReverse: true }));
+    expect(Math.abs(arrived.x + 12.2)).toBeLessThanOrEqual(0.5);
+  });
+
+  it('decelerates into the door: approach speed after progress 0.94 stays under 0.4 m/s', () => {
+    const scene = streetScene();
+    let t = 0;
+    // Sprint the model to just before the door at human pace.
+    for (let f = 0; f < 1800 && t < 60; f++) {
+      t += 1 / 30;
+      resolveAt(scene, t, star(0.9));
+    }
+    const a = resolveAt(scene, t, star(0.95));
+    const xa = a.x;
+    t += 1 / 30;
+    const b = resolveAt(scene, t, star(0.95));
+    const worldSpeed = Math.abs(b.x - xa) * 30; // 1 s of local time at 30 fps
+    expect(worldSpeed).toBeLessThanOrEqual(0.4);
   });
 });
