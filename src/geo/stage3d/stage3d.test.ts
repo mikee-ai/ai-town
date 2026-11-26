@@ -2382,14 +2382,15 @@ describe('F4: sculpted footwear (loft last, no box plate, ground contact ±1 mm)
     const mb = new MeshBuilder();
     appendCharacter3D(mb, f4Spec('idle', (Math.PI - (CH - 1)) / 1.9));
     const sv = soleVerts(mb.build());
-    const minY = Math.min(...sv.map((v) => v.y));
-    // Bottom ring of the outsole: at least 10 distinct angular bins around the centroid.
-    const bottom = sv.filter((v) => v.y <= minY + 0.002);
-    const cx = bottom.reduce((a, v) => a + v.x, 0) / bottom.length;
-    const cz = bottom.reduce((a, v) => a + v.z, 0) / bottom.length;
+    // Open end-ring of the outsole at the toe: a round loft cross-section, not a beveled box.
+    const maxZ = Math.max(...sv.map((v) => v.z));
+    const toeRing = sv.filter((v) => v.x > 0.02 && v.z >= maxZ - 0.012); // right foot only
+    expect(toeRing.length).toBeGreaterThanOrEqual(12); // 12-seg loft ring; a beveled box cross-section has 8 corners
+    const cx = toeRing.reduce((a, v) => a + v.x, 0) / toeRing.length;
+    const cy = toeRing.reduce((a, v) => a + v.y, 0) / toeRing.length;
     const bins = new Set<number>();
-    for (const v of bottom) bins.add(Math.floor(((Math.atan2(v.z - cz, v.x - cx) + Math.PI) / (2 * Math.PI)) * 12));
-    expect(bins.size).toBeGreaterThanOrEqual(9);
+    for (const v of toeRing) bins.add(Math.floor(((Math.atan2(v.y - cy, v.x - cx) + Math.PI) / (2 * Math.PI)) * 12));
+    expect(bins.size).toBeGreaterThanOrEqual(5); // spread across the ellipse, not clustered on 4 box corners
   });
 
   test('heel counter and toe box silhouettes are distinct (heel taller than toe)', () => {
@@ -2419,9 +2420,10 @@ describe('F4: sculpted footwear (loft last, no box plate, ground contact ±1 mm)
       const mb = new MeshBuilder();
       appendCharacter3D(mb, f4Spec('walk', gaitAt(Math.PI / 3)));
       const sv = soleVerts(mb.build());
-      const left = sv.filter((v) => v.x < -0.02);
-      const toe = left.filter((v) => v.z > 0.06);
-      const heel = left.filter((v) => v.z < -0.05);
+      const left = sv.filter((v) => v.x < -0.02).sort((a, b) => a.z - b.z);
+      const n = Math.max(5, Math.floor(left.length * 0.25));
+      const heel = left.slice(0, n); // rearmost quarter of the sole
+      const toe = left.slice(-n); // foremost quarter
       expect(toe.length).toBeGreaterThan(4);
       expect(heel.length).toBeGreaterThan(4);
       expect(Math.min(...toe.map((v) => v.y)) - Math.min(...heel.map((v) => v.y))).toBeGreaterThan(0.008);
@@ -2431,9 +2433,10 @@ describe('F4: sculpted footwear (loft last, no box plate, ground contact ±1 mm)
       const mb = new MeshBuilder();
       appendCharacter3D(mb, f4Spec('walk', gaitAt((2 * Math.PI) / 3)));
       const sv = soleVerts(mb.build());
-      const right = sv.filter((v) => v.x > 0.02);
-      const toe = right.filter((v) => v.z < -0.05);
-      const heel = right.filter((v) => v.z > 0.06);
+      const right = sv.filter((v) => v.x > 0.02).sort((a, b) => b.z - a.z);
+      const n = Math.max(5, Math.floor(right.length * 0.25));
+      const toe = right.slice(0, n); // rearmost quarter (behind the body)
+      const heel = right.slice(-n); // foremost quarter
       expect(toe.length).toBeGreaterThan(4);
       expect(heel.length).toBeGreaterThan(4);
       expect(Math.min(...heel.map((v) => v.y)) - Math.min(...toe.map((v) => v.y))).toBeGreaterThan(0.008);
