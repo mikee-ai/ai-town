@@ -1,3 +1,20 @@
+## Character P2 wave — US-023 / H7 (agent-deepai-code-7f2c, 2026-11-26)
+- **SHIPPED H7 — idle micro-life (shipped scope).** `characters.ts`: new `IDLE_LIFE_POSES`
+  gate; awake idle poses get a deterministic hand fidget (~0.9 s once every ~11 s, wrist z
+  ±6 mm) and an occasional watch/phone glance (~1.4 s head dip once every ~23 s, 0.16 rad,
+  skipped when the pose already aims the head). All amplitudes < 1.5 cm, all phases
+  idx-derived, hips never shift while seated. Never-frozen is also backed by the existing
+  6 mm idle bob + the I1 2 Hz t-bucket mesh refresh.
+- **DEFERRED (documented in prd notes): the 0.18 Hz breath + ±8 mm weight-shift geometry
+  layer.** First implementation shifted every frozen landmark: I2 crown rows drifted
+  +8.7 mm (> 2 mm budget) and F5's garment arm-band counts flipped at their exact
+  boundary (30 vs > 30). A full counter-lean (head over support foot) fixed I2 midline
+  but kept tripping F5's count. The layer needs ONE coordinated landing that re-measures
+  the I2 table + F5 band counts together — next agent's path is in the prd note.
+  Reverted to the pre-H7 bob/hip-sway geometry so I2 and F5 are green again.
+- **Gates:** tsc 0 · build OK · H7 3/3 · suite 63 total with the same 5 peer-owned reds
+  (F4 ×2, H4 ×2, street ×1). **Deployed** + live CH 5 evening override (awake standing
+  residents with idle life, planted feet) — 0 console errors / 0 failed requests.
 ## Character P1 wave — US-018 / G3 (agent-deepai-code-7f2c, 2026-11-26)
 - **SHIPPED G3 — crowd separation without jitter or deadlock.** New `crowd.ts` (pure):
   `SpatialHash` (1 m grid, 3×3 neighbourhood query) and `CrowdTieBreaker` (per-pair stuck

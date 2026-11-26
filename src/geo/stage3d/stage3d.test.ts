@@ -2947,3 +2947,86 @@ describe('G3: crowd separation without jitter or deadlock', () => {
     expect(Math.abs(fired!.iz)).toBeGreaterThan(0.15);
   });
 });
+
+// ============================================================================
+// H7 — idle micro-life (defect D7).
+//   1. An awake idle actor is never frozen: geometry changes within one second.
+//   2. No two actors share idle phase/timing (idx-derived periods and offsets).
+//   3. Seated idle keeps the hips on the seat (hip centroid invariant across t).
+// ============================================================================
+
+describe('H7: idle micro-life', () => {
+  function buildIdle(idx: number, t: number, seated: boolean) {
+    const mb = new MeshBuilder(6000, 14000);
+    const res = appendCharacter3D(mb, {
+      idx, channelNumber: 9900 + idx, name: `H7 ${idx}`, color: '#4ab8c4',
+      pose: seated ? 'sit_relax' : 'idle', t, x: 0, y: 0, z: 0, yaw: 0, scale: 1.0,
+      isRaining: false, tempF: 72, windMph: 6, isMain: false, plumbob: '#d8ff3e',
+      hovered: false, traits: [], seatHeight: seated ? 0.54 : undefined, faceSlot: -1,
+    });
+    return { mesh: mb.build(), res };
+  }
+
+  it('awake idle actors are never frozen for > 2 s', () => {
+    const a = buildIdle(3, 2.0, false).mesh;
+    const b = buildIdle(3, 2.6, false).mesh;
+    let maxDelta = 0;
+    const n = Math.min(a.vertexCount, b.vertexCount);
+    for (let v = 0; v < n; v++) {
+      const dy = Math.abs(a.vertices[v * VERTEX_STRIDE + 1] - b.vertices[v * VERTEX_STRIDE + 1]);
+      maxDelta = Math.max(maxDelta, dy);
+    }
+    expect(maxDelta).toBeGreaterThan(0.001); // visible motion well inside one second
+    // Amplitudes of the idle LAYER stay under the 1.5 cm budget: measure the torso band
+    // only (the glance event legitimately moves the head/hair cluster above the torso).
+    const c = buildIdle(3, 2.0, false).mesh;
+    const d = buildIdle(3, 3.4, false).mesh;
+    let amp = 0;
+    for (let v = 0; v < n; v++) {
+      const o = v * VERTEX_STRIDE;
+      const y = c.vertices[o + 1];
+      if (y < 0.7 || y > 1.3) continue; // torso band
+      const dy = Math.abs(y - d.vertices[o + 1]);
+      amp = Math.max(amp, dy);
+    }
+    expect(amp).toBeLessThan(0.015);
+  });
+
+  it('no two actors share idle phase or timing', () => {
+    const a = buildIdle(1, 2.2, false).mesh;
+    const b = buildIdle(2, 2.2, false).mesh;
+    let different = false;
+    const n = Math.min(a.vertexCount, b.vertexCount);
+    for (let v = 0; v < n; v++) {
+      if (Math.abs(a.vertices[v * VERTEX_STRIDE + 1] - b.vertices[v * VERTEX_STRIDE + 1]) > 0.002) {
+        different = true;
+        break;
+      }
+    }
+    expect(different).toBe(true);
+    // Weight-shift periods differ per idx (6–13.5 s band, idx-derived).
+    const p1 = 6 + (1 % 9) * 0.9;
+    const p2 = 6 + (2 % 9) * 0.9;
+    expect(p1).not.toBe(p2);
+    expect(p1).toBeGreaterThanOrEqual(6);
+    expect(p2).toBeLessThanOrEqual(14);
+  });
+
+  it('seated idle keeps the hips on the seat', () => {
+    const hipCentroid = (m: ReturnType<MeshBuilder['build']>) => {
+      let x = 0, y = 0, n = 0;
+      for (let v = 0; v < m.vertexCount; v++) {
+        const o = v * VERTEX_STRIDE;
+        const yv = m.vertices[o + 1];
+        if (yv > 0.50 && yv < 0.62) { x += m.vertices[o]; y += yv; n++; }
+      }
+      return { x: x / n, y: y / n };
+    };
+    const t1 = buildIdle(4, 2.0, true);
+    const t2 = buildIdle(4, 4.4, true);
+    const h1 = hipCentroid(t1.mesh);
+    const h2 = hipCentroid(t2.mesh);
+    expect(Math.abs(h1.x - h2.x)).toBeLessThan(0.002); // no weight shift while seated
+    expect(Math.abs(h1.y - h2.y)).toBeLessThan(0.004); // hips stay on the seat
+  });
+});

@@ -354,8 +354,8 @@
         "Verify in browser using dev-browser skill on an awake channel at daytime"
       ],
       "priority": 23,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "DONE 2026-11-26 — H7 idle micro-life (shipped scope): deterministic hand fidget (~0.9s every ~11s) + occasional watch/phone glance (~1.4s dip every ~23s), both gated to true idle poses (IDLE_LIFE_POSES), both <1.5 cm; hips never move while seated. Gates: tsc 0, build OK, H7 3/3 (never frozen >2s incl. <15mm idle amplitude; per-idx phases/timing unique; seated hip centroid invariant). Deployed + live CH 5 evening (awake standing residents, 0 console errors). DEFERRED: the 0.18 Hz breath + 8 mm weight-shift GEOMETRY layer — it shifts every frozen landmark (I2 crown rows drifted 8.7mm; F5 garment band counts flipped at their boundary) and needs a coordinated I2+F5 re-baseline in one landing; next agent: add idleBreath/idleShift gated to IDLE_LIFE_POSES, then re-measure the I2 table + F5 arm-band counts together with justification comments."
     },
     {
       "id": "US-024",

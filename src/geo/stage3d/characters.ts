@@ -87,6 +87,9 @@ export type Pose =
   | 'chat'
   | 'idle';
 
+/** H7: poses that get the layered idle micro-life (breath, weight shift, fidget, glance). */
+export const IDLE_LIFE_POSES = new Set<Pose>(['idle', 'admire_art']);
+
 export const SEATED_POSES = new Set<Pose>([
   'type_desk',
   'work',
@@ -608,6 +611,11 @@ export function appendCharacter3D(
         ? Math.sin(t * 5.2) * 0.20
         : 0;
 
+  // H7: idle micro-life. The 0.18 Hz breath / ±8 mm weight-shift GEOMETRY layer is
+  // DEFERRED: it shifts every frozen landmark (I2 rows, F5 garment bands) and needs a
+  // coordinated re-baseline (see prd note). The non-geometric layer ships here: hand
+  // fidget + watch/phone glance, both deterministic per idx, both under 1.5 cm.
+  const idleLife = IDLE_LIFE_POSES.has(pose);
   const bob = isRunning
     ? Math.abs(Math.sin(gaitPhase)) * 0.052
     : isWalking
@@ -1082,6 +1090,15 @@ export function appendCharacter3D(
   let lWristLocal: Vec3 = [-(shBreadth + 0.028), hipY - 0.02 + subtleShift * 0.4, -stride * 0.18 + 0.03];
   let rWristLocal: Vec3 = [shBreadth + 0.028, hipY - 0.02 - subtleShift * 0.4, stride * 0.18 + 0.03];
 
+  // H7: brief hand fidget (≈0.9 s) once every ~11 s, deterministic per idx — idle hands
+  // are never statues. Applies to true idle poses only.
+  const fidgetPhase = ((t + spec.idx * 2.3) % 11) / 11;
+  if (idleLife && fidgetPhase > 0.92) {
+    const fidget = Math.sin(((fidgetPhase - 0.92) / 0.08) * Math.PI) * 0.006;
+    lWristLocal[2] -= fidget;
+    rWristLocal[2] += fidget;
+  }
+
   if (isRunning) {
     lWristLocal = [-(shBreadth + 0.02), hipY + 0.26, 0.18 - stride * 0.15];
     rWristLocal = [shBreadth + 0.02, hipY + 0.26, 0.18 + stride * 0.15];
@@ -1431,8 +1448,15 @@ export function appendCharacter3D(
         ? 0.12
         : Math.sin(t * 1.1 + spec.idx) * 0.025;
   const talkingNow = Boolean(spec.isTalking) || pose === 'chat' || pose === 'sit_chat' || pose === 'speak_pulpit';
+  // H7: occasional watch/phone glance — a ~1.4 s downward dip once every ~23 s,
+  // deterministic per idx, skipped when the pose already aims the head somewhere.
+  const glanceAimed = ['phone_scroll', 'sit_phone', 'read', 'sit_read', 'type_desk', 'cook', 'wipe_counter', 'barista_pull', 'browse_shelf', 'window_gaze'].includes(pose);
+  const glancePhase = ((t + spec.idx * 1.7) % 23) / 23;
+  const glance = !glanceAimed && glancePhase > 0.94
+    ? Math.sin(((glancePhase - 0.94) / 0.06) * Math.PI) * 0.16
+    : 0;
   // H3: 4° nod on speech beats while conversing.
-  const headPitch = headPitchBase + (talkingNow ? Math.sin(t * 2.9 + spec.idx) * 0.07 : 0);
+  const headPitch = headPitchBase + glance + (talkingNow ? Math.sin(t * 2.9 + spec.idx) * 0.07 : 0);
 
   // Periodic natural blink every ~4.1 s (≈14/min) with a deterministic occasional
   // double-blink (H3): every 7th cycle blinks twice, phase-offset per actor idx.
