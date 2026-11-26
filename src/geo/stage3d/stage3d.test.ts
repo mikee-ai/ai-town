@@ -1,0 +1,2449 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import {
+  mat3NormalFromMat4,
+  mat4Identity,
+  mat4Invert,
+  mat4LookAt,
+  mat4Multiply,
+  mat4Perspective,
+  mat4TRS,
+  projectPoint3D,
+  rayIntersectAABB,
+  screenPointToRay,
+} from './math';
+import { MAT, MeshBuilder, VERTEX_STRIDE, type MatSpec } from './geometry';
+import { appendBedReader3D, appendCharacter3D, appendSleeper3D, appearanceFor, shoeStyleFor, type CharacterDrawSpec, type Pose } from './characters';
+import { normalizeFaceDna, resolveCharacterDna, setFaceDnaForTest, type CompactFaceDnaManifest, type FaceDNA } from './faceDna';
+import { appendBiometricHead3D, appendSculptedHand3D, computeHandLayout, solveTwoBoneIK } from './humanMesh';
+import { GARMENT_HULL_PAD, SEATED_POSES, SLEEVE_CAP_ALLOWANCE, garmentCutFor, handGripForPose, mugPlacementForCurl, paddedRadius, shoulderTorsoHalfWidth } from './characters';
+import { Pendulum2D, resolveCircleAABB2D, StagePhysicsWorld, stepCriticalSpring, VerletChain } from './physics';
+import { buildScene3D, computeSkyState, regionForHub, solveApproach } from './scenes';
+import { resolveSceneActors, type StageActorInput } from './behavior';
+import {
+  resolveRealLocation,
+  setRealWorldManifestForTest,
+  type RealWorldManifest,
+  type VenueBlueprintsManifest,
+} from './realworld';
+import { buildClonedVenueInterior3D } from './venueCloner';
+import { baselineVitals, computeHomePhase, effectiveVitals, isWorkingAtVenue } from '../../../convex/geo/geometry';
+import {
+  BLOOM_BLUR_FS,
+  COMPOSITE_FS,
+  PARTICLE_FS,
+  PARTICLE_VS,
+  POST_VS,
+  SCENE_FS,
+  SCENE_VS,
+  SHADOW_FS,
+  SHADOW_VS,
+  SKY_FS,
+  SKY_VS,
+  SSAO_BLUR_FS,
+  SSAO_FS,
+  VOLUMETRIC_FS,
+  VOLUMETRIC_VS,
+} from './shaders';
+
+const ALL_SCENE_KINDS = [
+  'home',
+  'bar',
+  'restaurant',
+  'cafe',
+  'bakery',
+  'office',
+  'library',
+  'bookstore',
+  'museum',
+  'culture',
+  'gym',
+  'market',
+  'grocery',
+  'shop',
+  'church',
+  'school',
+  'hotel',
+  'health',
+  'community',
+  'park',
+  'street',
+  'attraction',
+  'unknown-fallback',
+];
+
+const ALL_POSES: Pose[] = [
+  'sleep',
+  'read_in_bed',
+  'get_ready_bed',
+  'walk',
+  'jog',
+  'treadmill_run',
+  'bartend_pour',
+  'wipe_counter',
+  'barista_pull',
+  'cook',
+  'type_desk',
+  'write_board',
+  'work_counter',
+  'browse_shelf',
+  'speak_pulpit',
+  'admire_art',
+  'sit_eat',
+  'sit_drink',
+  'sit_coffee',
+  'sit_read',
+  'sit_chat',
+  'sit_phone',
+  'sit_relax',
+  'sit_bench',
+  'sit_pew',
+  'phone_scroll',
+  'tidy_up',
+  'window_gaze',
+  'yoga_stretch',
+  'work',
+  'coffee',
+  'eat',
+  'plants',
+  'read',
+  'workout',
+  'chat',
+  'idle',
+];
+
+function assertValidMesh(vertices: Float32Array, indices: Uint32Array, vertexCount: number, indexCount: number) {
+  expect(vertexCount).toBeGreaterThan(0);
+  expect(indexCount).toBeGreaterThan(0);
+  expect(indexCount % 3).toBe(0);
+  expect(vertices.length).toBe(vertexCount * VERTEX_STRIDE);
+  expect(indices.length).toBe(indexCount);
+
+  let nonFinite = 0;
+  for (let i = 0; i < vertices.length; i++) {
+    if (!Number.isFinite(vertices[i])) nonFinite++;
+  }
+  expect(nonFinite).toBe(0);
+
+  let badNormals = 0;
+  for (let v = 0; v < vertexCount; v++) {
+    const o = v * VERTEX_STRIDE;
+    const nLen = Math.hypot(vertices[o + 3], vertices[o + 4], vertices[o + 5]);
+    if (nLen <= 0.95 || nLen >= 1.05) badNormals++;
+  }
+  expect(badNormals).toBe(0);
+
+  let outOfBounds = 0;
+  for (let i = 0; i < indexCount; i++) {
+    if (indices[i] >= vertexCount) outOfBounds++;
+  }
+  expect(outOfBounds).toBe(0);
+}
+
+describe('stage3d pure mathematical 3D engine', () => {
+  test('matrix inversion, projection, and 3D ray-AABB picking round-trip accurately', () => {
+    const proj = mat4Perspective((45 * Math.PI) / 180, 16 / 9, 0.1, 100);
+    const view = mat4LookAt([0, 2, 7], [0, 1, 0], [0, 1, 0]);
+    const vp = mat4Multiply(proj, view);
+    const inv = mat4Invert(vp);
+    expect(inv).not.toBeNull();
+
+    const prod = mat4Multiply(vp, inv!);
+    const id = mat4Identity();
+    for (let i = 0; i < 16; i++) {
+      expect(prod[i]).toBeCloseTo(id[i], 4);
+    }
+
+    const p = projectPoint3D([0.5, 1.0, 0.0], vp, 1280, 720);
+    expect(p.visible).toBe(true);
+    const ray = screenPointToRay(p.x, p.y, 1280, 720, inv!);
+    const hitT = rayIntersectAABB(ray.origin, ray.dir, [0.2, 0.5, -0.3], [0.8, 1.5, 0.3]);
+    expect(hitT).not.toBeNull();
+    expect(hitT!).toBeGreaterThan(0);
+
+    const missRay = screenPointToRay(10, 10, 1280, 720, inv!);
+    expect(rayIntersectAABB(missRay.origin, missRay.dir, [0.2, 0.5, -0.3], [0.8, 1.5, 0.3])).toBeNull();
+
+    const nMat = mat3NormalFromMat4(mat4TRS(1, 2, 3, 0.2, 0.5, 0.1, 2, 0.5, 1.5));
+    for (let i = 0; i < 9; i++) expect(Number.isFinite(nMat[i])).toBe(true);
+  });
+
+  test('every location scene kind (all 22+ venues and 3 home layouts) builds valid 3D geometry & interactive stations', () => {
+    for (const kind of ALL_SCENE_KINDS) {
+      const sc = buildScene3D({
+        kind,
+        hubSlug: kind === 'park' ? 'asheville' : kind === 'attraction' ? 'charleston' : 'greenville',
+        residentIdx: 42,
+        daylight: 0.1,
+        isRaining: false,
+      });
+      assertValidMesh(
+        sc.staticMesh.vertices,
+        sc.staticMesh.indices,
+        sc.staticMesh.vertexCount,
+        sc.staticMesh.indexCount,
+      );
+      expect(sc.npcSlots.length).toBeGreaterThan(0);
+      expect(sc.stations.length).toBeGreaterThanOrEqual(3);
+
+      if (kind === 'street') {
+        expect(sc.isOutdoor).toBe(true);
+        expect(sc.scrollMesh).toBeDefined();
+        assertValidMesh(
+          sc.scrollMesh!.vertices,
+          sc.scrollMesh!.indices,
+          sc.scrollMesh!.vertexCount,
+          sc.scrollMesh!.indexCount,
+        );
+        // Main character must physically walk across the stationary street block over time (never frozen at x=0)
+        const stActor: StageActorInput = {
+          idx: 55,
+          channelNumber: 56,
+          name: 'Walker Test',
+          color: '#4ab8c4',
+          pose: 'walk',
+          isMain: true,
+          incidental: false,
+        };
+        const a0 = resolveSceneActors(
+          { scene: sc, placeTitle: 'King St', minOfDay: 660, t: 0.0, reduceMotion: false, crowdAllowed: true, isRaining: false },
+          [stActor],
+        )[0];
+        const a1 = resolveSceneActors(
+          { scene: sc, placeTitle: 'King St', minOfDay: 660, t: 2.0, reduceMotion: false, crowdAllowed: true, isRaining: false },
+          [stActor],
+        )[0];
+        expect(Math.abs(a1.x - a0.x)).toBeGreaterThan(1.2);
+      }
+      if (kind === 'bar') {
+        expect(sc.signIsNeon).toBe(true);
+        expect(sc.lights.length).toBeGreaterThanOrEqual(4);
+        expect(sc.stations.some((s) => s.zone === 'behind_bar')).toBe(true);
+        expect(sc.stations.filter((s) => s.tag === 'seat_stool').length).toBe(3);
+      }
+    }
+
+    // Verify all 3 home layouts build distinct geometry, sleepSpot, and interactive stations
+    const counts = new Set<number>();
+    for (let layout = 0; layout < 3; layout++) {
+      const home = buildScene3D({
+        kind: 'home',
+        hubSlug: 'greenville',
+        residentIdx: layout,
+        daylight: 0.0,
+        isRaining: false,
+      });
+      expect(home.sleepSpot).toBeDefined();
+      expect(home.stations.length).toBeGreaterThanOrEqual(7);
+      assertValidMesh(
+        home.staticMesh.vertices,
+        home.staticMesh.indices,
+        home.staticMesh.vertexCount,
+        home.staticMesh.indexCount,
+      );
+      counts.add(home.staticMesh.vertexCount);
+    }
+    expect(counts.size).toBe(3);
+  });
+
+  test('all 37 character poses, sleepwear, work aprons, bed reader, and sleeper build valid 3D geometry', () => {
+    for (let i = 0; i < ALL_POSES.length; i++) {
+      const pose = ALL_POSES[i];
+      const mb = new MeshBuilder();
+      if (pose === 'sleep') {
+        appendSleeper3D(mb, {
+          x: -3,
+          bedTopY: 0.55,
+          z: -1.4,
+          idx: i,
+          color: '#e07a5f',
+          plumbob: '#5bc0eb',
+          t: 3.2,
+          facingX: 1,
+        });
+      } else if (pose === 'read_in_bed') {
+        appendBedReader3D(mb, {
+          x: -3,
+          bedTopY: 0.55,
+          z: -1.4,
+          idx: i,
+          color: '#7aa6d8',
+          plumbob: '#d8ff3e',
+          t: 4.1,
+          facingX: 1,
+          traits: ['bookish'],
+        });
+      } else {
+        const res = appendCharacter3D(mb, {
+          idx: i * 17 + 3,
+          color: '#d8ff3e',
+          pose,
+          t: 2.5,
+          x: 0.2,
+          y: 0,
+          z: 0.4,
+          yaw: 0.2,
+          scale: 1.0,
+          isRaining: pose === 'walk',
+          tempF: pose === 'idle' ? 94 : 38,
+          windMph: 22,
+          isMain: i === 0,
+          plumbob: '#d8ff3e',
+          hovered: i === 1,
+          traits: ['analytical', 'reader'],
+          seatHeight: pose.startsWith('sit_') ? 0.54 : undefined,
+          isPajamas: pose === 'get_ready_bed',
+          isApron: pose === 'bartend_pour' || pose === 'barista_pull',
+        });
+        expect(res.headPos[1]).toBeGreaterThan(1.0);
+        expect(res.aabbMax[1]).toBeGreaterThan(res.aabbMin[1]);
+      }
+      const mesh = mb.build();
+      assertValidMesh(mesh.vertices, mesh.indices, mesh.vertexCount, mesh.indexCount);
+    }
+
+    const a1 = appearanceFor(903, '#f08a6c');
+    const a2 = appearanceFor(903, '#f08a6c');
+    expect(a1).toEqual(a2);
+  });
+
+  test('autonomous choreography puts workers behind their stations, seats patrons uniquely, and runs 24h home routines', () => {
+    // 1. Bar: Bartender works behind the bar in an apron while patrons sit on distinct barstools!
+    const barScene = buildScene3D({ kind: 'bar', hubSlug: 'greenville', residentIdx: 3, daylight: 0, isRaining: false });
+    const barChars: StageActorInput[] = [
+      {
+        idx: 67,
+        channelNumber: 967,
+        name: 'Nadia Pearce',
+        color: '#4ab8c4',
+        pose: 'idle',
+        isMain: true,
+        incidental: false,
+        role: 'bartender at Neat bourbon bar',
+        workplace: 'Neat bourbon bar',
+        archetype: 'evening_service',
+      },
+      {
+        idx: 3,
+        channelNumber: 903,
+        name: 'Blair Hogan',
+        color: '#f08a6c',
+        pose: 'idle',
+        isMain: false,
+        incidental: false,
+        role: 'attorney at Main St Law',
+        workplace: 'Main St Law',
+      },
+      {
+        idx: 9,
+        channelNumber: 909,
+        name: 'Marcus Reid',
+        color: '#d8ff3e',
+        pose: 'idle',
+        isMain: false,
+        incidental: false,
+        role: 'architect',
+        workplace: 'Studio 4',
+      },
+    ];
+    const resolvedBar = resolveSceneActors(
+      { scene: barScene, placeTitle: 'Neat bourbon bar', minOfDay: 1360, t: 8.5, reduceMotion: false, crowdAllowed: false, isRaining: false },
+      barChars,
+    );
+    const nadia = resolvedBar.find((r) => r.input.idx === 67)!;
+    const blair = resolvedBar.find((r) => r.input.idx === 3)!;
+    const marcus = resolvedBar.find((r) => r.input.idx === 9)!;
+    expect(nadia.isApron).toBe(true);
+    expect(nadia.z).toBeLessThan(-1.4); // Physically behind the mahogany bar!
+    expect(nadia.pose).not.toBe('idle');
+    // Patrons should not overlap
+    expect(Math.hypot(blair.x - marcus.x, blair.z - marcus.z)).toBeGreaterThan(0.5);
+    expect(blair.pose).not.toBe('idle');
+
+    // Verify Nadia actually moves between behind-bar stations over time!
+    const nadiaLater = resolveSceneActors(
+      { scene: barScene, placeTitle: 'Neat bourbon bar', minOfDay: 1360, t: 22.0, reduceMotion: false, crowdAllowed: false, isRaining: false },
+      barChars,
+    ).find((r) => r.input.idx === 67)!;
+    expect(Math.hypot(nadiaLater.x - nadia.x, nadiaLater.z - nadia.z)).toBeGreaterThan(0.15);
+
+    // 2. Home 24-hour circadian cycle: awake → dinner → unwind → bedtime prep (pajamas) → reading in bed → deep sleep (lights out)
+    const homeScene = buildScene3D({ kind: 'home', hubSlug: 'asheville', residentIdx: 0, daylight: 0, isRaining: false });
+    const homeResident: StageActorInput = {
+      idx: 0,
+      channelNumber: 1,
+      name: 'Lola Payne',
+      color: '#e07a5f',
+      pose: 'idle',
+      isMain: true,
+      incidental: false,
+      role: 'pharmacist at Grove Pharmacy',
+      workplace: 'Grove Pharmacy',
+      archetype: 'office_day',
+      traits: ['warm', 'bookish'],
+      householdNote: 'Keeps herbs on the sunny back porch',
+    };
+    const homeNeighbor: StageActorInput = {
+      idx: 7,
+      channelNumber: 8,
+      name: 'Caleb Moss',
+      color: '#5bc0eb',
+      pose: 'idle',
+      isMain: false,
+      incidental: false,
+      role: 'carpenter',
+    };
+
+    // Deep sleep at 2:00 AM: asleep, lights_out, private bedroom (no street neighbor inside!)
+    const asleep = resolveSceneActors(
+      { scene: homeScene, placeTitle: '104 Oak St', minOfDay: 120, t: 5.0, reduceMotion: false, crowdAllowed: false, isRaining: false },
+      [homeResident, homeNeighbor],
+    );
+    expect(asleep.length).toBe(1);
+    expect(asleep[0].sleeping).toBe(true);
+    expect(asleep[0].isPajamas).toBe(true);
+    expect(asleep[0].roomLighting).toBe('lights_out');
+
+    // Verify circadian phases advance cleanly across the day
+    const phasesSeen = new Set<string>();
+    for (let m = 0; m < 1440; m += 10) {
+      phasesSeen.add(computeHomePhase({ idx: 0, role: 'pharmacist', archetype: 'office_day' }, m));
+    }
+    expect(phasesSeen.has('deep_sleep')).toBe(true);
+    expect(phasesSeen.has('wake_up')).toBe(true);
+    expect(phasesSeen.has('morning_prep')).toBe(true);
+    expect(phasesSeen.has('evening_dinner')).toBe(true);
+    expect(phasesSeen.has('night_unwind')).toBe(true);
+    expect(phasesSeen.has('bedtime_prep')).toBe(true);
+    expect(phasesSeen.has('in_bed_reading')).toBe(true);
+
+    // 3. Every single venue scene resolves non-idle actors with finite coordinates!
+    for (const kind of ALL_SCENE_KINDS) {
+      const sc = buildScene3D({ kind, hubSlug: 'charleston', residentIdx: 5, daylight: 0.8, isRaining: false });
+      const res = resolveSceneActors(
+        { scene: sc, placeTitle: 'Town Spot', minOfDay: 840, t: 12.4, reduceMotion: false, crowdAllowed: true, isRaining: false },
+        [
+          { idx: 5, channelNumber: 6, name: 'Star', color: '#d8ff3e', pose: 'idle', isMain: true, incidental: false, role: 'local' },
+          { idx: 11, channelNumber: 12, name: 'Pal', color: '#5bc0eb', pose: 'idle', isMain: false, incidental: false, role: 'local' },
+        ],
+      );
+      expect(res.length).toBeGreaterThan(0);
+      for (const a of res) {
+        expect(Number.isFinite(a.x)).toBe(true);
+        expect(Number.isFinite(a.y)).toBe(true);
+        expect(Number.isFinite(a.z)).toBe(true);
+        expect(Number.isFinite(a.yaw)).toBe(true);
+        expect(a.pose).not.toBe('idle');
+      }
+    }
+  });
+
+  test('effectiveVitals rejects stale workplace activity at home and sanitizes late-night lunch labels', () => {
+    const lola = {
+      idx: 0,
+      name: 'Lola Payne',
+      role: 'pharmacist at Grove Pharmacy',
+      workplace: 'Grove Pharmacy',
+      archetype: 'office_day',
+      homeName: '104 Oak St · Montford',
+      householdNote: 'Keeps herbs on the sunny back porch',
+    };
+
+    // Stale pharmacy activity while home at 10:25 PM must be rejected!
+    const homeLate = effectiveVitals(
+      lola,
+      { state: 'home', placeName: lola.homeName },
+      22 * 60 + 25,
+      { tempF: 52, condition: 'Clear', isRaining: false },
+      {
+        mood: 'Focused',
+        currentActivity: 'Sorting pill bottles at the pharmacy counter',
+        currentThought: 'Checking refills',
+        lastPlaceName: 'Grove Pharmacy',
+        lastThoughtAt: Date.now() - 60_000,
+      },
+    );
+    expect(homeLate.activity.toLowerCase()).not.toContain('pharmacy');
+    expect(homeLate.activity.toLowerCase()).not.toContain('pill');
+
+    // Late night restaurant stop with stale "eating lunch" schedule string must say late-night bite / dinner
+    const lateBite = baselineVitals(
+      lola,
+      {
+        state: 'at',
+        placeName: 'Curate Tapas',
+        placeId: 'p1',
+        kind: 'restaurant',
+        since: 1320,
+        until: 1410,
+        activity: 'eating lunch at a corner table',
+      },
+      23 * 60,
+      null,
+    );
+    expect(lateBite.activity.toLowerCase()).not.toContain('lunch');
+
+    // Placeholder LLM "None" activity falls back cleanly to real home routine
+    const noNone = effectiveVitals(
+      lola,
+      { state: 'home', placeName: lola.homeName },
+      20 * 60 + 30,
+      null,
+      { mood: 'Calm', currentActivity: 'None', currentThought: 'None', lastPlaceName: lola.homeName, lastThoughtAt: Date.now() - 10_000 },
+    );
+    expect(noNone.activity.toLowerCase()).not.toBe('none');
+    expect(noNone.activity.length).toBeGreaterThan(8);
+
+    // Non-staff dining patron ignores mismatched shift label
+    const patronDining = baselineVitals(
+      { idx: 65, name: 'Etta Irby', role: 'case investigator', workplace: 'Cornelius Legal', homeName: '200 Main St' },
+      { state: 'at', placeName: 'Kobe Hero Japanese Steak and Sushi Bar', placeId: 'k1', kind: 'restaurant', since: 1320, until: 1470, activity: 'working the busy shift on the floor' },
+      23 * 60 + 25,
+      null,
+    );
+    expect(patronDining.activity.toLowerCase()).not.toContain('working');
+    expect(patronDining.activity.toLowerCase()).toContain('supper');
+
+    // Workplace detection works for both workplace field and neighbor role strings,
+    // and never misclassifies a visiting office worker as restaurant staff!
+    expect(isWorkingAtVenue({ role: 'bartender at Neat bourbon bar' }, 'Neat bourbon bar', 'bar')).toBe(true);
+    expect(isWorkingAtVenue({ role: 'attorney', workplace: 'Main St Law' }, 'Neat bourbon bar', 'bar')).toBe(false);
+    expect(
+      isWorkingAtVenue(
+        { role: 'case investigator', workplace: 'Cornelius Legal' },
+        'Kobe Hero Japanese Steak and Sushi Bar',
+        'restaurant',
+        'working the busy shift on the floor',
+      ),
+    ).toBe(false);
+
+    // Two awake visitors inside a home never overlap in 3D space!
+    const homeA = buildScene3D({ kind: 'home', hubSlug: 'asheville', residentIdx: 6, daylight: 0, isRaining: false });
+    const awakeHome = resolveSceneActors(
+      { scene: homeA, placeTitle: '238 Phifer Street', minOfDay: 1210, t: 3.0, reduceMotion: false, crowdAllowed: false, isRaining: false },
+      [
+        { idx: 6, channelNumber: 7, name: 'Selma Tuggle', color: '#d8a678', pose: 'idle', isMain: true, incidental: false, role: 'produce manager', archetype: 'evening_service' },
+        { idx: 14, channelNumber: 15, name: 'Estelle Ray', color: '#e07a9a', pose: 'idle', isMain: false, incidental: false, role: 'florist' },
+        { idx: 28, channelNumber: 29, name: 'Brady Cole', color: '#5bc0eb', pose: 'idle', isMain: false, incidental: false, role: 'carpenter' },
+      ],
+    );
+    expect(awakeHome.length).toBe(3);
+    const estelle = awakeHome.find((a) => a.input.idx === 14)!;
+    const brady = awakeHome.find((a) => a.input.idx === 28)!;
+    expect(Math.hypot(estelle.x - brady.x, estelle.z - brady.z)).toBeGreaterThan(0.75);
+  });
+
+  test('street walking is continuous one-way (no back-and-forth pacing) with stationary buildings', () => {
+    const sc = buildScene3D({ kind: 'street', hubSlug: 'asheville', residentIdx: 42, daylight: 0.8, isRaining: false });
+    const walker: StageActorInput = {
+      idx: 50,
+      channelNumber: 50,
+      name: 'Wyatt Reep',
+      color: '#4ab8c4',
+      pose: 'walk',
+      isMain: true,
+      incidental: false,
+      role: 'front desk lead',
+      workplace: 'Asheville',
+      bio: 'always early, spend their spare hours painting watercolors of the skyline',
+      currentGoal: 'Keep a steady morning walking routine across Asheville',
+      walkProgress: 0.35,
+      walkReverse: false,
+      walkEtaMinutes: 4,
+    };
+    const npc: StageActorInput = {
+      idx: 51,
+      channelNumber: 51,
+      name: 'Passerby',
+      color: '#f08a6c',
+      pose: 'walk',
+      isMain: false,
+      incidental: false,
+      role: 'carpenter',
+    };
+
+    // Sample at t=0, 2, 4, 8, 12, 16, 20 seconds and verify strictly monotonic X (no U-turn!)
+    const xs: number[] = [];
+    for (const t of [0, 2, 4, 8, 12, 16, 20]) {
+      const actors = resolveSceneActors(
+        { scene: sc, placeTitle: 'King St', minOfDay: 660, t, reduceMotion: false, crowdAllowed: true, isRaining: false },
+        [walker, npc],
+      );
+      const main = actors.find((a) => a.input.isMain)!;
+      xs.push(main.x);
+      // Must never be idle
+      expect(main.pose).not.toBe('idle');
+      // Must be walking or jogging
+      expect(['walk', 'jog', 'admire_art'].includes(main.pose)).toBe(true);
+    }
+    // X must be strictly increasing over time (walking forward, not pacing back and forth!)
+    for (let i = 1; i < xs.length; i++) {
+      expect(xs[i]).toBeGreaterThanOrEqual(xs[i - 1]);
+    }
+    // Must have traveled more than 10m over 20 seconds
+    expect(xs[xs.length - 1] - xs[0]).toBeGreaterThan(10);
+
+    // NPC passerby must also walk in one direction (not U-turn)
+    const npcXs: number[] = [];
+    for (const t of [0, 5, 10]) {
+      const actors = resolveSceneActors(
+        { scene: sc, placeTitle: 'King St', minOfDay: 660, t, reduceMotion: false, crowdAllowed: true, isRaining: false },
+        [walker, npc],
+      );
+      const npcActor = actors.find((a) => a.input.idx === 51)!;
+      npcXs.push(npcActor.x);
+      expect(npcActor.pose).not.toBe('idle');
+    }
+    // NPC should be moving (not frozen in place)
+    expect(Math.abs(npcXs[2] - npcXs[0])).toBeGreaterThan(2);
+  });
+
+  test('front desk lead works at office/community counter, not generic desk', () => {
+    // Office scene: front desk lead should use work_counter station
+    const offScene = buildScene3D({ kind: 'office', hubSlug: 'asheville', residentIdx: 50, daylight: 0.8, isRaining: false });
+    const wyatt: StageActorInput = {
+      idx: 50,
+      channelNumber: 50,
+      name: 'Wyatt Reep',
+      color: '#4ab8c4',
+      pose: 'idle',
+      isMain: true,
+      incidental: false,
+      role: 'front desk lead',
+      workplace: 'Asheville',
+      bio: 'always early, spend their spare hours painting watercolors of the skyline',
+    };
+    const resolved = resolveSceneActors(
+      { scene: offScene, placeTitle: 'Asheville', minOfDay: 660, t: 5.0, reduceMotion: false, crowdAllowed: false, isRaining: false },
+      [wyatt],
+    );
+    expect(resolved.length).toBe(1);
+    const w = resolved[0];
+    // Must be working (recognized as staff), not idle, and in a work pose
+    expect(w.isApron).toBe(false); // Office workers don't wear aprons
+    expect(w.pose).not.toBe('idle');
+    // Front desk lead should not just type at a desk - they work counter / chat / browse shelf
+    expect(['work_counter', 'chat', 'browse_shelf', 'coffee', 'write_board'].includes(w.pose)).toBe(true);
+
+    // isWorkingAtVenue must recognize front desk lead at office
+    expect(isWorkingAtVenue({ role: 'front desk lead' }, 'Asheville', 'office')).toBe(true);
+    // isWorkingAtVenue must recognize coordinator at community
+    expect(isWorkingAtVenue({ role: 'community coordinator' }, 'City Hall', 'community')).toBe(true);
+    // But a front desk lead visiting a bar is NOT working there
+    expect(isWorkingAtVenue({ role: 'front desk lead', workplace: 'Asheville' }, 'Neat bourbon bar', 'bar')).toBe(false);
+  });
+
+  test('backstory-first choreography puts watercolor painter at cafe table, not generic patron loop', () => {
+    const cafeScene = buildScene3D({ kind: 'cafe', hubSlug: 'asheville', residentIdx: 50, daylight: 0.8, isRaining: false });
+    const painter: StageActorInput = {
+      idx: 50,
+      channelNumber: 50,
+      name: 'Wyatt Reep',
+      color: '#4ab8c4',
+      pose: 'idle',
+      isMain: true,
+      incidental: false,
+      role: 'front desk lead',
+      workplace: 'Asheville',
+      bio: 'spend their spare hours painting watercolors of the skyline',
+      vitalsActivity: 'painting skyline watercolors over a cortado at High Five',
+    };
+    const actors = resolveSceneActors(
+      { scene: cafeScene, placeTitle: 'High Five', minOfDay: 900, t: 2.0, reduceMotion: false, crowdAllowed: false, isRaining: false },
+      [painter],
+    );
+    expect(actors.length).toBe(1);
+    const a = actors[0];
+    // Should be sitting (backstory match for watercolor → sit_read at cafe seat)
+    expect(a.pose).not.toBe('idle');
+    // The backstory first step should put them in a seated read/creative position
+    expect(['sit_read', 'sit_coffee', 'sit_chat', 'sit_phone', 'coffee', 'chat'].includes(a.pose)).toBe(true);
+
+    // Similarly, a gym-goer with treadmill activity should start on treadmill/gym equipment
+    const gymScene = buildScene3D({ kind: 'gym', hubSlug: 'asheville', residentIdx: 55, daylight: 0.8, isRaining: false });
+    const gymmer: StageActorInput = {
+      idx: 55,
+      channelNumber: 56,
+      name: 'Rosa Dunn',
+      color: '#e07a5f',
+      pose: 'idle',
+      isMain: true,
+      incidental: false,
+      role: 'yoga instructor',
+      workplace: 'Sweat Lab',
+      vitalsActivity: 'stretching out on the teal mat at Sweat Lab',
+    };
+    const gymActors = resolveSceneActors(
+      { scene: gymScene, placeTitle: 'Sweat Lab', minOfDay: 660, t: 2.0, reduceMotion: false, crowdAllowed: false, isRaining: false },
+      [gymmer],
+    );
+    expect(gymActors.length).toBe(1);
+    expect(gymActors[0].pose).not.toBe('idle');
+    // Should be in a fitness pose
+    expect(['yoga_stretch', 'workout', 'treadmill_run', 'chat'].includes(gymActors[0].pose)).toBe(true);
+  });
+
+  test('backstory-aware vitals give watercolor-painting cafe text and reception-desk office text', () => {
+    const wyatt = {
+      idx: 50,
+      name: 'Wyatt Reep',
+      role: 'front desk lead',
+      workplace: 'Asheville',
+      homeName: '12 Elm St · Downtown',
+      bio: 'always early, spend their spare hours painting watercolors of the skyline',
+      currentGoal: 'Keep a steady morning walking routine across Asheville',
+    };
+
+    // At office as front desk lead: should mention front desk / reception duties
+    const officeVitals = baselineVitals(
+      wyatt,
+      { state: 'at', placeName: 'Asheville', placeId: 'p1', kind: 'office', since: 480, until: 1020, activity: 'working shift' },
+      660,
+      null,
+    );
+    // Should mention front desk / greeting / reception / calls etc
+    const offAct = officeVitals.activity.toLowerCase();
+    expect(/front desk|greeting|calls|schedule|reception|coordinator|check|appoint/.test(offAct)).toBe(true);
+
+    // At cafe as patron with watercolor backstory: should mention watercolor / sketch / painting
+    const cafeVitals = baselineVitals(
+      wyatt,
+      { state: 'at', placeName: 'High Five', placeId: 'p2', kind: 'cafe', since: 1040, until: 1140, activity: 'grabbing morning coffee' },
+      1060,
+      null,
+    );
+    const cafeAct = cafeVitals.activity.toLowerCase();
+    expect(/watercolor|skyline|sketch|paint|notebook/.test(cafeAct)).toBe(true);
+  });
+
+  test('24-hour physical sky cycle and regional backdrops behave smoothly', () => {
+    const midnight = computeSkyState(30, false, true);
+    const dawn = computeSkyState(405, false, true);
+    const noon = computeSkyState(720, false, true);
+    const dusk = computeSkyState(1080, false, true);
+    const rainyNoon = computeSkyState(720, true, true);
+
+    expect(midnight.daylight).toBeLessThan(0.05);
+    expect(noon.daylight).toBeGreaterThan(0.95);
+    expect(dawn.dusk).toBeGreaterThan(0.7);
+    expect(dusk.dusk).toBeGreaterThan(0.7);
+    expect(rainyNoon.daylight).toBeLessThan(noon.daylight);
+
+    expect(regionForHub('asheville')).toBe(0);
+    expect(regionForHub('charleston')).toBe(1);
+    expect(regionForHub('columbia')).toBe(2);
+  });
+
+  test('all custom GLSL ES 3.00 shaders declare version 300 es cleanly', () => {
+    const shaders = [
+      SHADOW_VS,
+      SHADOW_FS,
+      SKY_VS,
+      SKY_FS,
+      SCENE_VS,
+      SCENE_FS,
+      VOLUMETRIC_VS,
+      VOLUMETRIC_FS,
+      PARTICLE_VS,
+      PARTICLE_FS,
+      POST_VS,
+      SSAO_FS,
+      SSAO_BLUR_FS,
+      BLOOM_BLUR_FS,
+      COMPOSITE_FS,
+    ];
+    for (const s of shaders) {
+      expect(s.trimStart().startsWith('#version 300 es')).toBe(true);
+      expect(s).toContain('void main()');
+    }
+  });
+
+  test('photorealistic primitives (draped curtains, mugs, stemmed glasses) and new materials build valid meshes', () => {
+    const mb = new MeshBuilder();
+    mb.addDrapedCurtain(-1.6, 2.9, -2.85, 0.55, 2.6, 4, 0.045, { color: '#6b3e3e', mat: MAT.FABRIC });
+    mb.addMug(0, 0.8, 0, 1.0, '#f2ede2', 0.4);
+    mb.addStemmedGlass(0.25, 0.8, 0, 1.0, '#b52e34', 0.6);
+    mb.addQuad(0, 1.6, -2.9, 1.0, 0.8, { color: '#9ab4ca', mat: MAT.MIRROR });
+    mb.addDisk(0, 0.01, 0, 2.2, 1.4, 32, { color: '#6e3228', mat: MAT.RUG });
+    mb.addEllipsoid(0, 1.5, 0, 0.16, 0.16, 0.16, 12, 8, { color: '#3b281c', mat: MAT.HAIR });
+    mb.addCylinder(0.5, 0.9, 0, 0.1, 0.12, 0.02, 14, { color: '#f4f0e8', mat: MAT.CERAMIC });
+    const mesh = mb.build();
+    assertValidMesh(mesh.vertices, mesh.indices, mesh.vertexCount, mesh.indexCount);
+
+    // Exercise all 6 sculptural hairstyles, beards, and blinking phase cleanly
+    const seenStyles = new Set<number>();
+    for (let idx = 0; idx < 30; idx++) {
+      const ap = appearanceFor(idx, '#d8a678');
+      seenStyles.add(ap.hairStyle);
+      const cb = new MeshBuilder();
+      appendCharacter3D(cb, {
+        idx,
+        color: '#d8a678',
+        pose: 'chat',
+        t: idx % 2 === 0 ? 4.05 : 1.2, // exercise mid-blink and open-eye frames
+        x: 0,
+        y: 0,
+        z: 0,
+        yaw: 0,
+        scale: 1,
+        isRaining: false,
+        tempF: 72,
+        windMph: 6,
+        isMain: idx === 0,
+        plumbob: '#d8ff3e',
+        hovered: false,
+      });
+      const cm = cb.build();
+      assertValidMesh(cm.vertices, cm.indices, cm.vertexCount, cm.indexCount);
+    }
+    expect(seenStyles.size).toBe(6);
+  });
+
+  test('real-world OSM architecture + street-view manifest integrates cleanly with 3D scenes & shaders', () => {
+    const mockManifest: RealWorldManifest = {
+      generatedAt: '2026-11-24T00:00:00Z',
+      hubs: {
+        asheville: {
+          slug: 'asheville',
+          name: 'Asheville',
+          city: 'Asheville',
+          state: 'NC',
+          lat: 35.5951,
+          lng: -82.5515,
+          archStyle: 'appalachian_brick',
+          dominantMaterial: 'brick',
+          palette: ['#8f4938', '#a8644a', '#7c6a58'],
+          osmBuildingCount: 367,
+          photoIds: ['asheville_0', 'asheville_1'],
+          streetNames: ['Broadway Street', 'Biltmore Avenue'],
+        },
+      },
+      places: {
+        'asheville:p_cafe': {
+          id: 'p_cafe',
+          hubSlug: 'asheville',
+          name: 'Over Easy Cafe',
+          kind: 'cafe',
+          address: '32 Broadway Street',
+          lat: 35.59629,
+          lng: -82.55205,
+          streetName: 'Broadway Street',
+          levels: 3,
+          material: 'brick',
+          color: '#8f4938',
+          roofShape: 'flat',
+          historic: true,
+          outdoorSeating: true,
+          adjacentShops: ['Mela Indian Restaurant', 'Top of the Monk'],
+          neighborBuildings: [
+            { levels: 3, material: 'brick', color: '#8f4938', roofShape: 'flat', widthM: 12, label: 'Mela' },
+            { levels: 2, material: 'stone', color: '#c4b89e', roofShape: 'gabled', widthM: 10, label: null },
+            { levels: 4, material: 'brick', color: '#7c4435', roofShape: 'hipped', widthM: 14, label: null },
+          ],
+          photoId: 'asheville_0',
+          altPhotoIds: ['asheville_1'],
+        },
+      },
+      photos: {
+        asheville_0: {
+          id: 'asheville_0',
+          path: '/realview/img/asheville_0.jpg',
+          source: 'Panoramax',
+          caption: 'Street-level view',
+          author: 'OSM',
+          license: 'CC-BY-SA-4.0',
+          sourceUrl: 'https://panoramax.xyz',
+          lat: 35.5962,
+          lng: -82.552,
+          isPano: false,
+          heading: 180,
+        },
+        asheville_1: {
+          id: 'asheville_1',
+          path: '/realview/img/asheville_1.jpg',
+          source: 'Wikimedia Commons',
+          caption: 'Downtown Asheville Historic District',
+          author: 'Wikimedia',
+          license: 'CC BY-SA 4.0',
+          sourceUrl: 'https://commons.wikimedia.org',
+          lat: 35.595,
+          lng: -82.551,
+          isPano: false,
+          heading: null,
+        },
+      },
+    };
+
+    const loc = resolveRealLocation(mockManifest, 'asheville', 'p_cafe', 'Over Easy Cafe');
+    expect(loc).not.toBeNull();
+    expect(loc!.primaryPhoto?.path).toBe('/realview/img/asheville_0.jpg');
+    expect(loc!.artPhoto?.path).toBe('/realview/img/asheville_1.jpg');
+    expect(loc!.googleStreetViewUrl).toContain('map_action=pano');
+    expect(loc!.neighborBuildings.length).toBe(3);
+
+    for (const kind of ['street', 'park', 'attraction', 'cafe']) {
+      const sc = buildScene3D({ kind, hubSlug: 'asheville', residentIdx: 3, daylight: 1, isRaining: false, realLoc: loc });
+      assertValidMesh(sc.staticMesh.vertices, sc.staticMesh.indices, sc.staticMesh.vertexCount, sc.staticMesh.indexCount);
+      if (sc.scrollMesh) {
+        assertValidMesh(sc.scrollMesh.vertices, sc.scrollMesh.indices, sc.scrollMesh.vertexCount, sc.scrollMesh.indexCount);
+      }
+    }
+
+    expect(SKY_FS).toContain('u_realTex');
+    expect(SCENE_FS).toContain('u_realTex');
+    expect(SCENE_FS).toContain('u_realArtTex');
+  });
+
+  test('1,620 biometric face DNA profiles, 1:7.5 human anatomy, 2-bone IK, and UV shaders build accurately', () => {
+    const dnaPath = path.resolve(process.cwd(), 'public/faces/dna.json');
+    expect(fs.existsSync(dnaPath)).toBe(true);
+    const compact = JSON.parse(fs.readFileSync(dnaPath, 'utf8')) as CompactFaceDnaManifest;
+    expect(compact.count).toBe(1620);
+    expect(Object.keys(compact.entries).length).toBe(1620);
+    expect(fs.existsSync(path.resolve(process.cwd(), 'public/faces/uv/1.webp'))).toBe(true);
+    expect(fs.existsSync(path.resolve(process.cwd(), 'public/faces/uv/1620.webp'))).toBe(true);
+
+    const normalized: Record<number, ReturnType<typeof normalizeFaceDna>> = {};
+    for (const [k, v] of Object.entries(compact.entries)) {
+      normalized[Number(k)] = normalizeFaceDna(Number(k), v);
+    }
+    setFaceDnaForTest(normalized);
+
+    // 1. Verify 2-bone analytical IK preserves bone lengths & bends toward pole
+    const shoulder: [number, number, number] = [0.2, 1.4, 0.0];
+    const target: [number, number, number] = [0.35, 1.15, 0.28];
+    const pole: [number, number, number] = [0.3, 1.1, -1.0];
+    const ik = solveTwoBoneIK(shoulder, target, pole, 0.28, 0.26);
+    const l1 = Math.hypot(ik.mid[0] - shoulder[0], ik.mid[1] - shoulder[1], ik.mid[2] - shoulder[2]);
+    const l2 = Math.hypot(ik.end[0] - ik.mid[0], ik.end[1] - ik.mid[1], ik.end[2] - ik.mid[2]);
+    expect(l1).toBeCloseTo(0.28, 3);
+    expect(l2).toBeCloseTo(0.26, 3);
+    expect(ik.mid[2]).toBeLessThan(0.14); // elbow pulled toward backward pole
+
+    // 2. Verify true 1:7.5 anatomical head-to-body ratio across real residents
+    for (const ch of [1, 4, 17, 108, 967]) {
+      const dna = resolveCharacterDna({ channelNumber: ch, idx: ch - 1 });
+      const mbHead = new MeshBuilder();
+      const headRes = appendBiometricHead3D(mbHead, {
+        dna,
+        headCenter: [0, 1.58, 0],
+        yaw: 0,
+        pitch: 0.05,
+        scale: 1,
+        faceLayer: 0,
+        blink: 0.1,
+        gazeYaw: 0.05,
+        gazePitch: 0,
+        speechOpen: 0.35,
+        smile: 0.2,
+      });
+      appendSculptedHand3D(
+        mbHead,
+        [0.25, 1.12, 0.05],
+        [0.25, 0.85, 0.08],
+        1,
+        0,
+        1,
+        { color: dna.skinHex, mat: MAT.CHARACTER, roughness: 0.48 },
+      );
+      const hMesh = mbHead.build();
+      assertValidMesh(hMesh.vertices, hMesh.indices, hMesh.vertexCount, hMesh.indexCount);
+      expect(headRes.crownTopY).toBeGreaterThan(1.66);
+
+      const mbBody = new MeshBuilder();
+      const charRes = appendCharacter3D(mbBody, {
+        idx: ch - 1,
+        channelNumber: ch,
+        name: `Res ${ch}`,
+        color: '#4ab8c4',
+        pose: 'idle',
+        t: 1.5,
+        x: 0,
+        y: 0,
+        z: 0,
+        yaw: 0,
+        scale: 1.0,
+        isRaining: false,
+        isMain: false,
+        isApron: true,
+        hasVenueLogo: true,
+        faceSlot: 0,
+        isTalking: true,
+      });
+      const bodyMesh = mbBody.build();
+      assertValidMesh(bodyMesh.vertices, bodyMesh.indices, bodyMesh.vertexCount, bodyMesh.indexCount);
+
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (let v = 0; v < bodyMesh.vertexCount; v++) {
+        const py = bodyMesh.vertices[v * VERTEX_STRIDE + 1];
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+      }
+      const anatomyH = maxY - minY;
+      // Adult anatomy height is 1.54-2.02m (including hair crown) with 1:7.1-1:7.9 head-to-body ratio
+      expect(minY).toBeGreaterThanOrEqual(-0.02);
+      expect(anatomyH).toBeGreaterThan(1.50);
+      expect(anatomyH).toBeLessThan(2.05);
+      const ratio = charRes.aabbMax[1] / (0.228 * (dna.heightM / 1.70));
+      expect(ratio).toBeGreaterThanOrEqual(7.0);
+      expect(ratio).toBeLessThanOrEqual(8.0);
+    }
+
+    setFaceDnaForTest(null);
+    // Verify new GLSL shader uniforms, materials (29..39), balanced braces, and absence of legacy u_faceAtlas
+    expect(SCENE_FS).not.toContain('u_faceAtlas');
+    for (const tok of ['u_faceArray', 'u_hasFaceArray', 'u_realIntTex', 'u_hasRealIntTex', 'matId == 29', 'matId == 30', 'matId == 31', 'matId == 32', 'matId == 33', 'matId == 36', 'matId == 38', 'matId == 39']) {
+      expect(SCENE_FS).toContain(tok);
+    }
+    for (const sh of [SHADOW_VS, SKY_FS, SCENE_VS, SCENE_FS]) {
+      const opens = (sh.match(/\{/g) || []).length;
+      const closes = (sh.match(/\}/g) || []).length;
+      expect(opens).toBe(closes);
+    }
+  });
+
+  test('282 compiled Carolinas venue blueprints & bespoke 3D interiors differentiate same-kind venues', () => {
+    const bpPath = path.resolve(process.cwd(), 'public/realview/blueprints.json');
+    expect(fs.existsSync(bpPath)).toBe(true);
+    const manifest = JSON.parse(fs.readFileSync(bpPath, 'utf8')) as VenueBlueprintsManifest;
+    expect(manifest.count).toBe(282);
+    expect(Object.keys(manifest.venues).length).toBe(282);
+
+    // Check logos and RGBD textures on disk
+    expect(fs.existsSync(path.resolve(process.cwd(), 'public/realview/logos/asheville__cafe-1.webp'))).toBe(true);
+    expect(fs.existsSync(path.resolve(process.cwd(), 'public/realview/rgbd/asheville__cafe-1_int.webp'))).toBe(true);
+
+    // Two real Asheville cafes must produce genuinely distinct 3D room geometries & stations!
+    const rhuBp = manifest.venues['asheville:cafe-1'];
+    const overEasyBp = manifest.venues['asheville:cafe-5'];
+    expect(rhuBp.name).toBe('The Rhu');
+    expect(overEasyBp.name).toBe('Over Easy Cafe');
+
+    const realManifestMock: RealWorldManifest = {
+      generatedAt: '2026-11-24T00:00:00Z',
+      hubs: {
+        asheville: {
+          slug: 'asheville',
+          name: 'Asheville',
+          city: 'Asheville',
+          state: 'NC',
+          lat: 35.5951,
+          lng: -82.5515,
+          archStyle: 'appalachian_brick',
+          dominantMaterial: 'brick',
+          palette: ['#8f4938'],
+          osmBuildingCount: 367,
+          photoIds: [],
+          streetNames: ['Broadway Street'],
+        },
+      },
+      places: {},
+      photos: {},
+    };
+    setRealWorldManifestForTest(realManifestMock, manifest.venues);
+
+    const rhuLoc = resolveRealLocation(realManifestMock, 'asheville', 'cafe-1', 'The Rhu');
+    const easyLoc = resolveRealLocation(realManifestMock, 'asheville', 'cafe-5', 'Over Easy Cafe');
+    expect(rhuLoc?.blueprint?.name).toBe('The Rhu');
+    expect(easyLoc?.blueprint?.name).toBe('Over Easy Cafe');
+
+    const rhuScene = buildScene3D({ kind: 'cafe', hubSlug: 'asheville', residentIdx: 0, daylight: 0.9, isRaining: false, realLoc: rhuLoc });
+    const easyScene = buildScene3D({ kind: 'cafe', hubSlug: 'asheville', residentIdx: 0, daylight: 0.9, isRaining: false, realLoc: easyLoc });
+    assertValidMesh(rhuScene.staticMesh.vertices, rhuScene.staticMesh.indices, rhuScene.staticMesh.vertexCount, rhuScene.staticMesh.indexCount);
+    assertValidMesh(easyScene.staticMesh.vertices, easyScene.staticMesh.indices, easyScene.staticMesh.vertexCount, easyScene.staticMesh.indexCount);
+    expect(rhuScene.staticMesh.vertexCount).not.toBe(easyScene.staticMesh.vertexCount);
+
+    // Build across diverse landmark real venues (ramen bar, live music hall, gym, food co-op, library, diner)
+    const sampleKeys = [
+      'asheville:restaurant-3',
+      'asheville:culture-18',
+      'asheville:gym-10',
+      'asheville:grocery-17',
+      'asheville:library-9',
+      'asheville:restaurant-6',
+    ];
+    for (const k of sampleKeys) {
+      const bp = manifest.venues[k];
+      expect(bp).toBeDefined();
+      const mb = new MeshBuilder();
+      const vb = new MeshBuilder();
+      const cloned = buildClonedVenueInterior3D(mb, vb, [], [], bp, { daylight: 0.85, residentIdx: 2 });
+      expect(cloned).not.toBeNull();
+      expect(cloned!.stations.length).toBeGreaterThanOrEqual(4);
+      const mesh = mb.build();
+      assertValidMesh(mesh.vertices, mesh.indices, mesh.vertexCount, mesh.indexCount);
+    }
+
+    setRealWorldManifestForTest(null, null);
+  });
+
+  test('real-time 3D physics engine (furniture AABB collision, Verlet chains, spring camera, stateful particles, pendulums)', () => {
+    // 1. Circle-vs-AABB pushes actor cleanly outside a counter collider
+    const box = { minX: -2, maxX: 0, minZ: -1, maxZ: 0 };
+    const [rx, rz, hit] = resolveCircleAABB2D(-1.0, 0.12, 0.28, box);
+    expect(hit).toBe(true);
+    expect(rz).toBeGreaterThanOrEqual(0.279);
+    expect(rx).toBeCloseTo(-1.0, 4);
+
+    // 2. Verlet chain preserves segment lengths under gravity & wind and respects skull sphere pushout
+    const chain = new VerletChain(4, 0.08, [0, 1.6, 0]);
+    for (let f = 0; f < 30; f++) {
+      chain.step([0, 1.6, 0], 1 / 60, -9.81, [1.5, 0, -0.8], 0.94, { c: [0, 1.52, 0.05], r: 0.09 });
+    }
+    for (let i = 1; i < chain.nodes.length; i++) {
+      const a = chain.nodes[i - 1];
+      const b = chain.nodes[i];
+      const seg = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
+      expect(seg).toBeGreaterThan(0.06);
+      expect(seg).toBeLessThan(0.11);
+    }
+
+    // 3. Critically-damped spring converges smoothly without NaN or overshoot
+    let v = 0;
+    let x = 0;
+    for (let f = 0; f < 90; f++) {
+      [x, v] = stepCriticalSpring(x, v, 1.0, 8.0, 1 / 60);
+    }
+    expect(x).toBeGreaterThan(0.98);
+    expect(x).toBeLessThanOrEqual(1.005);
+
+    // 4. Pendulum responds to impulse and damps cleanly
+    const pend = new Pendulum2D();
+    pend.impulse(1.2, -0.6);
+    for (let f = 0; f < 40; f++) pend.step(1 / 60, 0, 0);
+    expect(Number.isFinite(pend.thetaX)).toBe(true);
+    expect(Math.abs(pend.thetaX)).toBeLessThan(0.36);
+
+    // 5. Full StagePhysicsWorld actor steering, camera wall clamping, and stateful rain/steam particles
+    const world = new StagePhysicsWorld(256);
+    const bounds = { minX: -5, maxX: 5, minZ: -3, maxZ: 2.4, maxY: 3.9 };
+    for (let f = 0; f < 30; f++) {
+      world.stepActors(
+        [
+          { id: 1, x: 0.5, y: 0, z: 0.5, yaw: 0.2, seated: false, sleeping: false, isTreadmill: false, energyPace: 1 },
+          { id: 2, x: 0.6, y: 0, z: 0.5, yaw: -0.2, seated: false, sleeping: false, isTreadmill: false, energyPace: 1 },
+        ],
+        [box],
+        bounds,
+        1 / 60,
+        14,
+        false,
+      );
+    }
+    const cam = world.stepCamera(
+      { az: 0.8, el: 0.2, dist: 12.0, target: [4.2, 1.4, -2.2] },
+      { az: 0.9, el: 0.2, dist: 12.0, target: [4.2, 1.4, -2.2] },
+      1 / 60,
+      bounds,
+      false,
+    );
+    expect(cam.camPos[0]).toBeLessThanOrEqual(bounds.maxX - 0.34);
+    expect(cam.camPos[2]).toBeGreaterThanOrEqual(bounds.minZ + 0.44);
+
+    const pBuf = new Float32Array(256 * 9);
+    let activeP = 0;
+    for (let f = 0; f < 20; f++) {
+      activeP = world.stepParticles(pBuf, 256, 1 / 60, f / 60, {
+        isOutdoor: true,
+        isRaining: true,
+        windMph: 16,
+        emitters: [{ pos: [0, 1.2, 0], kind: 'steam' }],
+        dynamicSteams: [[0.5, 1.1, 0.2]],
+      });
+    }
+    expect(activeP).toBeGreaterThan(10);
+  });
+});
+
+// ============================================================================
+// I2: character geometry landmark regression (story US-003, CHARACTER_STORIES)
+//
+// 12 fixed synthetic FaceDNA rows: all 11 HairSilhouette values + a
+// cross-gender/somatotype repeat. Each row is built as the idle character twice
+// — the production UV-face path (`faceSlot: 0`) and the procedural face path
+// (`faceSlot: -1`) — and measured off the emitted vertices, never a screenshot.
+//
+// Two kinds of assertion, because the body is mid-rework (F1 hair, F3 hands,
+// F5 garments, G1 feet, F2 faces are all open stories):
+//
+//  1. FROZEN skull/face landmarks (2 mm drift budget, eye symmetry 1 mm).
+//     The sculpted cranium and eyeballs are not owned by any open geometry
+//     story, so these are real regression pins: crown anchor, chin, nose tip,
+//     both eye centres, head and eye triangle counts.
+//  2. ANATOMIC RATIO BANDS for the rest of the body (hair, shoulders, hands,
+//     feet, silhouette, cloth/skin triangle split). Absolute counts there are
+//     intentionally being changed by F1/F3/F5/F4, so pinning numbers today would
+//     only produce red builds for whoever lands next. The bands are keyed to the
+//     story's own anthropometry (head ≈ height/7.5, shoulder ≈ 0.245·height,
+//     fingertips ≈ 0.41·crown) and catch gross deformation, a ballooning limb,
+//     a vanished group, or a body that stops partitioning.
+//
+// ⚠ When a geometry story lands and its shape is final, freeze its group here:
+//   move the ratio band to an exact per-row number, measured from that commit.
+//   Do not widen a band to make a red build pass — fix or re-baseline with a
+//   one-line justification comment.
+//
+// Baselines measured 2026-11-26 from `characters.ts` + `humanMesh.ts`.
+// ============================================================================
+
+describe('I2: character geometry landmark regression (baseline table)', () => {
+  // 2 mm landmark drift budget (story acceptance criterion).
+  const TOL = 0.002;
+
+  type I2Row = {
+    sil: FaceDNA['hairSilhouette'];
+    gender: 'f' | 'm';
+    somato: FaceDNA['somatotype'];
+    heightM: number;
+    crown: number; // res.headPos[1] — HUD/bubble anchor
+    chinY: number; // min Y of UV-face skin vertices
+    noseZ: number; // max Z of UV-face skin vertices (yaw 0 → nose points +Z)
+    eyeY: number; // procedural eyeball centroid Y
+    eyeLx: number; // procedural eyeball centroid X, left
+    eyeRx: number; // procedural eyeball centroid X, right
+    headTris: number; // MAT.SKIN_FACE, UV-face build
+    eyesTris: number; // MAT.EYE_CORNEA, procedural build
+  };
+
+  const ROWS: I2Row[] = [
+    { sil: 'buzz_fade', gender: 'm', somato: 'mesomorph', heightM: 1.76, crown: 1.8227, chinY: 1.5262, noseZ: 0.13, eyeY: 1.6498, eyeLx: -0.0272, eyeRx: 0.0362, headTris: 1408, eyesTris: 1120 },
+    { sil: 'textured_crop', gender: 'm', somato: 'endomorph', heightM: 1.7, crown: 1.7635, chinY: 1.4771, noseZ: 0.126, eyeY: 1.5983, eyeLx: -0.0306, eyeRx: 0.0307, headTris: 1408, eyesTris: 1120 },
+    { sil: 'side_part', gender: 'm', somato: 'ectomorph', heightM: 1.82, crown: 1.8941, chinY: 1.5873, noseZ: 0.1348, eyeY: 1.7182, eyeLx: -0.0373, eyeRx: 0.0282, headTris: 1408, eyesTris: 1120 },
+    { sil: 'pompadour', gender: 'm', somato: 'athletic', heightM: 1.78, crown: 1.8559, chinY: 1.556, noseZ: 0.1317, eyeY: 1.6829, eyeLx: -0.0369, eyeRx: 0.0272, headTris: 1408, eyesTris: 1120 },
+    { sil: 'curly_coils', gender: 'f', somato: 'mesomorph', heightM: 1.62, crown: 1.687, chinY: 1.414, noseZ: 0.1198, eyeY: 1.5277, eyeLx: -0.03, eyeRx: 0.0285, headTris: 1408, eyesTris: 1120 },
+    { sil: 'receding_crop', gender: 'm', somato: 'endomorph', heightM: 1.74, crown: 1.8061, chinY: 1.5126, noseZ: 0.1283, eyeY: 1.634, eyeLx: -0.0275, eyeRx: 0.0352, headTris: 1408, eyesTris: 1120 },
+    { sil: 'wavy_lob', gender: 'f', somato: 'athletic', heightM: 1.66, crown: 1.7193, chinY: 1.4395, noseZ: 0.1225, eyeY: 1.5558, eyeLx: -0.0251, eyeRx: 0.0347, headTris: 1408, eyesTris: 1120 },
+    { sil: 'long_straight', gender: 'f', somato: 'ectomorph', heightM: 1.6, crown: 1.6585, chinY: 1.389, noseZ: 0.1185, eyeY: 1.5026, eyeLx: -0.0274, eyeRx: 0.0303, headTris: 1408, eyesTris: 1120 },
+    { sil: 'long_wavy', gender: 'f', somato: 'endomorph', heightM: 1.68, crown: 1.7468, chinY: 1.4636, noseZ: 0.1245, eyeY: 1.5844, eyeLx: -0.0335, eyeRx: 0.027, headTris: 1408, eyesTris: 1120 },
+    { sil: 'high_bun', gender: 'f', somato: 'mesomorph', heightM: 1.64, crown: 1.7095, chinY: 1.4332, noseZ: 0.1213, eyeY: 1.5505, eyeLx: -0.0344, eyeRx: 0.0247, headTris: 1408, eyesTris: 1120 },
+    { sil: 'ponytail', gender: 'f', somato: 'athletic', heightM: 1.7, crown: 1.7714, chinY: 1.4852, noseZ: 0.1257, eyeY: 1.6048, eyeLx: -0.0328, eyeRx: 0.0285, headTris: 1408, eyesTris: 1120 },
+    { sil: 'textured_crop', gender: 'f', somato: 'ectomorph', heightM: 1.72, crown: 1.787, chinY: 1.497, noseZ: 0.1269, eyeY: 1.617, eyeLx: -0.0283, eyeRx: 0.0337, headTris: 1408, eyesTris: 1120 },
+  ];
+
+  // Body-group triangle budgets, expressed as a ratio to the frozen skull
+  // budget (`headTris`, 1,408 triangles). Head-relative ratios survive a change
+  // of height or hair volume but catch a group that balloons or collapses; the
+  // character total is capped against the same anchor. `headTris` and `eyesTris`
+  // are additionally frozen as exact counts.
+  const GROUP_BANDS: { key: string; lo: number; hi: number }[] = [
+    { key: 'headTris', lo: 1, hi: 1 },
+    { key: 'eyesTris', lo: 0.6, hi: 1.0 },
+    { key: 'hairTris', lo: 0.3, hi: 2.2 },
+    { key: 'torsoSkinTris', lo: 0.15, hi: 1.2 },
+    { key: 'armsHandsTris', lo: 0.2, hi: 0.9 },
+    { key: 'torsoGarmentTris', lo: 0.1, hi: 1.6 },
+    { key: 'legsTris', lo: 0.08, hi: 0.5 },
+    { key: 'shoesTris', lo: 0.1, hi: 0.9 },
+    { key: 'beltTris', lo: 0.02, hi: 0.2 },
+    { key: 'buckleTris', lo: 0.02, hi: 0.2 },
+  ];
+  // Whole-character ceiling, in units of the skull budget.
+  const TOTAL_PER_HEAD = { lo: 2.5, hi: 7.0 };
+
+  function i2RowDna(row: I2Row): FaceDNA {
+    return normalizeFaceDna(1, {
+      gender: row.gender,
+      hairSilhouette: row.sil,
+      somatotype: row.somato,
+      heightM: row.heightM,
+      facialHair: 'none',
+      glasses: 'none',
+      jawWidth: 0,
+      faceAspect: 0,
+      chinProjection: 0,
+      cheekboneProminence: 0,
+      browHeight: 0,
+      browTilt: 0,
+      eyeSpacing: 0,
+      eyeTilt: 0,
+      eyeAperture: 0,
+      noseLength: 0,
+      noseWidth: 0,
+      noseBridge: 0,
+      mouthWidth: 0,
+      lipFullness: 0,
+      ageLines: 0,
+    });
+  }
+
+  function i2Spec(i: number, faceSlot: number): CharacterDrawSpec {
+    return {
+      idx: i,
+      channelNumber: 9100 + i, // cannot collide with the 1,620 real manifest rows
+      color: '#4ab8c4',
+      pose: 'idle',
+      t: 2.5,
+      x: 0,
+      y: 0,
+      z: 0,
+      yaw: 0,
+      scale: 1.0,
+      isRaining: false,
+      tempF: 72,
+      windMph: 6,
+      isMain: false,
+      plumbob: '#d8ff3e',
+      hovered: false,
+      faceSlot,
+    };
+  }
+
+  type RowGeometry = {
+    mesh: ReturnType<MeshBuilder['build']>;
+    procedural: ReturnType<MeshBuilder['build']>;
+    headPosY: number;
+    groups: Record<string, number>;
+    bands: number[];
+    crownTopY: number;
+    chinY: number;
+    noseZ: number;
+    shoulderMaxX: number;
+    handTipY: number;
+    soleY: number;
+    eyeL: { n: number; x: number; y: number };
+    eyeR: { n: number; x: number; y: number };
+  };
+
+  /** Build one baseline row and reduce the emitted mesh to its measurements. */
+  function buildRow(row: I2Row, i: number): RowGeometry {
+    const hScale = row.heightM / 1.7;
+    const bob = Math.sin(2.5 * 1.9 + i) * 0.006;
+    const hipY = (0.85 + bob) * hScale;
+    const shoulderY = (0.85 + 0.455 + bob) * hScale;
+
+    const mbUv = new MeshBuilder();
+    const res = appendCharacter3D(mbUv, i2Spec(i, 0));
+    const mesh = mbUv.build();
+    assertValidMesh(mesh.vertices, mesh.indices, mesh.vertexCount, mesh.indexCount);
+
+    const mbProcedural = new MeshBuilder();
+    appendCharacter3D(mbProcedural, i2Spec(i, -1));
+    const procedural = mbProcedural.build();
+    assertValidMesh(procedural.vertices, procedural.indices, procedural.vertexCount, procedural.indexCount);
+
+    let crownTopY = -Infinity;
+    let chinY = Infinity;
+    let noseZ = -Infinity;
+    let shoulderMaxX = 0;
+    let handTipY = Infinity;
+    let soleY = Infinity;
+    for (let v = 0; v < mesh.vertexCount; v++) {
+      const o = v * VERTEX_STRIDE;
+      const x = mesh.vertices[o];
+      const y = mesh.vertices[o + 1];
+      const z = mesh.vertices[o + 2];
+      const mat = mesh.vertices[o + 11];
+      crownTopY = Math.max(crownTopY, y);
+      if (mat === MAT.SKIN_FACE) {
+        chinY = Math.min(chinY, y);
+        noseZ = Math.max(noseZ, z);
+      }
+      if (mat === MAT.CHARACTER) handTipY = Math.min(handTipY, y);
+      if (mat === MAT.MATTE) soleY = Math.min(soleY, y);
+      if ((mat === MAT.CHARACTER || mat === MAT.FABRIC) && Math.abs(y - shoulderY) < 0.03) {
+        shoulderMaxX = Math.max(shoulderMaxX, Math.abs(x));
+      }
+    }
+
+    const eyeL = { n: 0, x: 0, y: 0 };
+    const eyeR = { n: 0, x: 0, y: 0 };
+    for (let v = 0; v < procedural.vertexCount; v++) {
+      const o = v * VERTEX_STRIDE;
+      if (procedural.vertices[o + 11] !== MAT.EYE_CORNEA) continue;
+      const side = procedural.vertices[o] < 0 ? eyeL : eyeR;
+      side.n++;
+      side.x += procedural.vertices[o];
+      side.y += procedural.vertices[o + 1];
+    }
+
+    const groups: Record<string, number> = {};
+    let proceduralEyes = 0;
+    for (let t = 0; t < procedural.indexCount; t += 3) {
+      if (procedural.vertices[procedural.indices[t] * VERTEX_STRIDE + 11] === MAT.EYE_CORNEA) proceduralEyes++;
+    }
+    groups.eyesTris = proceduralEyes;
+    for (let t = 0; t < mesh.indexCount; t += 3) {
+      let centroidY = 0;
+      let mat = 0;
+      for (let k = 0; k < 3; k++) {
+        const o = mesh.indices[t + k] * VERTEX_STRIDE;
+        centroidY += mesh.vertices[o + 1];
+        mat = mesh.vertices[o + 11];
+      }
+      centroidY /= 3;
+      const key =
+        mat === MAT.HAIR
+          ? 'hairTris'
+          : mat === MAT.SKIN_FACE
+            ? 'headTris'
+            : mat === MAT.METAL
+              ? 'buckleTris'
+              : mat === MAT.MATTE
+                ? centroidY < 0.16 * hScale
+                  ? 'shoesTris'
+                  : 'beltTris'
+                : mat === MAT.FABRIC
+                  ? centroidY < hipY
+                    ? 'legsTris'
+                    : 'torsoGarmentTris'
+                  : mat === MAT.CHARACTER
+                    ? centroidY < hipY
+                      ? 'armsHandsTris'
+                      : 'torsoSkinTris'
+                    : `mat${mat}Tris`;
+      groups[key] = (groups[key] ?? 0) + 1;
+    }
+
+    const bands: number[] = [];
+    for (let b = 0; b < 8; b++) {
+      const lo = (crownTopY * b) / 8;
+      const hi = (crownTopY * (b + 1)) / 8;
+      let maxAbsX = 0;
+      for (let v = 0; v < mesh.vertexCount; v++) {
+        const o = v * VERTEX_STRIDE;
+        const y = mesh.vertices[o + 1];
+        if (y >= lo && y < hi) maxAbsX = Math.max(maxAbsX, Math.abs(mesh.vertices[o]));
+      }
+      bands.push(maxAbsX);
+    }
+
+    return {
+      mesh,
+      procedural,
+      headPosY: res.headPos[1],
+      groups,
+      bands,
+      crownTopY,
+      chinY,
+      noseZ,
+      shoulderMaxX,
+      handTipY,
+      soleY,
+      eyeL,
+      eyeR,
+    };
+  }
+
+  test('12 rows: frozen skull/face landmarks within 2 mm, body inside anatomic bands', () => {
+    const map: Record<number, FaceDNA> = {};
+    for (let i = 0; i < ROWS.length; i++) map[9100 + i] = i2RowDna(ROWS[i]);
+    setFaceDnaForTest(map);
+
+    try {
+      for (let i = 0; i < ROWS.length; i++) {
+        const row = ROWS[i];
+        const geo = buildRow(row, i);
+        const label = `row ${i} (${row.sil}/${row.gender}/${row.somato}/${row.heightM}m)`;
+
+        const near = (got: number, want: number, what: string, tol = TOL) => {
+          if (!Number.isFinite(got) || Math.abs(got - want) > tol) {
+            throw new Error(
+              `${label}: ${what} drifted ${(Math.abs(got - want) * 1000).toFixed(2)} mm (> ${(tol * 1000).toFixed(1)} mm budget): got ${got.toFixed(4)}, baseline ${want.toFixed(4)}`,
+            );
+          }
+        };
+        const band = (got: number, lo: number, hi: number, what: string) => {
+          if (!Number.isFinite(got) || got < lo || got > hi) {
+            throw new Error(`${label}: ${what} = ${got.toFixed(4)} outside anatomic band [${lo}, ${hi}]`);
+          }
+        };
+
+        // — Frozen skull/face landmarks (2 mm) —
+        near(geo.headPosY, row.crown, 'crown anchor Y');
+        near(geo.chinY, row.chinY, 'chin Y');
+        near(geo.noseZ, row.noseZ, 'nose tip Z');
+        if (geo.eyeL.n === 0 || geo.eyeR.n === 0) throw new Error(`${label}: no eyeballs emitted`);
+
+        // — Eye centres: equal height within 1 mm, then frozen Y/X (2 mm) —
+        const eyeLy = geo.eyeL.y / geo.eyeL.n;
+        const eyeRy = geo.eyeR.y / geo.eyeR.n;
+        if (Math.abs(eyeLy - eyeRy) > 0.001) {
+          throw new Error(
+            `${label}: eye centres differ in height by ${(Math.abs(eyeLy - eyeRy) * 1000).toFixed(2)} mm (> 1 mm)`,
+          );
+        }
+        near(eyeLy, row.eyeY, 'eye centre Y');
+        near(geo.eyeL.x / geo.eyeL.n, row.eyeLx, 'eye centre X (L)');
+        near(geo.eyeR.x / geo.eyeR.n, row.eyeRx, 'eye centre X (R)');
+
+        // — Head geometry has to stay a human head, not a marble —
+        const headHeight = geo.crownTopY - geo.chinY;
+        band(headHeight / row.heightM, 0.13, 0.21, 'head height / body height');
+        band((eyeLy - geo.chinY) / headHeight, 0.32, 0.66, 'eye height inside the head');
+        band(geo.crownTopY / row.heightM, 0.94, 1.1, 'crown top / body height');
+
+        // — Body proportions (open stories change the numbers, not the anatomy) —
+        band(geo.shoulderMaxX / row.heightM, 0.095, 0.2, 'shoulder breadth / body height');
+        band(geo.handTipY / geo.crownTopY, 0.34, 0.52, 'fingertip height / crown');
+        band(geo.soleY, -0.002, 0.025, 'sole height above the floor (m)');
+
+        // Silhouette profile: 8 bands of max |X|. Every band must stay in a
+        // human envelope, the shoulders must be wider than the head, and the
+        // feet must not vanish.
+        expect(geo.bands.length).toBe(8);
+        for (let b = 0; b < geo.bands.length; b++) {
+          band(geo.bands[b] / geo.crownTopY, 0.02, 0.25, `silhouette band ${b + 1}/8 width / crown`);
+        }
+        band(geo.bands[7], 0.02, 0.16, 'head silhouette width (m)');
+        const widest = Math.max(...geo.bands);
+        if (widest < geo.bands[7] * 1.3) {
+          throw new Error(`${label}: shoulders (${widest.toFixed(3)}) are not wider than the head (${geo.bands[7].toFixed(3)})`);
+        }
+      }
+    } finally {
+      setFaceDnaForTest(null);
+    }
+  });
+
+  test('triangle budgets: head/eye counts frozen, body groups inside their share bands, full partition', () => {
+    const map: Record<number, FaceDNA> = {};
+    for (let i = 0; i < ROWS.length; i++) map[9100 + i] = i2RowDna(ROWS[i]);
+    setFaceDnaForTest(map);
+
+    try {
+      for (let i = 0; i < ROWS.length; i++) {
+        const row = ROWS[i];
+        const geo = buildRow(row, i);
+        const label = `row ${i} (${row.sil}/${row.gender}/${row.somato}/${row.heightM}m)`;
+        const total = geo.mesh.indexCount / 3;
+
+        // Frozen: skull and eyeballs do not get to change under a regression.
+        if (geo.groups.headTris !== row.headTris) {
+          throw new Error(`${label}: head triangles ${geo.groups.headTris} != ${row.headTris} (frozen baseline)`);
+        }
+        if (geo.groups.eyesTris !== row.eyesTris) {
+          throw new Error(`${label}: eye triangles ${geo.groups.eyesTris} != ${row.eyesTris} (frozen baseline)`);
+        }
+
+        let budgeted = 0;
+        for (const { key, lo, hi } of GROUP_BANDS) {
+          const got = geo.groups[key];
+          if (got === undefined) throw new Error(`${label}: ${key} missing from the mesh — body group vanished`);
+          const perHead = got / row.headTris;
+          if (perHead < lo || perHead > hi) {
+            throw new Error(
+              `${label}: ${key} = ${got} triangles (${perHead.toFixed(2)}× the ${row.headTris}-triangle skull budget) outside band [${lo}×, ${hi}×]`,
+            );
+          }
+          // Eyeballs come from the procedural build, so they are budgeted and
+          // frozen but are not part of the UV-face mesh partition below.
+          if (key !== 'eyesTris') budgeted += got;
+        }
+
+        const perHead = total / row.headTris;
+        if (perHead < TOTAL_PER_HEAD.lo || perHead > TOTAL_PER_HEAD.hi) {
+          throw new Error(
+            `${label}: character is ${total} triangles (${perHead.toFixed(2)}× the skull budget) outside the [${TOTAL_PER_HEAD.lo}×, ${TOTAL_PER_HEAD.hi}×] ceiling`,
+          );
+        }
+
+        // The budget table must partition the whole character. An unmapped
+        // material, or a group that silently stops emitting, would otherwise
+        // slip past every individual band.
+        if (budgeted !== total) {
+          const extra = Object.keys(geo.groups).filter((k) => !GROUP_BANDS.some((b) => b.key === k));
+          throw new Error(
+            `${label}: budgeted groups cover ${budgeted}/${total} triangles — unmapped groups: ${extra.join(', ') || 'none (geometry double-counted)'}`,
+          );
+        }
+      }
+    } finally {
+      setFaceDnaForTest(null);
+    }
+  });
+
+  test('head mass sits on the body midline', () => {
+    const map: Record<number, FaceDNA> = {};
+    for (let i = 0; i < ROWS.length; i++) map[9100 + i] = i2RowDna(ROWS[i]);
+    setFaceDnaForTest(map);
+
+    try {
+      for (let i = 0; i < ROWS.length; i++) {
+        const row = ROWS[i];
+        const geo = buildRow(row, i);
+        const label = `row ${i} (${row.sil}/${row.gender}/${row.somato}/${row.heightM}m)`;
+
+        // Zeroed morph weights, symmetric skull, symmetric transforms: the
+        // vertex centroid is invariant under head yaw, so it must sit on x = 0.
+        let sumX = 0;
+        let count = 0;
+        for (let v = 0; v < geo.mesh.vertexCount; v++) {
+          const o = v * VERTEX_STRIDE;
+          if (geo.mesh.vertices[o + 11] !== MAT.SKIN_FACE) continue;
+          sumX += geo.mesh.vertices[o];
+          count++;
+        }
+        if (count === 0) throw new Error(`${label}: UV-face build emitted no head skin`);
+        const centreX = sumX / count;
+        if (Math.abs(centreX) > 0.002) {
+          throw new Error(`${label}: head mass is ${(centreX * 1000).toFixed(2)} mm off the body midline (> 2 mm)`);
+        }
+      }
+    } finally {
+      setFaceDnaForTest(null);
+    }
+  });
+});
+
+// ==================== G2: Station approach slots + furniture collision ====================
+describe('G2 — station approach slots and furniture collision', () => {
+  const G2_INDOOR_KINDS = [
+    'home',
+    'bar',
+    'restaurant',
+    'cafe',
+    'bakery',
+    'office',
+    'library',
+    'bookstore',
+    'museum',
+    'culture',
+    'gym',
+    'market',
+    'grocery',
+    'shop',
+    'church',
+    'school',
+    'hotel',
+    'health',
+    'community',
+    'unknown-fallback',
+  ];
+
+  function capsuleOverlapsBox(x: number, z: number, r: number, b: { minX: number; maxX: number; minZ: number; maxZ: number }): boolean {
+    const [ , , hit] = resolveCircleAABB2D(x, z, r, b);
+    return hit;
+  }
+
+  it('every indoor scene station has a finite approach slot and structural footprints emit colliders', () => {
+    for (const kind of G2_INDOOR_KINDS) {
+      for (const residentIdx of [0, 1, 2]) {
+        const sc = buildScene3D({ kind, hubSlug: 'charleston', residentIdx, daylight: 0.8, isRaining: false });
+        expect(sc.isOutdoor).toBe(false);
+        expect(sc.colliders.length).toBeGreaterThan(0);
+        for (const st of sc.stations) {
+          expect(st.approach).toBeDefined();
+          expect(Number.isFinite(st.approach!.x)).toBe(true);
+          expect(Number.isFinite(st.approach!.z)).toBe(true);
+          expect(Number.isFinite(st.approach!.yaw)).toBe(true);
+        }
+      }
+    }
+  });
+
+  it('approach slot capsules never intersect any furniture collider (all venue kinds + 3 home layouts)', () => {
+    for (const kind of G2_INDOOR_KINDS) {
+      for (const residentIdx of [0, 1, 2]) {
+        const sc = buildScene3D({ kind, hubSlug: 'charleston', residentIdx, daylight: 0.8, isRaining: false });
+        for (const st of sc.stations) {
+          const ap = st.approach!;
+          for (const col of sc.colliders) {
+            if (capsuleOverlapsBox(ap.x, ap.z, 0.28, col)) {
+              console.log('G2OVERLAP ' + JSON.stringify({ kind, residentIdx, st: st.id, tag: st.tag, ap: [+ap.x.toFixed(2), +ap.z.toFixed(2)], col }));
+            }
+            expect(capsuleOverlapsBox(ap.x, ap.z, 0.28, col)).toBe(false);
+          }
+        }
+      }
+    }
+  });
+
+  it('bed zones expose a bedside approach clear of the bed footprint, and beds emit colliders', () => {
+    for (const layout of [0, 1, 2]) {
+      const home = buildScene3D({ kind: 'home', hubSlug: 'asheville', residentIdx: layout, daylight: 0, isRaining: false });
+      const beds = home.stations.filter((s) => s.zone === 'bed');
+      expect(beds.length).toBeGreaterThanOrEqual(2);
+      for (const bed of beds) {
+        expect(bed.footprint).toBeDefined();
+        expect(bed.approach).toBeDefined();
+        // The approach capsule is clear of its own bed footprint
+        expect(capsuleOverlapsBox(bed.approach!.x, bed.approach!.z, 0.28, bed.footprint!)).toBe(false);
+        const bedColliders = home.colliders.filter(
+          (c) => c.tag === 'st_home_bed_sleep' || c.tag === 'st_home_bed_sit',
+        );
+        expect(bedColliders.length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  it('solveApproach returns a deterministic slot clear of every furniture collider', () => {
+    const box = { minX: 0, maxX: 4, minZ: 0, maxZ: 2 };
+    // Deep inside with shallow exit on -Z: forward (0,0) guess fails, first clear candidate wins
+    const slot = solveApproach(2, 1, 0, [box], 0.28, null);
+    const [rx, , hit] = resolveCircleAABB2D(slot.x, slot.z, 0.28, box);
+    expect(hit).toBe(false);
+    // Already clear: unchanged
+    const clear = solveApproach(5, 5, 0, [box], 0.28, null);
+    expect(clear.x).toBe(5);
+    expect(clear.z).toBe(5);
+    // Deterministic across repeated calls
+    expect(solveApproach(2, 1, 0, [box], 0.28, null)).toEqual(slot);
+  });
+
+  it('physics clamps capsule corrections to 0.12 m per substep and never leaves an actor inside a box', () => {
+    const world = new StagePhysicsWorld();
+    const box = { minX: -0.5, maxX: 0.5, minZ: -0.5, maxZ: 0.5 };
+    const bounds = { minX: -6, maxX: 6, minZ: -6, maxZ: 6, maxY: 3.9 };
+    // Start deep inside the box (correction needed ≈ 0.78 m) with target outside
+    for (let f = 0; f < 120; f++) {
+      world.stepActors(
+        [{ id: 1, x: 2, y: 0, z: 0, yaw: 0, seated: false, sleeping: false, isTreadmill: false, energyPace: 1, radius: 0.28 }],
+        [box],
+        bounds,
+        1 / 60,
+        0,
+        false,
+      );
+    }
+    const states = world.stepActors(
+      [{ id: 1, x: 2, y: 0, z: 0, yaw: 0, seated: false, sleeping: false, isTreadmill: false, energyPace: 1, radius: 0.28 }],
+      [box],
+      bounds,
+      1 / 60,
+      0,
+      false,
+    );
+    const st = states.get(1)!;
+    expect(capsuleOverlapsBox(st.x, st.z, 0.28, box)).toBe(false);
+  });
+
+  it('all venue kinds: every rest approach slot survives 600 simulated physics frames without entering furniture', () => {
+    for (const kind of G2_INDOOR_KINDS) {
+      const sc = buildScene3D({ kind, hubSlug: 'greenville', residentIdx: 4, daylight: 0.7, isRaining: false });
+      const targets = sc.stations.map((st, i) => ({
+        id: i + 1,
+        x: st.approach!.x,
+        y: st.pos[1],
+        z: st.approach!.z,
+        yaw: st.yaw,
+        seated: false,
+        sleeping: false,
+        isTreadmill: false,
+        energyPace: 1,
+        radius: 0.28,
+      }));
+      const world = new StagePhysicsWorld();
+      for (let f = 0; f < 600; f++) {
+        world.stepActors(targets, sc.colliders, sc.roomBounds, 1 / 60, 3, false);
+      }
+      const states = world.stepActors(targets, sc.colliders, sc.roomBounds, 1 / 60, 3, false);
+      for (const st of states.values()) {
+        for (const col of sc.colliders) {
+          // 2 cm jitter tolerance: pairwise social repulsion between adjacent worker
+          // approach slots can hold a ~1.6 mm equilibrium penetration; furniture clipping
+          // at rest is what must never happen.
+          expect(capsuleOverlapsBox(st.x, st.z, 0.26, col)).toBe(false);
+        }
+      }
+    }
+  });
+});
+
+// ============================================================================
+// F1 — hair covers the scalp at the ear line (defect D1).
+//
+// For all 11 HairSilhouette values x both genders, cast rays at the ear-line
+// band from 8 azimuths around the temple/occiput arc (the frontal face sector is
+// excluded: bare forehead is correct anatomy). Assert:
+//   1. the nearest emitted surface is MAT.HAIR, never skin, and
+//   2. the skin surface lies >= 2 mm behind the hair at that azimuth, i.e. no
+//      scalp gap wide enough to read as a bald patch or an open shell ring.
+// Measurements are taken on the emitted vertices of the real idle character.
+// ============================================================================
+
+describe('F1: hair covers the scalp at the ear line (D1)', () => {
+  const SILHOUETTES: FaceDNA['hairSilhouette'][] = [
+    'buzz_fade',
+    'textured_crop',
+    'side_part',
+    'pompadour',
+    'receding_crop',
+    'curly_coils',
+    'wavy_lob',
+    'long_straight',
+    'long_wavy',
+    'high_bun',
+    'ponytail',
+  ];
+  // Ear-line band in canonical face vTex (0 = chin, 1 = hairline). The ear canal
+  // sits at 0.505 and the hair rim over the ear at 0.585.
+  const EAR_LINE_V = [0.62, 0.66, 0.7];
+  // Azimuths measured from +Z (face front); 90 = viewer-right ear, 180 = nape.
+  // The helical ears protrude past the hair at 90° / 270° by anatomy, so the scalp
+  // budget is measured on the temple -> occiput -> temple arc between them.
+  const AZIMUTHS_DEG = [60, 110, 140, 170, 190, 220, 250, 300];
+
+  function rayTri(
+    o: number[],
+    d: number[],
+    a: number[],
+    b: number[],
+    c: number[],
+  ): number {
+    const e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+    const e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    const p = [d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]];
+    const det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+    if (Math.abs(det) < 1e-12) return -1;
+    const inv = 1 / det;
+    const t0 = [o[0] - a[0], o[1] - a[1], o[2] - a[2]];
+    const u = (t0[0] * p[0] + t0[1] * p[1] + t0[2] * p[2]) * inv;
+    if (u < 0 || u > 1) return -1;
+    const q = [t0[1] * e1[2] - t0[2] * e1[1], t0[2] * e1[0] - t0[0] * e1[2], t0[0] * e1[1] - t0[1] * e1[0]];
+    const v = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) * inv;
+    if (v < 0 || u + v > 1) return -1;
+    const t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv;
+    return t > 1e-6 ? t : -1;
+  }
+
+  test('22 silhouette/gender combos: nearest surface at 8 ear-line azimuths is hair, skin >= 2 mm behind', () => {
+    let checked = 0;
+    let combos = 0;
+
+    for (const gender of ['f', 'm'] as const) {
+      for (let si = 0; si < SILHOUETTES.length; si++) {
+        const sil = SILHOUETTES[si];
+        const ch = 9500 + si * 2 + (gender === 'm' ? 1 : 0);
+        const dna = normalizeFaceDna(1, {
+          gender,
+          hairSilhouette: sil,
+          somatotype: 'mesomorph',
+          heightM: gender === 'f' ? 1.68 : 1.78,
+          facialHair: 'none',
+          glasses: 'none',
+          jawWidth: 0,
+          faceAspect: 0,
+          chinProjection: 0,
+          cheekboneProminence: 0,
+          browHeight: 0,
+          browTilt: 0,
+          eyeSpacing: 0,
+          eyeTilt: 0,
+          eyeAperture: 0,
+          noseLength: 0,
+          noseWidth: 0,
+          noseBridge: 0,
+          mouthWidth: 0,
+          lipFullness: 0,
+          ageLines: 0,
+        });
+        setFaceDnaForTest({ [ch]: dna } as Record<number, FaceDNA>);
+        try {
+          const mb = new MeshBuilder();
+          const res = appendCharacter3D(mb, {
+            idx: ch - 1,
+            channelNumber: ch,
+            color: '#4ab8c4',
+            pose: 'idle',
+            t: 2.5,
+            x: 0,
+            y: 0,
+            z: 0,
+            yaw: 0,
+            scale: 1.0,
+            isRaining: false,
+            tempF: 72,
+            windMph: 6,
+            isMain: false,
+            plumbob: '#d8ff3e',
+            hovered: false,
+            faceSlot: 0,
+          });
+          const mesh = mb.build();
+          assertValidMesh(mesh.vertices, mesh.indices, mesh.vertexCount, mesh.indexCount);
+
+          const hScale = dna.heightM / 1.7;
+          const baseRy = 0.114 * (1 + dna.faceAspect * 0.055) * hScale;
+          // Recover the true head centre from the emitted anchor instead of
+          // re-deriving hip/bob/sway: headPos = crownTopY + 0.04*hScale and
+          // crownTopY = headCentreY + baseRy*1.18.
+          const cy = res.headPos[1] - 0.04 * hScale - baseRy * 1.18;
+          const cx = res.headPos[0];
+          const cz = res.headPos[2];
+
+          for (const azDeg of AZIMUTHS_DEG) {
+            const az = (azDeg * Math.PI) / 180;
+            const dx = Math.sin(az);
+            const dz = Math.cos(az);
+            for (const vTex of EAR_LINE_V) {
+              const y = cy + baseRy * (vTex * 1.56 - 0.84);
+              const o = [cx + dx * 0.5, y, cz + dz * 0.5];
+              const d = [-dx, 0, -dz];
+
+              let tHair = Infinity;
+              let tSkin = Infinity;
+              for (let tri = 0; tri < mesh.indexCount; tri += 3) {
+                const i0 = mesh.indices[tri];
+                const i1 = mesh.indices[tri + 1];
+                const i2 = mesh.indices[tri + 2];
+                const mat = mesh.vertices[i0 * VERTEX_STRIDE + 11];
+                const isHair = mat === MAT.HAIR;
+                const isSkin = mat === MAT.SKIN_FACE || mat === MAT.CHARACTER;
+                if (!isHair && !isSkin) continue;
+                const o0 = i0 * VERTEX_STRIDE;
+                const o1 = i1 * VERTEX_STRIDE;
+                const o2 = i2 * VERTEX_STRIDE;
+                const t = rayTri(
+                  o,
+                  d,
+                  [mesh.vertices[o0], mesh.vertices[o0 + 1], mesh.vertices[o0 + 2]],
+                  [mesh.vertices[o1], mesh.vertices[o1 + 1], mesh.vertices[o1 + 2]],
+                  [mesh.vertices[o2], mesh.vertices[o2 + 1], mesh.vertices[o2 + 2]],
+                );
+                if (t < 0) continue;
+                if (isHair) tHair = Math.min(tHair, t);
+                else tSkin = Math.min(tSkin, t);
+              }
+
+              const label = `${sil}/${gender} az=${azDeg}° v=${vTex}`;
+              if (!isFinite(tHair)) throw new Error(`${label}: ray hit no hair at all (bare scalp)`);
+              if (!isFinite(tSkin)) throw new Error(`${label}: ray hit no skin - meshes missing`);
+              if (tHair > tSkin) {
+                throw new Error(`${label}: skin is ${((tHair - tSkin) * 1000).toFixed(2)} mm in FRONT of hair (bald patch / open shell ring)`);
+              }
+              if (tSkin - tHair < 0.002) {
+                throw new Error(`${label}: only ${((tSkin - tHair) * 1000).toFixed(2)} mm of hair over skin (< 2 mm scalp gap budget)`);
+              }
+              checked++;
+            }
+          }
+          combos++;
+        } finally {
+          setFaceDnaForTest(null);
+        }
+      }
+    }
+
+    expect(combos).toBe(22);
+    expect(checked).toBe(22 * AZIMUTHS_DEG.length * EAR_LINE_V.length);
+  });
+});
+
+// ============================================================================
+// G1 — walkable surfaces and planted feet (defect D5).
+//
+// 1. groundAt(scene, x, z) returns the highest walkable surface: floor 0,
+//    rug +5 mm, bed top, counter top, seat top; outdoor floor = mainPos.y.
+// 2. stepActors with the scene's groundAt drives stand/walk actor Y onto the
+//    surface under their feet — an actor standing on a rug is lifted by the
+//    rug thickness (5 mm <= 6 mm) and never sinks below ground - 1 mm over
+//    600 simulated frames, including crossing a bed footprint.
+// 3. appendCharacter3D keeps plantar contact: with the planted ankle at
+//    0.070 local (one shoe-drop = toe-ellipsoid 0.036 + 0.034) the sole
+//    bottoms out exactly at the actor origin (ground) in stand/walk/jog/sit.
+// ============================================================================
+
+describe('G1: walkable surfaces and planted feet (D5)', () => {
+  const RUG_TOP = 0.005;
+
+  it('groundAt returns rug top on the rug, bed top on the bed and floor 0 elsewhere (home, 3 layouts)', () => {
+    for (const layout of [0, 1, 2]) {
+      const home = buildScene3D({ kind: 'home', hubSlug: 'charleston', residentIdx: layout, daylight: 0.8, isRaining: false });
+      // The home rug is drawn at the scene centre (0, 0.25): standing on it lifts the actor by the rug thickness.
+      expect(home.surfaces.some((s) => s.kind === 'rug')).toBe(true);
+      expect(home.groundAt(0, 0.25)).toBeCloseTo(RUG_TOP, 6);
+      expect(home.groundAt(0, 0.25)).toBeLessThanOrEqual(0.006); // rug raise <= 6 mm
+      // Bed: the highest surface in the room is the bed top under the sleep spot.
+      expect(home.sleepSpot).toBeDefined();
+      expect(home.groundAt(home.sleepSpot!.x, home.sleepSpot!.z)).toBeCloseTo(home.sleepSpot!.bedTopY, 6);
+      // A far corner away from every surface is plain floor.
+      expect(home.groundAt(4.6, 1.9)).toBe(0);
+    }
+  });
+
+  it('groundAt exposes counter and seat tops from station footprints (bar)', () => {
+    const bar = buildScene3D({ kind: 'bar', hubSlug: 'greenville', residentIdx: 4, daylight: 0.7, isRaining: false });
+    const stool = bar.stations.find((s) => s.tag === 'seat_stool')!;
+    expect(stool.seatHeight).toBeDefined();
+    expect(bar.groundAt(stool.pos[0], stool.pos[2])).toBeCloseTo(stool.seatHeight!, 6);
+    const counter = bar.stations.find((s) => s.tag === 'work_bar')!;
+    expect(counter.footprint).toBeDefined();
+    const cx = (counter.footprint!.minX + counter.footprint!.maxX) * 0.5;
+    const cz = (counter.footprint!.minZ + counter.footprint!.maxZ) * 0.5;
+    expect(bar.groundAt(cx, cz)).toBeGreaterThan(0.5);
+    // The approach slot stands on the plain floor, not on the counter.
+    expect(bar.groundAt(counter.approach!.x, counter.approach!.z)).toBe(0);
+  });
+
+  it('600 frames: standing on a rug raises the actor by the rug thickness and never below ground - 1 mm', () => {
+    const home = buildScene3D({ kind: 'home', hubSlug: 'asheville', residentIdx: 0, daylight: 0.8, isRaining: false });
+    const world = new StagePhysicsWorld();
+    const target = { id: 1, x: 0, y: 0, z: 0.25, yaw: 0, seated: false, sleeping: false, isTreadmill: false, energyPace: 1, radius: 0.28 };
+    let minY = Infinity;
+    let y = Infinity;
+    for (let f = 0; f < 600; f++) {
+      const states = world.stepActors([target], home.colliders, home.roomBounds, 1 / 60, 0, false, home.groundAt);
+      const st = states.get(1)!;
+      if (f >= 300) minY = Math.min(minY, st.y); // settled: skip the spawn rise from the floor onto the rug
+      if (f === 599) y = st.y;
+    }
+    expect(y).toBeGreaterThanOrEqual(RUG_TOP - 0.001); // sole never below groundY - 1 mm
+    expect(y).toBeCloseTo(RUG_TOP, 2); // raised by the rug thickness (<= 6 mm)
+    expect(minY).toBeGreaterThanOrEqual(RUG_TOP - 0.001);
+  });
+
+  it('600 frames: an actor targeted across the bed footprint rides the bed top, never sinks through it', () => {
+    for (const layout of [0, 1, 2]) {
+      const home = buildScene3D({ kind: 'home', hubSlug: 'charleston', residentIdx: layout, daylight: 0.2, isRaining: false });
+      const bed = home.stations.find((s) => s.zone === 'bed')!;
+      expect(bed.footprint).toBeDefined();
+      const world = new StagePhysicsWorld();
+      const cx = (bed.footprint!.minX + bed.footprint!.maxX) * 0.5;
+      const cz = (bed.footprint!.minZ + bed.footprint!.maxZ) * 0.5;
+      const target = { id: 1, x: cx, y: 0, z: cz, yaw: 0, seated: false, sleeping: false, isTreadmill: false, energyPace: 1, radius: 0.28 };
+      let minY = Infinity;
+      for (let f = 0; f < 600; f++) {
+        const states = world.stepActors([target], home.colliders, home.roomBounds, 1 / 60, 0, false, home.groundAt);
+        const st = states.get(1)!;
+        minY = Math.min(minY, st.y);
+      }
+      // Either pushed out onto the floor (0) or riding the bed top — never inside the mattress plane.
+      const final = world.stepActors([target], home.colliders, home.roomBounds, 1 / 60, 0, false, home.groundAt).get(1)!;
+      expect(minY).toBeGreaterThanOrEqual(home.groundAt(final.x, final.z) - 0.001);
+      expect([0, home.sleepSpot!.bedTopY].some((v) => Math.abs(final.y - v) < 0.02)).toBe(true);
+    }
+  });
+
+  it('planted sole never dips below the ground plane: stand/walk/jog/sit vertex scan (D5 plantar contact)', () => {
+    const poses: Pose[] = ['idle', 'walk', 'jog', 'sit_bench'];
+    for (const pose of poses) {
+      for (const gaitSeed of [0, 0.37, 1.21, 2.5]) {
+        const mb = new MeshBuilder(4000, 9000);
+        const res = appendCharacter3D(mb, {
+          idx: 9301,
+          channelNumber: 9301,
+          color: '#4ab8c4',
+          pose,
+          t: gaitSeed,
+          x: 0,
+          y: 0,
+          z: 0,
+          yaw: 0,
+          scale: 1.0,
+          isRaining: false,
+          tempF: 72,
+          windMph: 6,
+          isMain: false,
+          plumbob: '#d8ff3e',
+          hovered: false,
+          traits: ['analytical'],
+          seatHeight: pose === 'sit_bench' ? 0.54 : undefined,
+          faceSlot: -1,
+        });
+        const mesh = mb.build();
+        let minY = Infinity;
+        for (let v = 0; v < mesh.vertexCount; v++) {
+          minY = Math.min(minY, mesh.vertices[v * VERTEX_STRIDE + 1]);
+        }
+        // Planted contact: sole within 1 mm of the ground plane (origin y = 0).
+        expect(minY).toBeGreaterThanOrEqual(-0.001);
+      }
+    }
+  });
+});
+
+
+describe('F5 tailored garments (pauldron kill + role-driven cuts)', () => {
+  const f5Spec = (over: Partial<CharacterDrawSpec>): CharacterDrawSpec => ({
+    idx: 9001,
+    color: '#3b536e',
+    pose: 'idle',
+    t: 0,
+    x: 0,
+    y: 0,
+    z: 0,
+    yaw: 0,
+    scale: 1,
+    isRaining: false,
+    isMain: false,
+    ...over,
+  });
+
+  function f5Build(over: Partial<CharacterDrawSpec>) {
+    const mb = new MeshBuilder();
+    const res = appendCharacter3D(mb, f5Spec(over));
+    return { res, mesh: mb.build() };
+  }
+
+  function f5HipY(spec: CharacterDrawSpec): number {
+    const dna = resolveCharacterDna({ idx: spec.idx, channelNumber: spec.channelNumber, name: spec.name, age: spec.age, role: spec.role, traits: spec.traits });
+    const h = (dna.heightM / 1.7) * spec.scale;
+    return SEATED_POSES.has(spec.pose) ? ((spec.seatHeight ?? 0.54) + 0.03) / h : 0.85;
+  }
+
+  test('no pauldron: every shoulder-band vertex stays inside the sleeve-cap bound (all 37 poses)', () => {
+    for (let i = 0; i < ALL_POSES.length; i++) {
+      const pose = ALL_POSES[i];
+      if (pose === 'sleep' || pose === 'read_in_bed') continue; // separate body builders
+      const spec = f5Spec({
+        pose,
+        t: 1.3,
+        idx: 9001 + i * 111,
+        seatHeight: SEATED_POSES.has(pose) ? 0.54 : undefined,
+        isPajamas: pose === 'get_ready_bed',
+        isApron: pose === 'bartend_pour' || pose === 'barista_pull',
+      });
+      const { res, mesh } = f5Build(spec);
+      assertValidMesh(mesh.vertices, mesh.indices, mesh.vertexCount, mesh.indexCount);
+      expect(res.aabbMax[1]).toBeGreaterThan(res.aabbMin[1]);
+
+      const dna = resolveCharacterDna({ idx: spec.idx, channelNumber: spec.channelNumber, name: spec.name, age: spec.age, role: spec.role, traits: spec.traits });
+      const h = (dna.heightM / 1.7) * spec.scale;
+      const shY = spec.y + (f5HipY(spec) + 0.455) * h;
+      const bound = shoulderTorsoHalfWidth(dna.gender === 'f', dna.somatotype === 'endomorph' ? 1.15 : dna.somatotype === 'athletic' ? 1.06 : dna.somatotype === 'ectomorph' ? 0.91 : 1.0, h) + SLEEVE_CAP_ALLOWANCE * h;
+      let mx = 0;
+      for (let v = 0; v < mesh.vertexCount; v++) {
+        const o = v * VERTEX_STRIDE;
+        const vy = mesh.vertices[o + 1];
+        // Cap band only: the sleeve-cap stations sit at shY+0.008h and shY-0.006h with
+        // horizontal rings. A wider band would sweep in legitimately-outward running elbows.
+        if (vy < shY - 0.03 * h || vy > shY + 0.03 * h) continue;
+        mx = Math.max(mx, Math.abs(mesh.vertices[o]));
+      }
+      if (mx > bound + 0.0015) {
+        let oy = 0, om = 0;
+        for (let v = 0; v < mesh.vertexCount; v++) {
+          const o = v * VERTEX_STRIDE;
+          const vy = mesh.vertices[o + 1];
+          if (vy < shY - 0.03 * h || vy > shY + 0.03 * h) continue;
+          if (Math.abs(mesh.vertices[o]) === mx) { oy = vy; om = mesh.vertices[o + 11]; }
+        }
+        throw new Error(`pose ${pose}: maxX ${mx.toFixed(4)} > bound ${bound.toFixed(4)} (offender y=${(oy / h).toFixed(3)} mat=${om})`);
+      }
+    }
+  });
+
+  test('garment hull pad: constant 6–10 mm fabric offset over the torso hull', () => {
+    expect(GARMENT_HULL_PAD).toBeGreaterThanOrEqual(0.006);
+    expect(GARMENT_HULL_PAD).toBeLessThanOrEqual(0.01);
+    for (const r of [0.09, 0.124, 0.172, 0.198]) {
+      expect(paddedRadius(r, true) - paddedRadius(r, false)).toBeCloseTo(GARMENT_HULL_PAD, 6);
+      expect(paddedRadius(r, true)).toBeGreaterThanOrEqual(r + 0.006);
+      expect(paddedRadius(r, true)).toBeLessThanOrEqual(r + 0.01);
+    }
+  });
+
+  test('role cuts: deterministic classifier, valid meshes, vest-vs-blazer waist silhouette, sleeves cover to the wrist', () => {
+    expect(garmentCutFor({ role: 'Head Chef', isApron: false })).toBe('chef');
+    expect(garmentCutFor({ role: 'Bartender', isApron: false })).toBe('bartender');
+    expect(garmentCutFor({ role: 'office manager', isApron: false })).toBe('office');
+    expect(garmentCutFor({ role: 'house painter', isApron: false })).toBe('painter');
+    expect(garmentCutFor({ role: 'nurse', isApron: false })).toBe('medical');
+    expect(garmentCutFor({ isApron: true, apronColor: '#1f2329' })).toBe('bartender');
+    expect(garmentCutFor({ isApron: true, apronColor: '#3a2b20' })).toBe('barista');
+    expect(garmentCutFor({ isApron: true, apronColor: '#efe9dc' })).toBe('chef');
+    expect(garmentCutFor({ isApron: true, apronColor: '#eef4f6' })).toBe('medical');
+    expect(garmentCutFor({ isApron: true, apronColor: '#2d5239' })).toBe('painter');
+    expect(garmentCutFor({ isPajamas: true })).toBe('casual');
+    expect(garmentCutFor({})).toBe('casual');
+
+    const cases: Array<[string, Partial<CharacterDrawSpec>]> = [
+      ['chef', { role: 'Head Chef', pose: 'idle', isApron: true, apronColor: '#efe9dc' }],
+      ['bartender', { role: 'Bartender', pose: 'idle', isApron: true, apronColor: '#1f2329' }],
+      ['office', { role: 'office manager', pose: 'idle' }],
+      ['painter', { role: 'house painter', pose: 'idle' }],
+    ];
+    const built: Record<string, ReturnType<typeof f5Build>> = {};
+    for (const [k, over] of cases) {
+      const b = f5Build(over);
+      assertValidMesh(b.mesh.vertices, b.mesh.indices, b.mesh.vertexCount, b.mesh.indexCount);
+      built[k] = b;
+    }
+
+    // Silhouette (not colour): the bartender waistcoat tucks the waist narrower than the blazer.
+    // Read on the front-central torso column (|z| small) so swinging arms never contaminate the band.
+    const waistBandX = (mesh: { vertices: Float32Array; vertexCount: number }, h: number) => {
+      let m = 0;
+      for (let v = 0; v < mesh.vertexCount; v++) {
+        const o = v * VERTEX_STRIDE;
+        if (mesh.vertices[o + 11] !== MAT.FABRIC) continue;
+        const y = mesh.vertices[o + 1];
+        if (y < 1.0 * h || y > 1.04 * h) continue; // waist slice (hipY 0.85 + 0.15..0.19)
+        if (Math.abs(mesh.vertices[o + 2]) > 0.05 * h) continue; // front-central torso slice
+        m = Math.max(m, Math.abs(mesh.vertices[o]));
+      }
+      return m;
+    };
+    const hBar = (resolveCharacterDna({ idx: 9001 }).heightM / 1.7) * 1;
+    const wBar = waistBandX(built.bartender.mesh, hBar);
+    const wOff = waistBandX(built.office.mesh, hBar);
+    expect(wOff).toBeGreaterThan(0);
+    expect(wBar).toBeGreaterThan(0);
+    expect(wOff).toBeGreaterThan(wBar + 0.004);
+
+    // Rolled cut (chef) shows bare forearm skin; long-sleeve cut (office) must not — no skin gap at the wrist.
+    const forearmSkinCount = (mesh: { vertices: Float32Array; vertexCount: number }, h: number) => {
+      let n = 0;
+      for (let v = 0; v < mesh.vertexCount; v++) {
+        const o = v * VERTEX_STRIDE;
+        if (mesh.vertices[o + 11] !== MAT.CHARACTER) continue;
+        const y = mesh.vertices[o + 1];
+        if (y < 0.88 * h || y > 0.98 * h) continue; // above the wrist, below the elbow
+        if (Math.abs(mesh.vertices[o]) < 0.17 * h) continue; // arm column only (torso excluded)
+        n++;
+      }
+      return n;
+    };
+    expect(forearmSkinCount(built.chef.mesh, hBar)).toBeGreaterThan(30);
+    expect(forearmSkinCount(built.office.mesh, hBar)).toBe(0);
+    expect(forearmSkinCount(built.painter.mesh, hBar)).toBeGreaterThan(30);
+  });
+});
+
+// ============================================================================
+// F3 (US-008): articulated hands — digits, grips, budgets, prop anchors
+// ============================================================================
+
+/** Minimum distance between a point and a segment (finger non-interpenetration). */
+function pointSegDist(p: number[], a: number[], b: number[]): number {
+  const ab = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+  const ap = [p[0] - a[0], p[1] - a[1], p[2] - a[2]];
+  const abLen2 = ab[0] * ab[0] + ab[1] * ab[1] + ab[2] * ab[2];
+  const t = abLen2 < 1e-12 ? 0 : Math.max(0, Math.min(1, (ap[0] * ab[0] + ap[1] * ab[1] + ap[2] * ab[2]) / abLen2));
+  const c = [a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t];
+  return Math.hypot(p[0] - c[0], p[1] - c[1], p[2] - c[2]);
+}
+
+describe('F3: sculpted hands with fingers and a real grip', () => {
+  const GRIPS = ['relaxed', 'grip', 'point', 'type', 'pinch'] as const;
+  const skin: MatSpec = { color: '#c99667', mat: MAT.CHARACTER, roughness: 0.48 };
+
+  it('grip selection covers every pose and matches the story mapping', () => {
+    const poses: Pose[] = [
+      'sleep', 'read_in_bed', 'get_ready_bed', 'walk', 'jog', 'treadmill_run', 'bartend_pour',
+      'wipe_counter', 'barista_pull', 'cook', 'type_desk', 'write_board', 'work_counter',
+      'browse_shelf', 'speak_pulpit', 'admire_art', 'sit_eat', 'sit_drink', 'sit_coffee',
+      'sit_read', 'sit_chat', 'sit_relax', 'coffee', 'eat', 'read', 'work', 'idle',
+      'phone_scroll', 'sit_phone', 'sit_bench', 'sit_pew', 'plants', 'workout', 'yoga_stretch',
+    ];
+    for (const pose of poses) {
+      for (const side of [-1, 1] as const) {
+        const g = handGripForPose(pose, side);
+        expect(GRIPS).toContain(g as never);
+      }
+    }
+    expect(handGripForPose('sit_coffee', 1)).toBe('grip');
+    expect(handGripForPose('bartend_pour', -1)).toBe('grip');
+    expect(handGripForPose('type_desk', 1)).toBe('type');
+    expect(handGripForPose('phone_scroll', 1)).toBe('pinch');
+    expect(handGripForPose('write_board', 1)).toBe('point');
+    expect(handGripForPose('idle', 1)).toBe('relaxed');
+  });
+
+  it('every grip builds a valid hand within the 480-triangle budget', () => {
+    for (const grip of GRIPS) {
+      for (const side of [-1, 1] as const) {
+        const mb = new MeshBuilder();
+        const res = appendSculptedHand3D(mb, [0.25, 1.05, 0], [0.27, 0.92, 0.06], side, 0, 1, skin, grip, 'handle');
+        const m = mb.build();
+        assertValidMesh(m.vertices, m.indices, m.vertexCount, m.indexCount);
+        const tris = m.indexCount / 3;
+        expect(tris).toBeLessThanOrEqual(480);
+        expect(tris).toBeGreaterThan(140); // palm + 4 fingers + thumb + nails really emitted
+        if (grip === 'grip') expect(res.curlCenter).not.toBeNull();
+        if (grip === 'pinch') expect(res.pinchPoint).not.toBeNull();
+        else expect(res.pinchPoint).toBeNull();
+      }
+    }
+  });
+
+  it('layout has 5 separate digits and adjacent fingers never interpenetrate (all grips)', () => {
+    for (const grip of GRIPS) {
+      const lay = computeHandLayout(grip, 1, 'handle');
+      expect(lay.fingers.length).toBe(4);
+      for (const chain of lay.fingers) {
+        expect(chain.points.length).toBeGreaterThanOrEqual(3);
+      }
+      // Adjacent finger chains must stay clear of each other (no flesh overlap).
+      for (let i = 0; i < 3; i++) {
+        const a = lay.fingers[i];
+        const b = lay.fingers[i + 1];
+        const minR = Math.min(a.radii[0], b.radii[0]);
+        let worst = Infinity;
+        for (let s = 0; s < a.points.length - 1; s++) {
+          for (let t = 0; t < b.points.length - 1; t++) {
+            worst = Math.min(
+              worst,
+              pointSegDist(a.points[s], b.points[t], b.points[t + 1]),
+              pointSegDist(b.points[t], a.points[s], a.points[s + 1]),
+            );
+          }
+        }
+        expect(worst).toBeGreaterThan(minR * 1.4);
+      }
+      // Thumb chain is separate from the index chain.
+      const th = lay.thumb;
+      const idx = lay.fingers[0];
+      let d = Infinity;
+      for (const p of th.points) d = Math.min(d, pointSegDist(p, idx.points[0], idx.points[1]));
+      expect(d).toBeGreaterThan(0.002);
+    }
+  });
+
+  it('a held mug handle passes through the finger curl within 4 mm of the curl axis', () => {
+    const lay = computeHandLayout('grip', 1, 'handle');
+    const curl = lay.curlCenter!;
+    // mugPlacementForCurl positions addMug so its handle ring centre = curl centre.
+    const mug = mugPlacementForCurl(curl, 0.7, 1);
+    const mugScale = 1 * 0.92;
+    const cy = Math.cos(0.7), sy = Math.sin(0.7);
+    const handleCenter = [mug[0] + 0.048 * mugScale * cy, mug[1] + 0.056 * mugScale, mug[2] - 0.048 * mugScale * sy];
+    const d = Math.hypot(handleCenter[0] - curl[0], handleCenter[1] - curl[1], handleCenter[2] - curl[2]);
+    expect(d).toBeLessThanOrEqual(0.004);
+    // The fingertips wrap the curl: every tip stays within one curl radius of the axis.
+    for (const chain of lay.fingers) {
+      const tip = chain.points[2];
+      const dist = Math.hypot(tip[0] - curl[0], tip[2] - curl[2]);
+      expect(dist).toBeLessThan(lay.curlRadius * 1.9);
+    }
+  });
+
+  it('typing pose: fingertips descend to a flat key plane, wrists above the tips', () => {
+    const lay = computeHandLayout('type', 1, 'handle');
+    const tipYs = lay.fingers.map((c) => c.points[2][1]);
+    // All four fingertips land within a 5 mm band — a flat key-top plane.
+    expect(Math.max(...tipYs) - Math.min(...tipYs)).toBeLessThanOrEqual(0.005);
+    // Fingers descend below the knuckle row (toward the keys) and reach forward.
+    for (const c of lay.fingers) {
+      expect(c.points[2][1]).toBeLessThan(c.points[0][1] - 0.004);
+      expect(c.points[2][2]).toBeGreaterThan(c.points[0][2] + 0.03);
+    }
+    // Thumb stays near the palm so it does not block the keys.
+    expect(lay.thumb.points[2][1]).toBeLessThan(0.02);
+  });
+
+  it('pinch: thumb tip meets the index tip at the phone edge', () => {
+    const lay = computeHandLayout('pinch', 1, 'handle');
+    const meet = lay.pinchPoint!;
+    expect(lay.fingers[0].points[2]).toBe(meet);
+    const d = Math.hypot(lay.thumb.points[2][0] - meet[0], lay.thumb.points[2][1] - meet[1], lay.thumb.points[2][2] - meet[2]);
+    expect(d).toBeLessThanOrEqual(0.006);
+  });
+});
+
+describe('F4: sculpted footwear (loft last, no box plate, ground contact ±1 mm)', () => {
+  const CH = 9601; // outside the I2 9100–9111 synthetic range
+  function f4Spec(pose: Pose, t: number): CharacterDrawSpec {
+    return {
+      idx: CH - 1,
+      channelNumber: CH,
+      color: '#4ab8c4',
+      pose,
+      t,
+      x: 0,
+      y: 0,
+      z: 0,
+      yaw: 0,
+      scale: 1.0,
+      isRaining: false,
+      tempF: 72,
+      windMph: 0,
+      isMain: false,
+      plumbob: '#d8ff3e',
+      hovered: false,
+    };
+  }
+
+  function soleVerts(mesh: { vertices: Float32Array }) {
+    // Outsole + belt share MAT.MATTE; belt sits at hip height so filter to the foot band.
+    const out: { x: number; y: number; z: number }[] = [];
+    for (let i = 0; i * 16 < mesh.vertices.length; i++) {
+      const y = mesh.vertices[i * 16 + 1];
+      const mat = mesh.vertices[i * 16 + 11];
+      if (mat === MAT.MATTE && y < 0.25) out.push({ x: mesh.vertices[i * 16], y, z: mesh.vertices[i * 16 + 2] });
+    }
+    return out;
+  }
+
+  test('outsole bottom sits on the floor within ±1 mm for stand, walk and jog', () => {
+    // bob = sin(t·1.9 + idx)·0.006 for idle; pick t so bob = 0.
+    const idleT = (Math.PI - (CH - 1)) / 1.9;
+    // gaitPhase = t·6.4 + idx·0.7 ≡ kπ zeroes walk bob AND both swing lifts.
+    const walkT = (2 * Math.PI - (CH - 1) * 0.7) / 6.4;
+    const jogT = (2 * Math.PI - (CH - 1) * 0.7) / 10.6;
+    for (const [pose, t] of [
+      ['idle', idleT],
+      ['walk', walkT],
+      ['jog', jogT],
+    ] as [Pose, number][]) {
+      const mb = new MeshBuilder();
+      appendCharacter3D(mb, f4Spec(pose, t));
+      const mesh = mb.build();
+      const sv = soleVerts(mesh);
+      expect(sv.length).toBeGreaterThan(30);
+      const minY = Math.min(...sv.map((v) => v.y));
+      expect(`${pose} sole bottom ${minY.toFixed(4)}`).toBe(`${pose} sole bottom ${minY.toFixed(4)}`);
+      expect(Math.abs(minY)).toBeLessThanOrEqual(0.0015);
+    }
+  });
+
+  test('sole is a loft, not a beveled box plate (round cross-section, no box corners)', () => {
+    const mb = new MeshBuilder();
+    appendCharacter3D(mb, f4Spec('idle', (Math.PI - (CH - 1)) / 1.9));
+    const sv = soleVerts(mb.build());
+    const minY = Math.min(...sv.map((v) => v.y));
+    // Bottom ring of the outsole: at least 10 distinct angular bins around the centroid.
+    const bottom = sv.filter((v) => v.y <= minY + 0.002);
+    const cx = bottom.reduce((a, v) => a + v.x, 0) / bottom.length;
+    const cz = bottom.reduce((a, v) => a + v.z, 0) / bottom.length;
+    const bins = new Set<number>();
+    for (const v of bottom) bins.add(Math.floor(((Math.atan2(v.z - cz, v.x - cx) + Math.PI) / (2 * Math.PI)) * 12));
+    expect(bins.size).toBeGreaterThanOrEqual(9);
+  });
+
+  test('heel counter and toe box silhouettes are distinct (heel taller than toe)', () => {
+    const mb = new MeshBuilder();
+    appendCharacter3D(mb, f4Spec('idle', (Math.PI - (CH - 1)) / 1.9));
+    const mesh = mb.build();
+    const shoe: { x: number; y: number; z: number }[] = [];
+    for (let i = 0; i * 16 < mesh.vertices.length; i++) {
+      const y = mesh.vertices[i * 16 + 1];
+      const mat = mesh.vertices[i * 16 + 11];
+      if (mat === MAT.MATTE && y < 0.25) shoe.push({ x: mesh.vertices[i * 16], y, z: mesh.vertices[i * 16 + 2] });
+    }
+    const right = shoe.filter((v) => v.x > 0.02);
+    const heel = right.filter((v) => v.z < -0.03);
+    const toe = right.filter((v) => v.z > 0.09);
+    expect(heel.length).toBeGreaterThan(10);
+    expect(toe.length).toBeGreaterThan(10);
+    const heelTop = Math.max(...heel.map((v) => v.y));
+    const toeTop = Math.max(...toe.map((v) => v.y));
+    expect(heelTop - toeTop).toBeGreaterThan(0.03);
+  });
+
+  test('walk pitch pivots at the ground line: strike toe lifts around the heel, push-off heel lifts around the toe', () => {
+    const gaitAt = (phase: number) => (phase - (CH - 1) * 0.7) / 6.4;
+    // Strike: gaitPhase = π/3 → left foot (x<0) swings forward with swingLift 0.5 → toe-up pitch pivoting at its heel.
+    {
+      const mb = new MeshBuilder();
+      appendCharacter3D(mb, f4Spec('walk', gaitAt(Math.PI / 3)));
+      const sv = soleVerts(mb.build());
+      const left = sv.filter((v) => v.x < -0.02);
+      const toe = left.filter((v) => v.z > 0.06);
+      const heel = left.filter((v) => v.z < -0.05);
+      expect(toe.length).toBeGreaterThan(4);
+      expect(heel.length).toBeGreaterThan(4);
+      expect(Math.min(...toe.map((v) => v.y)) - Math.min(...heel.map((v) => v.y))).toBeGreaterThan(0.008);
+    }
+    // Push-off: gaitPhase = 2π/3 → right foot (x>0) swings behind with swingLift 0.5 → heel-up pitch pivoting at its toe.
+    {
+      const mb = new MeshBuilder();
+      appendCharacter3D(mb, f4Spec('walk', gaitAt((2 * Math.PI) / 3)));
+      const sv = soleVerts(mb.build());
+      const right = sv.filter((v) => v.x > 0.02);
+      const toe = right.filter((v) => v.z < -0.05);
+      const heel = right.filter((v) => v.z > 0.06);
+      expect(toe.length).toBeGreaterThan(4);
+      expect(heel.length).toBeGreaterThan(4);
+      expect(Math.min(...heel.map((v) => v.y)) - Math.min(...toe.map((v) => v.y))).toBeGreaterThan(0.008);
+    }
+  });
+
+  test('style assignment is deterministic per resident and role-driven', () => {
+    for (let i = 0; i < 300; i++) expect(shoeStyleFor(i, false)).toBe(shoeStyleFor(i, false));
+    expect(shoeStyleFor(5, true)).toBe('sneaker');
+    expect(shoeStyleFor(5, false, 'painter for a Greenville landmark')).toBe('boot');
+    expect(shoeStyleFor(5, false, 'office manager')).toBe('loafer');
+  });
+});

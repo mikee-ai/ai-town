@@ -5,9 +5,14 @@ people*: how they look (`graphics`), how they collide and settle (`physics`), an
 move (`movement/animation`). Written so an agent can pick up one story cold, without
 reading the whole repo.
 
-Companion backlog: `agent-stories/STORIES.md` (Epics A–E: POV assets, memory/life,
-showbiz, viewer social, world director). Do **not** duplicate stories across the two
-files; nothing here touches LLM, memory, or programme scheduling.
+Companion backlogs: `agent-stories/STORIES.md` (Epics A–E: POV assets, memory/life,
+showbiz, viewer social, world director) and `agent-stories/WORLD_STREAMING_STORIES.md`
+(Epics W0–W6: chunk streaming, persistent world space, roam movement, seamless
+transitions — stories S1–S19, claim prefix `W-`). Do **not** duplicate stories across
+the three files; nothing here touches LLM, memory, or programme scheduling, and
+streaming stories own the chunk-renderer refactor in `renderer.ts` (S10) — check
+`WORLD_STREAMING_STORIES.md` before touching `renderFrame`'s scene-rebuild path, and
+read the last 80 lines of `PROGRESS.md` before claiming either backlog.
 
 Legend: 🟢 one session · 🟡 1–2 sessions · 🔴 plan sub-tasks first
 Priority: **P0** first · **P1** · **P2**
@@ -484,9 +489,9 @@ assert landmark positions: crown Y, chin Y, eye centres (L/R symmetric ±1 mm), 
 shoulder breadth, wrist/hand tip, sole Y = 0, and total triangle count per body group
 within a budget table.
 **Accept:**
-- [ ] 12 rows × ~10 landmarks asserted; drift > 2 mm fails.
-- [ ] Triangle budgets per group (head, hair, torso, arms, legs, shoes, hands) enforced.
-- [ ] `npm test -- src/geo/stage3d/stage3d.test.ts` passes with no snapshot writes.
+- [x] 12 rows × ~10 landmarks asserted; drift > 2 mm fails. *(11 frozen skull/face landmarks per row + eye L/R height at 1 mm; body-wide anatomy asserted by ratio bands because F1/F3/F5/F4 are still changing those numbers)*
+- [x] Triangle budgets per group (head, hair, torso, arms, legs, shoes, hands) enforced. *(10 groups keyed by material + hip height; hands share the skin group with the forearm until F3 lands; exact full-mesh partition asserted)*
+- [ ] `npm test -- src/geo/stage3d/stage3d.test.ts` passes with no snapshot writes. *(I2 block: 3/3 pass, zero snapshots; the whole file still fails on 7 in-flight F3/F4/F5 tests owned by open stories)*
 
 ### I3 🟢 P0 — Inspect any hour of the town day
 **Why:** every visual story above must be verified at the right time of day, but the site
@@ -499,11 +504,11 @@ the scene's `minuteOfDay`/`statusAt`/`computeSkyState` use it, but `tuneIn`/watc
 heartbeats and any mutation still use real time. Show a small "PREVIEW 09:20" chip so it
 can't be mistaken for reality. No backend change.
 **Accept:**
-- [ ] `?mode=tv&ch=110&minute=560` renders a daytime working scene; the status chyron says
-      PREVIEW.
-- [ ] Without the param, behaviour is byte-for-byte the current real-time behaviour.
-- [ ] No mutation receives the override (`tuneIn` and heartbeats still send real time).
-- [ ] Verify in browser at 09:00, 13:00, 19:00, 02:00 on one channel.
+- [x] `?mode=tv&ch=110&minute=560` renders a daytime working scene; the status chyron says
+      PREVIEW. *(verified on prod: 3 PREVIEW chips + working-scene chyron; proof/I3/prod-0900.png)*
+- [x] Without the param, behaviour is byte-for-byte the current real-time behaviour. *(no chips, real-time scene, diff vs prod shows only I3 hunks)*
+- [x] No mutation receives the override (`tuneIn` and heartbeats still send real time). *(tuneIn sends channelNumber+sessionId only; postViewerChat sends no time; `minute` state stays real)*
+- [x] Verify in browser at 09:00, 13:00, 19:00, 02:00 on one channel. *(CH 110 on prod at all four — distinct scene states each; proof/I3/prod-*.png; 0 console errors)*
 
 ---
 

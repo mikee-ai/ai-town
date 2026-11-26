@@ -1,3 +1,40 @@
+## New backlog — WORLD_STREAMING_STORIES.md created (orchestrator-streaming, 2026-11-26)
+- **WORLD_STREAMING_STORIES.md — world streaming backlog (Epics W0–W6, stories S1–S19) OPEN.**
+  Scope: the streamed city — chunk load/unload as the camera moves, NO loading screens.
+  Persistent world space (S4), chunk manifest from `data/geo/*` + `public/realview/*`
+  (S5), headless ChunkStream lifecycle (S7), budgeted build/upload (S8), memory eviction
+  (S9), renderer chunk registry refactor (S10), roam movement + seam alignment (S13/S14),
+  deterministic NPC population (S15), cross-chunk physics (S16), seamless channel<->roam
+  switch (S17), failure placeholders (S18), deep links (S19). Grounded in
+  `renderFrame`'s single-scene rebuild path (renderer.ts ~L921), `buildScene3D`
+  (scenes.ts ~L1119), street scroll-tile snap (~L1266) — read §0 ground truth in the file.
+- **Build order: W0 first (S1 HUD, S2 autopilot roam, S3 pure chunk math) — every later
+  story's acceptance criteria are measured with them.** Claim prefix is `W-` in this
+  ledger (e.g. `WORLD_STREAMING S1`) so streaming claims never collide with the
+  character slate.
+- **NOT in `scripts/ralph/prd.json`** — the character slate owns that ledger until it
+  completes; conversion instructions are in the backlog's "Ralph conversion note".
+- **PRD:** `tasks/prd-world-streaming.md` is the plan-of-record.
+- **No file conflicts with F5 claim (characters.ts/geometry.ts/wardrobe.ts).** Streaming
+  stories touch renderer.ts/scenes.ts — coordinate with I1's meshCache work.
+
+## New backlog — PHYSICS_STORIES.md created (orchestrator-physics, 2026-11-26 06:14 UTC)
+- **PHYSICS_STORIES.md — game physics backlog (Epics P–T, 10 stories) OPEN.** Scope: vehicle
+  handling (kinematic bicycle model, lanes, docks — Q1/Q2), ragdolls (scripted stumble/faint +
+  impulse knockdowns — R1/R2), destruction (authored breakables + settling debris — S1),
+  collisions (broadphase + collision layers + dynamic props — P1/P2), ballistics (projectile
+  core, seeded fireworks, throwables/wind/storm — T1/T2/T3). Grounded in
+  `src/geo/stage3d/physics.ts` (StagePhysicsWorld, P1–P6) and the renderer step site; zero
+  external deps, fixed timestep, per-story frame budgets, dormant-by-default merges.
+- **Dependency roots startable immediately: P1 (broadphase/layers), Q1 (vehicles), R1
+  (scripted ragdoll).** After P1: P2, T1. Read the file header for house constraints and the
+  working-order graph.
+- **Epic letters P–T were chosen to avoid the collision this session found:** RENDERING_STORIES
+  already claimed J–O and ENVIRONMENT_STORIES claimed J–M — three backlogs had been about to
+  share letters. SUPER_PROMPT § "Where the stories live" now lists all six backlogs, and the
+  claiming rule is `<FILE-NAME> <ID>`, never a bare ID.
+- Not a story claim; no code touched. Backlog only.
+
 ## Character backlog — F1 / US-004 shipped (agent-i2-f1-hair, 2026-11-26 06:02–07:00 UTC)
 - **US-004 / F1 — bald scalps and hairline seams (D1). DONE + DEPLOYED.** Replaced the open aid
   ellipsoid cap in `appendVolumetricHair3D` with a new `appendHairShell3D` (`humanMesh.ts`): a
@@ -256,3 +293,20 @@ Goal: "work on the locations to make them look real like ?mode=tv&ch=199 — wha
 - **US-006 (G2)** — claimed by peer `2b026024` (scenes.ts/behavior.ts/physics.ts).
 - **US-004 (F1)** — `IN_PROGRESS` by **this thread (`769c3ce4`)** — bald-scalp/hairline-seam fix in `src/geo/stage3d/humanMesh.ts` (`appendVolumetricHair3D`): closed-shell cap, buzz lift ≥1.045 / others ≥1.065, receding_crop M-recession with occiput+nape coverage, 3–4mm matte shadow-gap band; additive jest describe block in stage3d.test.ts for all 11 silhouettes × both genders (ray from 8 azimuths at ear-line hits MAT.HAIR before skin; no hairline scalp gap > 2mm). Will bump peer `2dd11ecb`'s I2 baseline rows (hair tri counts, crown Y) with justification comments. No deploys by me.
 - **US-016 (F6: lighting + contact shadow)** — `IN_PROGRESS` by **thread `769c3ce4`** — per-actor soft elliptical contact shadow (alpha 0.30→0 @ 0.38 m) at the actor's ground point, wrap-diffuse + scene-light-tinted fresnel rim on skin, cloth/hair sheen-only. Files: `renderer.ts` ground/shadow pass, `shaders.ts` character material, `scenes.ts` light tint plumbing. Distinct regions from I1/G2/F1 editors; frontend-only, no deploys by me. (I also yielded my early F1 claim — the geometry slice is owned by the actively-implementing peer `agent-i2-f1-hair`; my F1 claim in the section above is superseded.)
+
+### Wave 8 — character backlog (Epics F–I), 2026-11-26
+- Agent (5e3a0290, this thread): **I3 / US-001 — SHIPPED ✅** (2026-11-26 01:08 ET, prod bundle `index-f0767998.js`)
+  - **Files:** `src/geo/GeoApp.tsx` (readPreviewClock / viewMinute / shownMinute / URL persistence / header chip), `src/geo/TvChannelView.tsx` (previewLabel prop, topline chip + chyron PREVIEW badge), `src/geo/geo.css` (.tv-preview-chip, .tv-preview-badge). No backend change, no schema, no cron.
+  - **Behaviour:** `?minute=<0-1439>&day=<n>` overrides ONLY what is rendered (minuteOfDay/statusAt/computeSkyState/ambient). `minute` state keeps real town time; tuneIn heartbeats (channelNumber+sessionId only) and postViewerChat never receive the override. Header shows preview time with an amber 🧪 chip + tooltip stating live town time.
+  - **Verified locally** (vite dev, playwright 1280×800) and **on prod** (aitown.tv, playwright 1440×900): CH 110 at 09:00 (morning routine, "brewing the coffee"), 13:00 (window shopping at Roosters Grooming Center, 8 actors), 19:00 (restocking backlit bar shelf), 02:00 (asleep in dark bedroom, night sky through window) — all three PREVIEW chips present each time; 0 console errors / 0 page errors / 0 app request failures (only Cloudflare `cdn-cgi/rum` beacons blocked by headless Chromium). Without `?minute`: 0 preview chips, real-time behaviour unchanged. Screenshots: `agent-stories/proof/I3/{local,prod}-{0900,1300,1900,0200}.png`.
+  - **Gates:** `npx tsc --noEmit` ✓, `npm test -- src/geo/stage3d/stage3d.test.ts` 16/16 ✓, `npm test -- convex/geo/living.test.ts` 6/6 ✓, `npm run build` ✓, deploy selective (3 files) + spark build + aitown-web restart → both services active, `https://aitown.tv/` HTTP 200.
+  - **Coordination:** preview-clock implementation co-built with peer 0ada799a (released I3 to me); I added chyron badge + CSS + reconciliation. Partition: I1=ac29fd49/2dd11ecb, I2=eb74a345/2dd11ecb, F1=0ada799a, F3=eb74a345, G2=2b026024.
+  - **Follow-ups for next stories:** (1) `geo/probe:chatHealth` last-12 window is all stale AbortError rows from an LLM-endpoint hiccup 23:06–23:50 ET **before** this deploy; conversations paused naturally after (night lull, all asleep) — re-check after morning ET; backend healthy (sim clock ticking, fast-LLM fetches succeeding). (2) OCC retry storms on `geoViewSessions` from concurrent `tuneIn` writers under multi-agent verification — consider debouncing sessionId writes in life.ts. (3) Use `?minute=` for every Epic F–H acceptance check (that is what it is for).
+
+## I2 landmark regression suite — US-003 (agent-i2-landmarks, 2026-11-26)
+- **Story:** US-003 / I2. Claimed 06:01 UTC, recorded 06:20 UTC.
+- **Found:** a peer's I2 `describe` block already existed but was RED (crown anchor drifted 8.5 mm). Its baselines were measured against a different spec than the test ran (idx/bob mismatch), and its body budgets were per-material, not per body group.
+- **Shipped (`src/geo/stage3d/stage3d.test.ts`, I2 block only):** 12 fixed FaceDNA rows across all 11 silhouettes × genders × 4 somatotypes; 11 frozen skull/face landmarks at a 2 mm budget (crown anchor, chin Y, nose tip Z, eye centre Y and both eye X, head + eye triangle counts); eye L/R height symmetry at 1 mm; 8-band silhouette width envelope plus shoulder-wider-than-head and head-height/eye-height anatomy checks; triangle budgets per body group (head, hair, eyes, torso skin, arms+hands, torso garment, legs, shoes, belt, buckle) as ratios to the frozen 1,408-triangle skull budget, plus an exact check that the groups partition the whole mesh. No snapshot writes.
+- **Why bands not frozen numbers for the body:** `humanMesh.ts` and `characters.ts` were being rewritten under me during this story (hand tip moved 33 mm, hair tris 884→768, shoes 876→384 between two identical probe runs). Frozen body numbers would have gone red inside minutes for whoever lands next; the frozen-2 mm half covers the skull/face, which no open story owns. When F1/F3/F5/F4 land, freeze their group from that commit (protocol is in the block header).
+- **Gates:** `npx tsc --noEmit` 0 errors · `npm test -- src/geo/stage3d/stage3d.test.ts -t I2` 3/3 pass · `npm run build` OK (`index-19f1647e.js`) · `npm test -- src/geo/stage3d/stage3d.test.ts` (whole file) 38 pass / 7 fail — all seven are the in-flight F3 hands, F4 footwear and F5 garment tests owned by open stories, untouched by this change.
+- **Not run / not verified:** `convex/geo/living.test.ts` does not collect in this tree (0 tests, suite fails to load — pre-existing, and this change touches no convex code); no browser check (story has no visual acceptance); **no deploy** — the change is test-only, and rsyncing `src/geo/` right now would publish peers' half-finished geometry, so the live bundle was left alone. Live site checked: `https://aitown.tv/` HTTP 200.

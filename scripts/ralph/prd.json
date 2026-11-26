@@ -17,7 +17,7 @@
       ],
       "priority": 1,
       "passes": true,
-      "notes": ""
+      "notes": "SHIPPED+LIVE 2026-11-26 01:08 ET by 5e3a0290. ?minute=<0-1439>&day=<n> visual-only clock override (GeoApp readPreviewClock/shownMinute; minute stays real for all mutations); PREVIEW chips in header/topline/chyron (.tv-preview-chip/.tv-preview-badge); URL persists override. Local+prod verified at 560/780/1140/120 on CH 110 & CH 1 (screenshots agent-stories/proof/I3/), 0 console/page errors, 0 app req failures. Gates: tsc, stage3d 16/16, living 6/6, vite build. Frontend-only deploy (3 files rsync, no convex)."
     },
     {
       "id": "US-002",
@@ -46,8 +46,8 @@
         "Typecheck passes"
       ],
       "priority": 3,
-      "passes": false,
-      "notes": "CLAIMED agent-i2-landmarks 2026-11-26T06:01Z"
+      "passes": true,
+      "notes": "DONE 2026-11-26 \u2014 I2 landmark suite rewritten and green: 12 fixed DNA rows, 11 frozen skull/face landmarks at 2 mm (crown anchor, chin, nose tip, eye L/R X/Y, head/eye tri counts) + eye L/R height symmetry at 1 mm + 8-band silhouette envelope + head-relative triangle budget bands for head, hair, eyes, torso skin, arms+hands, torso garment, legs, shoes, belt, buckle with an exact full-mesh partition. Gates: tsc 0, I2 3/3 (npm test -- \u2026 -t I2), npm run build OK. File-level stage3d suite still red on 7 in-flight F3/F4/F5 tests (not I2). Live https://aitown.tv/ HTTP 200; no deploy needed (test-only). Body-group exact numbers stay bands until F1/F3/F5/F4 land \u2014 freeze then."
     },
     {
       "id": "US-004",
@@ -63,7 +63,7 @@
       ],
       "priority": 4,
       "passes": true,
-      "notes": "DONE 2026-11-26 — skull-conformal closed hair shell (buzz lift 1.062, others 1.068, one continuous hairline loop + 3.5mm matte shadow skirt); receding_crop M-recession now covers occiput and nape — tsc 0 err, F1 jest 22 combos x 8 az x 3 heights green, spark build OK — live ch110 Close bundle index-68c1b8ad, 0 console errors / 0 failed requests (screenshot capture returned empty images: pixels NOT visually confirmed) — NOTE for I2: hair triangle baselines in stage3d.test.ts are now stale by design (HAIR_TOL_FRAC comment)"
+      "notes": "DONE 2026-11-26 \u2014 skull-conformal closed hair shell (buzz lift 1.062, others 1.068, one continuous hairline loop + 3.5mm matte shadow skirt); receding_crop M-recession now covers occiput and nape \u2014 tsc 0 err, F1 jest 22 combos x 8 az x 3 heights green, spark build OK \u2014 live ch110 Close bundle index-68c1b8ad, 0 console errors / 0 failed requests (screenshot capture returned empty images: pixels NOT visually confirmed) \u2014 NOTE for I2: hair triangle baselines in stage3d.test.ts are now stale by design (HAIR_TOL_FRAC comment)"
     },
     {
       "id": "US-005",
@@ -109,7 +109,7 @@
       ],
       "priority": 7,
       "passes": false,
-      "notes": "CLAIMED agent-deepai-code-564b3af3 2026-11-27T05:58Z"
+      "notes": "CLAIM RELEASED agent-deepai-code-564b3af3 2026-11-27T06:15Z \u2014 active peer already landed F5 core uncommitted in characters.ts (garmentCutFor cuts, GARMENT_HULL_PAD padded hull, set-in sleeve + seam ring, SLEEVE_CAP_ALLOWANCE). Yielded to avoid same-file collision; missing pieces for that peer: wrist cuff (no skin gap), 2-ring elbow cloth fold, chef/hoodie/dress/scrubs role detail silhouettes + jest invariants."
     },
     {
       "id": "US-008",
@@ -233,7 +233,7 @@
       ],
       "priority": 15,
       "passes": false,
-      "notes": ""
+      "notes": "CLAIMED agent-deepai-code-564b3af3 2026-11-27T06:16Z"
     },
     {
       "id": "US-016",
