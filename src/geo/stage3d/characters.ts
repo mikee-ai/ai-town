@@ -635,7 +635,10 @@ export function appendCharacter3D(
         ? fit.lean * 0.85
         : pose === 'type_desk' || pose === 'work' || pose === 'cook' || pose === 'wipe_counter'
           ? 0.055
-          : 0) + (spec.leanAccel ?? 0);
+          : 0) +
+    // G6: cold shoulder hunch below 45 °F (standing/walking, not seated).
+    (spec.tempF !== undefined && spec.tempF < 45 && !sitting && !isRunning ? 0.035 : 0) +
+    (spec.leanAccel ?? 0);
 
   // Somatotype breadth multipliers
   const buildW = buildWidthFor(dna.somatotype);
@@ -1388,13 +1391,23 @@ export function appendCharacter3D(
       mb.addCylinder(hPt[0], hPt[1], hPt[2], 0.038 * hScale, 0.038 * hScale, 0.15 * hScale, 6, { color: '#39414a', mat: MAT.METAL, roughness: 0.35, metallic: 0.7 }, [0, yaw, Math.PI * 0.5]);
     }
   } else if (isWalking && spec.isRaining) {
-    const uTop: Vec3 = [wHaR[0], y + (hipY + 0.96) * hScale, wHaR[2]];
+    // G6: the umbrella leans INTO the wind (rain drifts toward world −x, so the canopy
+    // tilts toward the wind's source), shaft anchored in the grip hand; the rim world
+    // position is reproduced by the renderer for the drip emitters.
+    const lean = clamp((spec.windMph ?? 0) * 0.007, 0, 0.34);
+    const leanX = cy * lean; // local tilt toward the wind source (+x world)
+    const leanZ = -sy * lean;
+    const uTop: Vec3 = [
+      wHaR[0] + leanX * 0.55 * hScale,
+      y + (hipY + 0.96) * hScale - 0.06 * hScale * (1 - lean * 0.4),
+      wHaR[2] + leanZ * 0.55 * hScale,
+    ];
     mb.addLimb(wHaR, uTop, 0.011 * hScale, 0.010 * hScale, 6, { color: '#cfd6dc', mat: MAT.METAL, roughness: 0.25, metallic: 0.8 }, false);
     mb.addEllipsoid(uTop[0], uTop[1] - 0.06 * hScale, uTop[2], 0.48 * hScale, 0.19 * hScale, 0.48 * hScale, 14, 7, {
       color: '#396b8c',
       mat: MAT.FABRIC,
       roughness: 0.42,
-    }, undefined, 0, Math.PI * 0.52);
+    }, [leanZ, yaw, -leanX], 0, Math.PI * 0.52);
   }
 
   // --- 4. BIOMETRIC 1:7.5 3D HEAD, BLINKING EYELIDS, GAZE & LIVE SPEECH VISEMES ---
@@ -1466,6 +1479,7 @@ export function appendCharacter3D(
     speechOpen,
     smile: moodSmile,
     hoodMat: spec.isRaining && !isWalking && !spec.isPajamas ? (layerMat ?? torsoMat) : undefined,
+    hairWet: spec.isRaining,
     hairSway: spec.hairSway,
   });
 

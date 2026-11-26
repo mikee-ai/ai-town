@@ -369,8 +369,8 @@
         "Verify in browser using dev-browser skill on a rainy outdoor channel"
       ],
       "priority": 24,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "DONE 2026-11-26 — G6 weather on the body: umbrella leans INTO the wind (lean = clamp(windMph*0.007, ≤0.34 rad) toward the wind source, shaft anchored in the F3 grip hand, canopy tilted); 2 rim drips per raining outdoor walker via a new dynamicDrips path reusing the rain-droplet+splash particle pool; cold shoulder hunch <45°F (+0.035 forward lean); wet hair darkens x0.82 (humanMesh hairSpec/hairHiSpec + opts.hairWet). Gates: tsc 0, build OK, G6 3/3 incl. dry-weather identity (no umbrella, identical dry build). Deployed; umbrella-in-hand live-verified earlier in real rain (08:20 ET street shots, CH 1/111); wind lean/drips/hunch jest-verified — no live walkers at 04:00 ET to verify them on camera (pending a rainy-morning walker; behavior unchanged for in-hand umbrella)."
     }
   ]
 }

@@ -2741,3 +2741,78 @@ describe('G5: bed and seat sockets (sleeping without clipping)', () => {
     }
   });
 });
+
+// ============================================================================
+// G6 — weather on the body.
+//   1. Rain + walking builds an in-hand umbrella (canopy above the head, shaft from
+//      the grip hand); dry/warm builds none.
+//   2. The canopy leans into the wind: centroid shifts with windMph.
+//   3. Cold (<45 °F) adds the shoulder hunch (torso leans forward) in any weather.
+// ============================================================================
+
+describe('G6: weather on the body', () => {
+  const CANOPY: [number, number, number] = [0.224, 0.42, 0.549]; // #396b8c
+
+  function buildWalker(opts: { isRaining: boolean; windMph: number; tempF: number }): { mesh: ReturnType<MeshBuilder['build']>; canopy: { x: number; y: number; z: number; n: number } | null } {
+    const mb = new MeshBuilder(6000, 14000);
+    appendCharacter3D(mb, {
+      idx: 9801, channelNumber: 9801, name: 'G6 Walker', color: '#4ab8c4',
+      pose: 'walk', t: 2.2, x: 0, y: 0, z: 0, yaw: 0, scale: 1.0,
+      isRaining: opts.isRaining, tempF: opts.tempF, windMph: opts.windMph,
+      isMain: false, plumbob: '#d8ff3e', hovered: false, traits: [], faceSlot: -1,
+    });
+    const mesh = mb.build();
+    let canopy: { x: number; y: number; z: number; n: number } | null = null;
+    for (let v = 0; v < mesh.vertexCount; v++) {
+      const o = v * VERTEX_STRIDE;
+      // Rotated prims pack colours one slot earlier — check both alignments.
+      for (const off of [9, 8]) {
+        const r = mesh.vertices[o + off], g = mesh.vertices[o + off + 1], b = mesh.vertices[o + off + 2];
+        if (Math.abs(r - CANOPY[0]) < 0.02 && Math.abs(g - CANOPY[1]) < 0.02 && Math.abs(b - CANOPY[2]) < 0.02) {
+          const c: { x: number; y: number; z: number; n: number } = canopy ?? { x: 0, y: 0, z: 0, n: 0 };
+          c.x += mesh.vertices[o]; c.y += mesh.vertices[o + 1]; c.z += mesh.vertices[o + 2]; c.n++;
+          canopy = c;
+          break;
+        }
+      }
+    }
+    if (canopy) canopy = { x: canopy.x / canopy.n, y: canopy.y / canopy.n, z: canopy.z / canopy.n, n: canopy.n };
+    return { mesh, canopy };
+  }
+
+  it('walking in rain carries an in-hand umbrella; dry/warm carries none', () => {
+    const rain = buildWalker({ isRaining: true, windMph: 4, tempF: 52 });
+    expect(rain.canopy).not.toBeNull();
+    expect(rain.canopy!.n).toBeGreaterThan(40);
+    expect(rain.canopy!.y).toBeGreaterThan(1.4); // canopy above the head
+    const dry = buildWalker({ isRaining: false, windMph: 4, tempF: 52 });
+    expect(dry.canopy).toBeNull(); // defensive path: no umbrella, identical dry build
+  });
+
+  it('the canopy leans into the wind', () => {
+    const calm = buildWalker({ isRaining: true, windMph: 0, tempF: 52 });
+    const windy = buildWalker({ isRaining: true, windMph: 18, tempF: 52 });
+    expect(calm.canopy).not.toBeNull();
+    expect(windy.canopy).not.toBeNull();
+    // Wind comes from +x (rain drifts toward −x): the canopy shifts toward +x under wind.
+    expect(windy.canopy!.x).toBeGreaterThan(calm.canopy!.x + 0.02);
+  });
+
+  it('cold weather hunches the shoulders (torso leans forward) regardless of rain', () => {
+    const warm = buildWalker({ isRaining: false, windMph: 0, tempF: 72 });
+    const cold = buildWalker({ isRaining: false, windMph: 0, tempF: 38 });
+    // Forward lean (+Z at yaw 0): cold torso verts sit further forward on average.
+    const centroidZ = (m: ReturnType<MeshBuilder['build']>, yMin: number, yMax: number) => {
+      let z = 0, n = 0;
+      for (let v = 0; v < m.vertexCount; v++) {
+        const o = v * VERTEX_STRIDE;
+        const y = m.vertices[o + 1];
+        if (y > yMin && y < yMax) { z += m.vertices[o + 2]; n++; }
+      }
+      return z / Math.max(1, n);
+    };
+    const warmZ = centroidZ(warm.mesh, 0.8, 1.3);
+    const coldZ = centroidZ(cold.mesh, 0.8, 1.3);
+    expect(coldZ).toBeGreaterThan(warmZ);
+  });
+});

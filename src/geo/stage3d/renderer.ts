@@ -1101,6 +1101,8 @@ export class Stage3DRenderer {
     const dynamicSteams: Vec3[] = [];
 
     let roomLighting: 'normal' | 'bedside' | 'lights_out' = 'normal';
+    // G6: umbrella-rim drip emitters (world space) for outdoor walkers in the rain.
+    const dynamicDrips: Vec3[] = [];
 
     for (let i = 0; i < actors.length; i++) {
       const act = actors[i];
@@ -1234,6 +1236,14 @@ export class Stage3DRenderer {
       };
       this.frameActorDraws.push({ gpu: entry.gpu, model, norm: mat3NormalFromMat4(model) });
       if (entry.localSteam) dynamicSteams.push(transformPointMat4(model, entry.localSteam));
+      // G6: two rim drips under the leaning umbrella of a walking actor in the rain.
+      if (sc.isOutdoor && input.isRaining && act.pose === 'walk') {
+        const h = entry.hScale;
+        const rimY = (0.85 + 0.96) * h - 0.14 * h;
+        for (const rimX of [-0.40 * h, 0.40 * h]) {
+          dynamicDrips.push(transformPointMat4(model, [rimX, rimY, 0.21]));
+        }
+      }
       // Plumbob spin/bob stays fully dynamic so it keeps turning while the body is cached.
       if (ch.isMain && ch.plumbob) {
         const anchor = plumbobAnchor(entry.localHead, entry.hScale, actorT);
@@ -1547,6 +1557,7 @@ export class Stage3DRenderer {
       windMph: input.windMph,
       emitters: sc.emitters,
       dynamicSteams,
+      dynamicDrips,
     });
     if (pCount > 0) {
       gl.enable(gl.BLEND);

@@ -11,6 +11,7 @@
  */
 
 import { clamp, hashFloat, type Vec3 } from './math';
+import { gaitStridePerCycle } from './characters';
 
 export type BoxCollider2D = {
   minX: number;
@@ -477,11 +478,12 @@ export class StagePhysicsWorld {
           }
 
           st.speed = Math.hypot(st.vx, st.vz);
-          // Velocity-coupled zero-slide gait phase (1 full stride cycle ~ 0.96m)
+          // Velocity-coupled zero-slide gait phase: cadence = speed / stridePerCycle, so
+          // the H1 linear stance sweep always matches the body speed exactly.
           if (tg.isTreadmill) {
             st.gaitPhase += 10.6 * tg.energyPace * subDt;
           } else if (st.speed > 0.04) {
-            st.gaitPhase += (st.speed / 0.96) * Math.PI * 2 * subDt;
+            st.gaitPhase += (st.speed / gaitStridePerCycle('walk')) * Math.PI * 2 * subDt;
           }
 
           // Forward acceleration lean & centripetal turn banking
@@ -546,6 +548,8 @@ export class StagePhysicsWorld {
       windMph: number;
       emitters: { pos: Vec3; kind: 'steam' | 'dust' | 'firefly' }[];
       dynamicSteams: Vec3[];
+      /** G6: umbrella-rim drip emitters (world positions), reusing the rain droplet path. */
+      dynamicDrips?: Vec3[];
     },
   ): number {
     const dt = clamp(dtIn, 0.001, 0.05);
@@ -650,6 +654,32 @@ export class StagePhysicsWorld {
           kind: 2.0,
           isSplash: false,
         });
+      }
+    }
+
+    // G6: 2–3 drips falling from the umbrella rim, reusing the rain droplet + splash path.
+    const drips = opts.dynamicDrips;
+    if (drips) {
+      for (let s = 0; s < drips.length; s++) {
+        if (this.rand() < dt * 5.5) {
+          const o = drips[s];
+          this.spawnParticle({
+            x: o[0] + (this.rand() - 0.5) * 0.06,
+            y: o[1] - 0.02,
+            z: o[2] + (this.rand() - 0.5) * 0.06,
+            vx: 0,
+            vy: -0.35,
+            vz: 0,
+            life: 0.9,
+            size: 4.2,
+            r: 0.74,
+            g: 0.87,
+            b: 1.0,
+            a: 0.5,
+            kind: 1.0,
+            isSplash: false,
+          });
+        }
       }
     }
 

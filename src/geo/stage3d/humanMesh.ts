@@ -403,6 +403,7 @@ export type HeadRenderOptions = {
   lod?: FaceLod;
   hoodMat?: MatSpec; // Rain hood if active
   hairSway?: [number, number]; // [swayX, swayZ] secondary inertia + wind sway
+  hairWet?: boolean; // G6: rain darkens hair ×0.82 and glosses it down
 };
 
 /**
@@ -459,14 +460,15 @@ export function appendBiometricHead3D(mb: MeshBuilder, opts: HeadRenderOptions):
     metallic: dna.melanin,
   };
   const hairSpec: MatSpec = {
-    color: dna.hairHex,
+    // G6: wet hair darkens (×0.82) in rain.
+    color: opts.hairWet ? shadeHex(dna.hairHex, 0.82) : dna.hairHex,
     mat: MAT.HAIR,
-    roughness: 0.34,
+    roughness: opts.hairWet ? 0.26 : 0.34,
   };
   const hairHiSpec: MatSpec = {
-    color: dna.hairHighlightHex,
+    color: opts.hairWet ? shadeHex(dna.hairHighlightHex, 0.82) : dna.hairHighlightHex,
     mat: MAT.HAIR,
-    roughness: 0.31,
+    roughness: opts.hairWet ? 0.24 : 0.31,
   };
 
   const eyeUOffset = 0.145 * (1 + dna.eyeSpacing * 0.12);

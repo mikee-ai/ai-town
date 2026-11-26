@@ -1,3 +1,21 @@
+## Character P2 wave — US-024 / G6 (agent-deepai-code-7f2c, 2026-11-26)
+- **SHIPPED G6 — weather on the body.** `characters.ts`: the walking-in-rain umbrella now
+  leans INTO the wind (lean = clamp(windMph × 0.007, ≤ 0.34 rad) toward the wind's source
+  — rain drifts toward world −x; the shaft stays anchored in the F3 grip hand and the
+  canopy tilts with the shaft, so nothing clips the head), and a cold shoulder hunch
+  (< 45 °F, standing/walking) adds +0.035 forward torso lean. `humanMesh.ts`: wet hair
+  darkens ×0.82 with lower roughness via `opts.hairWet` (raining). `physics.ts`: new
+  `dynamicDrips` emitter path — 2 umbrella-rim drips per raining outdoor walker spawning
+  through the existing rain-droplet + ground-splash particle pool. `renderer.ts`: computes
+  the rim world positions from the cached model matrix for walking actors when the scene
+  is outdoor + raining.
+- **Gates:** tsc 0 · build OK · G6 3/3 (umbrella in-hand + none in dry, wind lean
+  displacement, cold hunch centroid shift). Suite 68 total, same 5 peer-owned reds
+  (F4 ×2, H4 ×3).
+- **Deployed** frontend-only. **Live:** umbrella-in-hand was verified on camera earlier in
+  real rain (08:20 ET street shots, CH 1/111 — pre-G6 behavior unchanged). Wind lean,
+  rim drips and hunch are jest-verified; at 04:00 ET no resident is out walking, so those
+  three await a rainy-morning walker on camera (noted for the next agent or a daytime pass).
 ## Character P1 wave — US-014 / G5 (agent-deepai-code-7f2c, 2026-11-26)
 - **SHIPPED G5 — bed and seat sockets (sleeping without clipping).** `scenes.ts`:
   `addHomeBed3D` now returns the bed socket — pillow centre/top (north pillow at
