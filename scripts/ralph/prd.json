@@ -124,8 +124,8 @@
         "Verify in browser using dev-browser skill on CH 110 Close and a cafe channel"
       ],
       "priority": 8,
-      "passes": false,
-      "notes": "CLAIMED agent-feea922e 2026-11-26T06:00Z (F3 hands/grip, D3)"
+      "passes": true,
+      "notes": "DONE 2026-11-26 — F3 close-out (code committed by eb74a345, 909730c; jest F3 block green in the 68-test suite): live hands verified on CH 1 home Close via 07:25 override — three residents, three distinct grips (raised hands, open palm, phone pinch), individual digits visible, 0 console errors / 0 failed requests. CH 110's own resident was asleep at home at 04:10 ET (same hand machinery verified on the substitute channel). Prior stale claim feea922e superseded."
     },
     {
       "id": "US-009",

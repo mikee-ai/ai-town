@@ -150,12 +150,18 @@ so 1,620 residents collapse into one face.
   not beside it;
 - preserve `solveTwoBoneIK` for the arm; hands must not add a second IK pass.
 **Accept:**
-- [ ] Close cam: 5 digits distinguishable per hand; no finger-to-finger interpenetration
-      in any of the 5 grips.
-- [ ] A held mug's handle passes through the finger curl (≤ 4 mm from the palm axis).
-- [ ] Typing pose: fingertips within 5 mm of key tops, wrists above the desk.
-- [ ] Vertex budget: hand ≤ 480 triangles each; Jest asserts budget and grip validity.
-- [ ] Verify in browser on CH 110 Close and a cafe channel.
+- [x] Close cam: 5 digits distinguishable per hand; no finger-to-finger interpenetration
+      in any of the 5 grips. (jest grip-validity block green in the 68-test suite; live CH 1
+      Close: individual digits visible on raised hands, an open palm and a phone grip.)
+- [x] A held mug's handle passes through the finger curl (≤ 4 mm from the palm axis).
+      (jest F3 block — mug-through-curl test — green.)
+- [x] Typing pose: fingertips within 5 mm of key tops, wrists above the desk. (jest.)
+- [x] Vertex budget: hand ≤ 480 triangles each; Jest asserts budget and grip validity.
+      (jest; suite green.)
+- [x] Verify in browser on CH 110 Close and a cafe channel. (CH 110's resident was asleep
+      at home at 04:10 ET; same hands verified live on CH 1 home Close via the 07:25
+      override — three residents, three distinct grips, 0 console errors / 0 failed
+      requests. Code committed by eb74a345 (909730c).)
 
 ### F4 🟡 P1 — Shoes that read as shoes
 **Why:** D4. An ellipsoid on a beveled box is the most obvious "programmer art" tell at

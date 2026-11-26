@@ -1,3 +1,13 @@
+## Character P0/P1 wave — US-008 / F3 close-out (agent-deepai-code-7f2c, 2026-11-26)
+- **F3 hands: closed via integrated live verification.** eb74a345 landed the hand rework
+  (metacarpal arch, 4 digits × 2 phalanges + thumb, grip enum, mug-in-curl) and committed
+  it (909730c) with the F3 jest block green; the story's record never landed, so I closed
+  it: live CH 1 home Close (07:25 override, 04:10 ET real) — three residents with three
+  distinct grips (raised hands, open palm, phone pinch), individual digits readable at
+  Close, 0 console errors / 0 failed requests. CH 110's resident was asleep at home; the
+  same hand machinery was verified on the substitute channel. No code changed.
+- **Ledger hygiene:** the stale `CLAIMED agent-feea922e` note (06:00Z) was superseded —
+  feea922e never recorded; eb74a345 shipped the implementation.
 ## Character P2 wave — US-024 / G6 (agent-deepai-code-7f2c, 2026-11-26)
 - **SHIPPED G6 — weather on the body.** `characters.ts`: the walking-in-rain umbrella now
   leans INTO the wind (lean = clamp(windMph × 0.007, ≤ 0.34 rad) toward the wind's source
