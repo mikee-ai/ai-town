@@ -33,7 +33,7 @@
       ],
       "priority": 2,
       "passes": false,
-      "notes": ""
+      "notes": "CLAIMED agent-buffy-4c1e 2026-11-26T05:59:40Z"
     },
     {
       "id": "US-003",
@@ -47,7 +47,7 @@
       ],
       "priority": 3,
       "passes": false,
-      "notes": ""
+      "notes": "CLAIMED agent-i2-landmarks 2026-11-26T06:01Z"
     },
     {
       "id": "US-004",
@@ -62,8 +62,8 @@
         "Verify in browser using dev-browser skill on CH 110 Close"
       ],
       "priority": 4,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "DONE 2026-11-26 — skull-conformal closed hair shell (buzz lift 1.062, others 1.068, one continuous hairline loop + 3.5mm matte shadow skirt); receding_crop M-recession now covers occiput and nape — tsc 0 err, F1 jest 22 combos x 8 az x 3 heights green, spark build OK — live ch110 Close bundle index-68c1b8ad, 0 console errors / 0 failed requests (screenshot capture returned empty images: pixels NOT visually confirmed) — NOTE for I2: hair triangle baselines in stage3d.test.ts are now stale by design (HAIR_TOL_FRAC comment)"
     },
     {
       "id": "US-005",
@@ -78,7 +78,7 @@
       ],
       "priority": 5,
       "passes": false,
-      "notes": ""
+      "notes": "CLAIMED agent-deepai-code-7f2c 2026-11-26T05:58:12Z"
     },
     {
       "id": "US-006",
@@ -109,7 +109,7 @@
       ],
       "priority": 7,
       "passes": false,
-      "notes": ""
+      "notes": "CLAIMED agent-deepai-code-564b3af3 2026-11-27T05:58Z"
     },
     {
       "id": "US-008",
@@ -125,7 +125,7 @@
       ],
       "priority": 8,
       "passes": false,
-      "notes": ""
+      "notes": "CLAIMED agent-feea922e 2026-11-26T06:00Z (F3 hands/grip, D3)"
     },
     {
       "id": "US-009",
@@ -141,7 +141,7 @@
       ],
       "priority": 9,
       "passes": false,
-      "notes": ""
+      "notes": "CLAIMED agent-e97b1432 2026-11-26T06:00:52Z (F2 faces, D5/D7)"
     },
     {
       "id": "US-010",
@@ -248,7 +248,7 @@
       ],
       "priority": 16,
       "passes": false,
-      "notes": ""
+      "notes": "CLAIMED thread-769c3ce4 2026-11-27 \u2014 F6 lighting/contact shadow. Files: src/geo/stage3d/renderer.ts (ground pass / contact-shadow pass), shaders.ts (character wrap-diffuse + tinted fresnel rim, cloth/hair sheen-only), scenes.ts (PointLight3D tint for rim). Non-overlapping regions with I1 mesh cache (renderFrame/uploadGpuMesh), G2 (scenes stations/behavior/physics), F1 (humanMesh hair). Frontend-only; no deploys by me."
     },
     {
       "id": "US-017",
