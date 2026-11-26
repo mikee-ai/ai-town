@@ -22,6 +22,8 @@ import { type Mat4, type Vec3, transformPointMat4 } from './math';
 export const T_BUCKET_S = 0.5;
 /** Stride-cycle buckets (backlog I1 prescribes 1/24 of the gait cycle). */
 export const GAIT_BUCKETS = 24;
+/** H3: conversational gaze buckets over the full circle — one step is 15°, inside the 20°/frame gaze-snap budget. */
+export const GAZE_BUCKETS = 24;
 
 const f3 = (v: number): string => (Math.round(v * 1000) / 1000).toString();
 
@@ -42,7 +44,7 @@ type CacheSpec = Pick<
   | 'isRaining' | 'tempF' | 'windMph' | 'isMain' | 'hovered' | 'traits' | 'seatHeight'
   | 'isPajamas' | 'isApron' | 'apronColor' | 'cupColor' | 'hasVenueLogo' | 'energyPace'
   | 'faceSlot' | 'moodScore' | 'isTalking' | 'gaitPhase' | 'moveSpeed' | 'leanAccel'
-  | 'bankRoll' | 'hairSway' | 'apronSwing'
+  | 'bankRoll' | 'hairSway' | 'apronSwing' | 'chatGazeYaw'
 >;
 
 /**
@@ -85,6 +87,9 @@ export function characterCacheKey(spec: CacheSpec): string {
     spec.bankRoll !== undefined ? 'b' + f3(Math.round(spec.bankRoll / 0.03) * 0.03) : '',
     spec.hairSway ? 'H' + f3(Math.round(spec.hairSway[0] / 0.04) * 0.04) + ',' + f3(Math.round(spec.hairSway[1] / 0.04) * 0.04) : '',
     spec.apronSwing !== undefined ? 'q' + f3(Math.round(spec.apronSwing / 0.05) * 0.05) : '',
+    // H3: conversational gaze — renderer pre-quantizes onto GAZE_BUCKETS so the key and the
+    // baked head/gaze turn always agree; a standing chat therefore rebuilds nothing extra.
+    spec.chatGazeYaw !== undefined ? 'Z' + f3(quantizePhase(spec.chatGazeYaw + Math.PI, GAZE_BUCKETS)) : '',
   ];
   return parts.join('|');
 }

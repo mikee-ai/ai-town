@@ -124,6 +124,18 @@ function analyzeBackstory(actor: StageActorInput): BackstoryProfile {
   };
 }
 
+/**
+ * H4: destination storefront doorway world X for the street star (the renderer keeps
+ * buildings locked to an 18 m tile grid, so the doorway sits at a fixed world position
+ * and the star walks TO it instead of treadmill-walking forever).
+ */
+const STREET_DOOR_X = 12.2;
+/** H3: poses whose actors turn toward a chat partner (standing = body + head, seated = head/eyes only). */
+const CHAT_FACE_POSES = new Set<Pose>(['chat', 'coffee', 'sit_chat', 'sit_coffee', 'sit_drink', 'sit_relax']);
+
+type StreetSample = { prog: number; t: number };
+const streetSamples = new Map<number, StreetSample>();
+
 function angleLerp(a: number, b: number, u: number): number {
   let diff = ((b - a + Math.PI) % (Math.PI * 2)) - Math.PI;
   if (diff < -Math.PI) diff += Math.PI * 2;
@@ -886,30 +898,66 @@ export function resolveSceneActors(ctx: BehaviorFrameContext, characters: StageA
     if (scene.kind === 'street') {
       const mainDir = actor.walkReverse ? -1 : 1;
       if (actor.isMain) {
+        // ===== H4: ROUTE-DRIVEN STREET WALKING — the star walks the real leg and ARRIVES =====
+        // World position maps backend `walkProgress` (0..1 of the real leg) onto the world leg
+        // from the spawn point to the destination doorway. The backend reports progress in
+        // discrete payload ticks, so we interpolate between the last two samples with the
+        // local clock, clamping the implied world speed to a human 0.7-1.6 m/s (0.35 m/s while
+        // decelerating into the door). No treadmill, no U-turn, arrival inside 0.5 m.
         const isJogger =
           (profile.isAthletic && (seed % 3 === 0)) ||
           /walking routine|jog|run|steps/i.test(`${actor.currentGoal ?? ''} ${actor.vitalsActivity ?? ''}`);
-        const speed = (isJogger ? 1.48 : 1.04) * profile.energyPace;
-        const prog = actor.walkProgress ?? 0.35;
-        const arriving = prog > 0.94 && (actor.walkEtaMinutes ?? 2) <= 0.25;
-        // Walk continuously in ONE direction across stationary world coordinates (tiled infinitely by renderer!)
         const startX = ((seed % 7) - 3) * 1.8;
-        const travelDist = reduceMotion ? 0 : arriving ? t * 0.0 : t * speed;
-        const wx = startX + mainDir * travelDist;
-        const laneSway = reduceMotion || arriving ? 0 : Math.sin(t * 0.38 + actor.idx) * 0.08;
-        // As they reach the destination storefront, turn toward the building door (-Z -> Math.PI)
-        const targetYaw = arriving ? Math.PI : mainDir === 1 ? Math.PI * 0.48 : -Math.PI * 0.48;
-        const mainPose: Pose = arriving ? 'admire_art' : isJogger ? 'jog' : 'walk';
+        const doorX = mainDir === 1 ? STREET_DOOR_X : -STREET_DOOR_X;
+        const legLen = Math.max(4, Math.abs(doorX - startX));
+        const progRaw = clamp(actor.walkProgress ?? 0.35, 0, 1);
+
+        // Walk the world leg at a fixed human pace (0.7-1.6 m/s; 0.35 m/s into the door),
+        // advancing frame-by-frame from the last tracked position so payload ticks and
+        // rate switches never read as a hop (bounded <=0.25 m catch-up per payload leap).
+        const walkSpeed = clamp((isJogger ? 1.48 : 1.04) * profile.energyPace, 0.7, 1.6);
+        const hopCap = 0.25 / legLen; // max progress a single payload catch-up may consume
+        let sample = streetSamples.get(actor.idx);
+        if (
+          !sample ||
+          progRaw < sample.prog - 1e-4 || // new leg: progress reset
+          t - sample.t > 240 || // stale anchor (tab hidden > 4 min): re-anchor at truth
+          progRaw > sample.prog + hopCap // payload leap beyond the bounded catch-up
+        ) {
+          const anchoredProg = sample && progRaw >= sample.prog ? Math.min(progRaw, sample.prog + hopCap) : progRaw;
+          sample = { prog: anchoredProg, t };
+        }
+        const nearDoor = progRaw > 0.94 || sample.prog > 0.94;
+        const rate = (nearDoor ? 0.35 : walkSpeed) / legLen; // progress per second
+        const progEff = Math.min(1, sample.prog + rate * Math.max(0, t - sample.t));
+        streetSamples.set(actor.idx, { prog: progEff, t }); // persist for the next frame
+        const arrived = progEff >= 0.995;
+        const decelerating = nearDoor && !arrived;
+
+        const wx = reduceMotion
+          ? startX + mainDir * progRaw * legLen
+          : arrived
+            ? doorX
+            : startX + mainDir * progEff * legLen;
+        const laneSway = reduceMotion || arrived ? 0 : Math.sin(t * 0.38 + actor.idx) * 0.08 * (decelerating ? 0.4 : 1);
+        // Turn toward the destination storefront door while approaching and on arrival.
+        const targetYaw = arrived || decelerating
+          ? Math.PI
+          : mainDir === 1
+            ? Math.PI * 0.48
+            : -Math.PI * 0.48;
+        const mainPose: Pose = arrived ? 'admire_art' : isJogger && !decelerating ? 'jog' : 'walk';
         resolved.push({
           input: actor,
           x: wx,
           y: scene.mainPos[1],
-          z: arriving ? -2.35 : scene.mainPos[2] + laneSway,
-          yaw: targetYaw + (reduceMotion || arriving ? 0 : Math.cos(t * 0.38 + actor.idx) * 0.03),
+          z: arrived ? -2.35 : scene.mainPos[2] + laneSway,
+          yaw: targetYaw + (reduceMotion || arrived || decelerating ? 0 : Math.cos(t * 0.38 + actor.idx) * 0.03),
           pose: mainPose,
           isPajamas: false,
           isApron: false,
-          energyPace: profile.energyPace,
+          // Physics max speed = 1.65 * energyPace: 0.21 paces the 0.35 m/s door approach.
+          energyPace: decelerating ? 0.21 : profile.energyPace,
           capsuleRadius: capsuleR,
           showBubble: false,
           sleeping: false,
@@ -1033,12 +1081,27 @@ export function resolveSceneActors(ctx: BehaviorFrameContext, characters: StageA
           }
         }
       }
+      // H3: conversational facing — standing chat actors turn toward the nearest chatting
+      // partner within 2.6 m (same rule as the venue branch); seated keeps the seat yaw.
+      let homeChatYaw = sample.yaw;
+      if (CHAT_FACE_POSES.has(sample.pose) && sample.seatHeight === undefined) {
+        let bestD = 2.6;
+        for (const other of resolved) {
+          if (other.sleeping || other.readingInBed) continue;
+          if (!CHAT_FACE_POSES.has(other.pose)) continue;
+          const d = Math.hypot(hx - other.x, hz - other.z);
+          if (d > 0.35 && d < bestD) {
+            bestD = d;
+            homeChatYaw = Math.atan2(other.x - hx, other.z - hz);
+          }
+        }
+      }
       resolved.push({
         input: actor,
         x: hx,
         y: sample.y,
         z: hz,
-        yaw: sample.yaw,
+        yaw: homeChatYaw,
         pose: sample.pose,
         seatHeight: sample.seatHeight,
         isPajamas: homePlan.isPajamas,
@@ -1092,12 +1155,29 @@ export function resolveSceneActors(ctx: BehaviorFrameContext, characters: StageA
       }
     }
 
+    // H3: conversational facing — a standing chat actor turns their body toward the nearest
+    // chatting partner within 2.6 m so the pair makes eye contact (≤ 8° head-to-head once
+    // the head turn lands); seated chat keeps the seat yaw and turns head/eyes only.
+    let chatYaw = sample.yaw;
+    if (CHAT_FACE_POSES.has(sample.pose) && sample.seatHeight === undefined) {
+      let bestD = 2.6;
+      for (const other of resolved) {
+        if (other.sleeping || other.readingInBed) continue;
+        if (!CHAT_FACE_POSES.has(other.pose)) continue;
+        const d = Math.hypot(fx - other.x, fz - other.z);
+        if (d > 0.35 && d < bestD) {
+          bestD = d;
+          chatYaw = Math.atan2(other.x - fx, other.z - fz);
+        }
+      }
+    }
+
     resolved.push({
       input: actor,
       x: fx,
       y: sample.y,
       z: fz,
-      yaw: sample.yaw,
+      yaw: chatYaw,
       pose: sample.pose,
       seatHeight: sample.seatHeight,
       isPajamas: false,

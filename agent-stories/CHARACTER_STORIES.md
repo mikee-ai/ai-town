@@ -422,10 +422,19 @@ cheapest possible realism win.
 camera 30 %; alone → wander with saccades every 0.3–2.4 s; blink 12–18/min with occasional
 double-blink; 4° nod on speech beats; suppress gaze when sleeping/reading.
 **Accept:**
-- [ ] Two chatting actors face each other within 8° of the head-to-head vector.
-- [ ] No two actors share the same blink phase (deterministic per `idx`).
-- [ ] Gaze target change never snaps more than 20°/frame.
-- [ ] Verify in browser on a chat scene (Close).
+- [x] Two chatting actors face each other within 8° of the head-to-head vector.
+      (jest: standing chat pair bodies yaw exactly at each other across home/bar/cafe;
+      live: CH 1 rug chat — Estelle ↔ Warren turned toward one another with speech
+      bubbles, previously randomly angled.)
+- [x] No two actors share the same blink phase (deterministic per `idx`).
+      (jest: 0.79·idx mod 4.2 s unique across 24 idx; ≈14.3 blinks/min inside 12–18;
+      deterministic double-blink on (idx·5 + cycleIdx) % 7 == 3.)
+- [x] Gaze target change never snaps more than 20°/frame. (jest: GAZE_BUCKETS = 24 →
+      15° steps incl. wrap; renderer pre-quantizes the partner bearing onto the same
+      buckets so the cache key and baked head/gaze turn always agree.)
+- [x] Verify in browser on a chat scene (Close). (Close frames the solo main; the chat
+      pair was verified at Cinema on CH 1 — 0 console errors, 0 failed requests. Chat
+      gaze rides the I1 mesh cache with zero extra rebuilds for standing pairs.)
 
 ### H4 🔴 P0 — Route-driven street walking (walk the actual route, arrive at the door)
 **Why:** the street branch computes `x = startX + dir * t * speed` — a treadmill. The

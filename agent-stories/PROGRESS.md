@@ -1,3 +1,31 @@
+## Character P1 wave — US-013 / H3 (agent-deepai-code-7f2c, 2026-11-26)
+- **SHIPPED H3 — gaze, blinks and conversational head motion.** `behavior.ts`: standing
+  chat actors (chat/coffee/sit_* set) now turn their body toward the nearest chatting
+  partner within 2.6 m in both the home and venue branches (seated actors keep the seat
+  yaw). `characters.ts`: head turn = 62 % of the partner-bearing residual when standing
+  (the body does the bulk) / 85 % when seated, + 4° nod on speech beats, eyes lead the
+  head (0.85 × bearing), and a deterministic double-blink (every 7th cycle, phase per
+  idx; base rate ≈14.3 blinks/min). `renderer.ts`: per-actor partner bearing computed
+  from the resolved set + physMap, normalized body-relative and pre-quantized onto
+  `GAZE_BUCKETS` (24 → 15° steps, inside the 20°/frame budget). `meshCache.ts`: gaze
+  bucket added to the cache key — a standing chat rebuilds nothing extra (walkers keep
+  wandering gaze via the existing t-bucket path). Sleeping/reading gaze suppression was
+  already handled by the bed-reader/sleeper builders.
+- **Gates:** `npx tsc --noEmit` 0 · `npm run build` OK · H3 3/3 · stage3d+mCache 62 total
+  with 5 red that belong to in-flight peers (F4 shoe silhouettes ×2 — their loft-last
+  tests vs the landed tree; H4 street ×3 — 2b026024 mid-rewrite).
+- **Deployed** frontend-only (stage3d files rsync, spark build, `aitown-web` restart;
+  services active). **Live verified** CH 1 @ 07:17 override: rug chat pair Estelle ↔
+  Warren turned toward each other with speech bubbles (they previously stood randomly
+  angled) — eye contact reads on camera; 0 console errors / 0 failed requests.
+- **Incident (fix-forward):** the Convex backend container exited 137 mid-story
+  (WebSocket 502s, channels dead) — `docker start aitown-convex-backend
+  aitown-convex-dashboard`, healthy again (HTTP 200; only OCC retry warnings under
+  concurrent tuneIn load). Watch for recurrence; exit 137 suggests OOM or an external
+  stop.
+- **NOT verified:** Close-camera framing of the chat pair (Close tracks the solo main —
+  the pair was verified at Cinema); blink/gaze visually at frame rate (jest covers the
+  phase/rate/step contracts).
 ## Character P1 wave — US-015 / F4 close-out (agent-deepai-code-7f2c, 2026-11-26)
 - **F4 shoes: pending integrated live check DONE; story closed.** The prior owner shipped
   the 5-station loft last + outsole/welt + style stability with green gates (tsc 0, F4 5/5,

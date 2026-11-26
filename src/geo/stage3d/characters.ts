@@ -229,6 +229,32 @@ export function buildWidthFor(somatotype: string): number {
         : 1.0;
 }
 
+/** H1: shared gait-cycle constants (also consumed by the numeric jest tests).
+ * ampM is reach-limited: sqrt((femur+tibia)² − 0.78²) − clearance, so the linear
+ * stance sweep is never IK-clamped. stridePerCycle = 2·ampM/duty is the metres
+ * advanced per cycle; `physics.ts` couples cadence to it so plant velocity is zero. */
+export const GAIT_WALK = {
+  cycleRad: 6.4,
+  duty: 0.53,
+  ampM: 0.1332,
+  liftM: 0.048,
+} as const;
+export const GAIT_RUN = {
+  cycleRad: 10.6,
+  duty: 0.45,
+  ampM: 0.1332,
+  liftM: 0.11,
+} as const;
+export const GAIT_STRIKE_RAD = (-12 * Math.PI) / 180; // heel-strike dorsiflexion
+export const GAIT_TOEOFF_RAD = (25 * Math.PI) / 180; // toe-off plantarflexion
+export function gaitStridePerCycle(kind: 'walk' | 'run'): number {
+  const g = kind === 'walk' ? GAIT_WALK : GAIT_RUN;
+  return (2 * g.ampM) / g.duty;
+}
+function norm01(v: number): number {
+  return ((v % 1) + 1) % 1;
+}
+
 /** F4: footwear style variants, assigned deterministically per resident (stable across reloads). */
 export type ShoeStyle = 'sneaker' | 'loafer' | 'boot';
 
@@ -392,7 +418,133 @@ export type CharacterDrawSpec = {
   bankRoll?: number;
   hairSway?: [number, number];
   apronSwing?: number;
+  /** H3: pre-quantized gaze yaw (rad, body-relative) toward the chat partner; undefined = wander. */
+  chatGazeYaw?: number;
+  /** H2: in-flight pose transition — joint targets are blended from `from` toward `pose`. */
+  poseBlend?: PoseBlend;
 };
+
+/** H2: single-level pose blend; `base` carries an interrupted earlier transition (retarget-safe). */
+export type PoseBlend = { from: Pose; w: number; base?: { from: Pose; w: number } };
+
+export const STAND_HIP_Y = 0.85;
+
+export function seatedHipY(seatHeight: number | undefined, hScale: number): number {
+  return seatHeight ? (seatHeight + 0.03) / hScale : 0.56;
+}
+
+export type PoseJointTargets = { l: Vec3; r: Vec3; headPitch: number; sit: number };
+
+function lerpV(a: Vec3, b: Vec3, w: number): Vec3 {
+  return [a[0] + (b[0] - a[0]) * w, a[1] + (b[1] - a[1]) * w, a[2] + (b[2] - a[2]) * w];
+}
+
+function lerpPoseTargets(a: PoseJointTargets, b: PoseJointTargets, w: number): PoseJointTargets {
+  return { l: lerpV(a.l, b.l, w), r: lerpV(a.r, b.r, w), headPitch: a.headPitch + (b.headPitch - a.headPitch) * w, sit: a.sit + (b.sit - a.sit) * w };
+}
+
+/**
+ * H2: pure per-pose joint targets (wrist IK goals in local canon space + head pitch +
+ * seatedness). Extracted from the pose branch so two poses can be blended at the joint
+ * level — never at the vertex level (the I1 cache builds one mesh per key).
+ */
+export function poseJointTargets(
+  pose: Pose,
+  opts: { t: number; idx: number; shBreadth: number; stride: number; isRunning: boolean; isWalking: boolean; isRaining: boolean; seatHeight?: number; hScale: number },
+): PoseJointTargets {
+  const { t, idx, shBreadth, stride, isRunning, isWalking, isRaining, seatHeight, hScale } = opts;
+  const hipY = SEATED_POSES.has(pose) ? seatedHipY(seatHeight, hScale) : STAND_HIP_Y;
+  const sit = SEATED_POSES.has(pose) ? 1 : 0;
+  const subtleShift = Math.sin(t * 1.7 + idx) * 0.024;
+  let l: Vec3 = [-(shBreadth + 0.028), hipY - 0.02 + subtleShift * 0.4, -stride * 0.18 + 0.03];
+  let r: Vec3 = [shBreadth + 0.028, hipY - 0.02 - subtleShift * 0.4, stride * 0.18 + 0.03];
+  let headPitch = Math.sin(t * 1.1 + idx) * 0.025;
+
+  if (isRunning) {
+    l = [-(shBreadth + 0.02), hipY + 0.26, 0.18 - stride * 0.15];
+    r = [shBreadth + 0.02, hipY + 0.26, 0.18 + stride * 0.15];
+  } else if (pose === 'chat' || pose === 'sit_chat' || pose === 'speak_pulpit') {
+    const amp = pose === 'speak_pulpit' ? 0.09 : 0.065;
+    r = [0.16, hipY + 0.28 + Math.sin(t * 4.8 + idx) * amp, 0.26];
+    l = [-0.15, hipY + 0.24 + Math.cos(t * 3.9 + idx) * (amp * 0.8), 0.23];
+  } else if (pose === 'bartend_pour') {
+    const pour = 0.5 + 0.5 * Math.sin(t * 2.4 + idx);
+    r = [0.12, hipY + 0.38 + pour * 0.08, 0.29];
+    l = [-0.08, hipY + 0.22, 0.31];
+  } else if (pose === 'wipe_counter') {
+    r = [0.06 + Math.sin(t * 4.6 + idx) * 0.14, hipY + 0.2, 0.31 + Math.cos(t * 2.3 + idx) * 0.06];
+    l = [-0.15, hipY + 0.19, 0.25];
+  } else if (pose === 'barista_pull') {
+    const sb = Math.sin(t * 3.6 + idx) * 0.035;
+    l = [-0.12, hipY + 0.35 + sb, 0.31];
+    r = [0.11, hipY + 0.24 - sb * 0.5, 0.31];
+  } else if (pose === 'cook') {
+    r = [0.09 + Math.cos(t * 4.6 + idx) * 0.065, hipY + 0.24, 0.31 + Math.sin(t * 4.6 + idx) * 0.055];
+    l = [-0.14, hipY + 0.2, 0.27];
+  } else if (pose === 'write_board') {
+    r = [0.12 + Math.sin(t * 4.2 + idx) * 0.13, hipY + 0.54 + Math.sin(t * 8.4 + idx) * 0.04, 0.29];
+    l = [-0.14, hipY + 0.22, 0.2];
+  } else if (pose === 'browse_shelf') {
+    const reach = 0.5 + 0.5 * Math.sin(t * 1.9 + idx);
+    r = [0.14, hipY + 0.42 + reach * 0.12, 0.3];
+    l = [-0.13, hipY + 0.22, 0.23];
+  } else if (pose === 'work_counter' || pose === 'tidy_up') {
+    l = [-0.11 + Math.sin(t * 4.0 + idx) * 0.05, hipY + 0.21, 0.29];
+    r = [0.11 + Math.cos(t * 4.0 + idx) * 0.05, hipY + 0.21, 0.29];
+  } else if (pose === 'admire_art' || pose === 'window_gaze') {
+    l = [-0.09, hipY + 0.23, 0.24];
+    r = [0.08, hipY + 0.38 + Math.sin(t * 1.6 + idx) * 0.02, 0.19];
+  } else if (pose === 'coffee' || pose === 'sit_coffee') {
+    const sip = Math.max(0, Math.sin(t * 1.35 + idx) - 0.55) * 0.22;
+    r = [0.1, hipY + 0.3 + sip, 0.26 - sip * 0.22];
+    l = [-0.14, hipY + 0.12, 0.18];
+  } else if (pose === 'eat' || pose === 'sit_eat' || pose === 'sit_drink') {
+    const raise = (0.5 + 0.5 * Math.sin(t * 2.0 + idx)) * 0.14;
+    r = [0.11, hipY + 0.25 + raise, 0.25];
+    l = [-0.12, hipY + 0.19, 0.24];
+  } else if (pose === 'type_desk' || pose === 'work') {
+    l = [-0.1, hipY + 0.19 + Math.sin(t * 14.5) * 0.018, 0.31];
+    r = [0.1, hipY + 0.19 + Math.cos(t * 14.5) * 0.018, 0.31];
+  } else if (pose === 'read' || pose === 'sit_read') {
+    const turn = Math.max(0, Math.sin(t * 0.9 + idx) - 0.82) * 0.25;
+    l = [-0.1, hipY + 0.25, 0.27];
+    r = [0.1 - turn * 0.09, hipY + 0.25 + turn * 0.04, 0.27];
+  } else if (pose === 'phone_scroll' || pose === 'sit_phone') {
+    headPitch = 0.22;
+    l = [-0.055, hipY + 0.27, 0.25];
+    r = [0.055, hipY + 0.28 + Math.sin(t * 6.5 + idx) * 0.012, 0.25];
+  } else if (pose === 'sit_relax' || pose === 'sit_bench' || pose === 'sit_pew') {
+    l = [-0.14, hipY + 0.08, 0.2];
+    r = [0.14, hipY + 0.08, 0.2];
+  } else if (pose === 'plants') {
+    r = [0.15, hipY + 0.26 + Math.sin(t * 3.2) * 0.035, 0.29];
+  } else if (pose === 'workout') {
+    const curl = Math.abs(Math.sin(t * 5.0)) * 0.2;
+    l = [-(shBreadth + 0.03), hipY + 0.26 + curl, 0.2];
+    r = [shBreadth + 0.03, hipY + 0.26 + curl, 0.2];
+  } else if (pose === 'yoga_stretch') {
+    const lift = 0.5 + 0.5 * Math.sin(t * 1.4 + idx);
+    l = [-0.18 + lift * 0.06, hipY + 0.52 + lift * 0.36, 0.06];
+    r = [0.18 - lift * 0.06, hipY + 0.52 + lift * 0.36, 0.06];
+  } else if (pose === 'get_ready_bed') {
+    const ph = Math.sin(t * 0.7 + idx);
+    if (ph > -0.25) {
+      r = [0.05 + Math.sin(t * 13.0) * 0.028, hipY + 0.56, 0.2];
+      l = [-0.13, hipY + 0.16, 0.2];
+    } else {
+      const st = Math.min(1, (-ph - 0.25) * 1.8);
+      l = [-0.22, hipY + 0.62 + st * 0.2, 0.06];
+      r = [0.22, hipY + 0.62 + st * 0.2, 0.06];
+    }
+  } else if (isWalking && isRaining) {
+    r = [0.16, hipY + 0.36, 0.21];
+  }
+
+  if (pose === 'phone_scroll' || pose === 'sit_phone' || pose === 'read' || pose === 'sit_read') headPitch = 0.22;
+  else if (pose === 'type_desk' || pose === 'cook' || pose === 'wipe_counter' || pose === 'barista_pull') headPitch = 0.12;
+
+  return { l, r, headPitch, sit };
+}
 
 /**
  * Append a realistic 1:7.5-proportioned articulated 3D human character into `mb`.
@@ -555,11 +707,11 @@ export function appendCharacter3D(
 
   // --- 1. 2-BONE IK ANATOMICAL LEGS & SCULPTED FOOTWEAR ---
   const hipHalfX = (isFem ? 0.094 : 0.098) * buildW;
-  const femurLen = 0.405 * hScale; // F4: reach 0.79 > hip-to-ground 0.78 so the planted sole is not IK-clamped off the floor
-  const tibiaLen = 0.385 * hScale;
+  const femurLen = 0.404 * hScale; // H1: slight reach headroom over the 0.78 hip drop so the stance sweep is never IK-clamped
+  const tibiaLen = 0.388 * hScale;
   const poleFwd: Vec3 = [sy, 0.12, cy]; // Knee bends naturally forward (+Z local)
 
-  const emitSculptedShoe = (ankleW: Vec3, footPitch = 0) => {
+  const emitSculptedShoe = (ankleW: Vec3, footPitch = 0, shoeGroundVy?: number) => {
     // F4: five-station loft last — heel counter, instep, vamp, toe box — over a separate
     // outsole with a welt seam. No beveled-box plate: every silhouette is a loft.
     const style = shoeStyleFor(spec.idx, isAthleticPose, spec.role);
@@ -574,8 +726,9 @@ export function appendCharacter3D(
     const soleMat: MatSpec = style === 'sneaker' ? { color: '#e6e2da', mat: MAT.MATTE, roughness: 0.74 } : shoeSoleMat;
 
     // Foot frame: f = forward offset along the facing axis, vy = vertical offset
-    // relative to the ankle. G1 plants the stance ankle 0.070 m above the surface.
-    const groundVy = -0.070 * hScale;
+    // relative to the ankle. G1 plants the stance ankle 0.070 m above the surface;
+    // H1 passes the true ground line when the pitch rotates the ankle (toe-off rise).
+    const groundVy = shoeGroundVy ?? -0.070 * hScale;
     const soleThick = isBoot ? 0.007 : 0.006; // 12–14 mm outsole half-thickness
     const heelLift = isLoafer ? 0.003 * hScale : 0;
 
@@ -650,10 +803,20 @@ export function appendCharacter3D(
   };
 
   for (const side of [-1, 1] as const) {
-    const hipW = bp(side * hipHalfX, hipY, 0.0);
+    // H1: pelvis rotation 4° (forward hip on the lead leg) + pelvic list 3° (swing-side
+    // hip drops) around the vertical axis.
+    const pelvisYaw = isWalking || isRunning ? (4 * Math.PI) / 180 * Math.sin(gaitPhase) : 0;
+    const pelvisList = isWalking || isRunning ? -side * (hipHalfX * 0.0523) * Math.sin(gaitPhase) : 0;
+    const hpx = side * hipHalfX;
+    const hipW = bp(
+      hpx * Math.cos(pelvisYaw),
+      hipY + pelvisList,
+      -hpx * Math.sin(pelvisYaw),
+    );
     let midJointW: Vec3;
     let endAnkleW: Vec3;
     let footPitch = 0;
+    let shoeGroundVy: number | undefined;
 
     if (sitting) {
       // Explicit seated anatomical thigh (resting horizontally on cushion) -> knee -> vertical calf -> floor!
@@ -666,22 +829,54 @@ export function appendCharacter3D(
       midJointW = toWorld(side * (hipHalfX + 0.018), kneeLocalY, kneeLocalZ);
       endAnkleW = toWorld(side * (hipHalfX + 0.018), ankleLocalY, ankleLocalZ);
     } else {
-      const ph = side === -1 ? stride : -stride;
-      const swingLift = Math.max(0, side === -1 ? Math.cos(gaitPhase) : -Math.cos(gaitPhase));
-      const footZ = ph * (isRunning ? 0.28 : 0.22);
-      // G1: plantar contact — the stance foot stays flat exactly one shoe-drop (0.070·h:
-      // ankle → toe-ellipsoid bottom) above the highest walkable surface under it, so
-      // sole Y = ground ± 1 mm whenever swingLift ≈ 0; the swing foot lifts and rolls
-      // toe/heel with pitch ramping slower than lift so the toe never dips below ground.
+      // H1: 4-phase gait cycle (contact → down → passing → up). Each foot's local phase
+      // fp ∈ [0,1) runs stance over [0, duty) and swing over [duty, 1); the right foot is
+      // offset half a cycle. The stance foot sweeps backwards LINEARLY at exactly the
+      // cycle's stride rate, so its ground velocity is zero — no glide (see stridePerCycle
+      // + the physics.ts cadence coupling). Swing returns the foot with a sine lift.
+      // Pitch: heel-strike dorsiflexion −12° at contact, toe-off plantarflexion +25°
+      // (F4 pivot convention: negative = toe-up strike around the heel, positive =
+      // heel-up push-off around the toe).
+      const cyc = isRunning ? GAIT_RUN : GAIT_WALK;
+      const fp = norm01(gaitPhase / (2 * Math.PI) + (side === -1 ? 0 : 0.5));
+      let footZ: number;
+      let lift = 0;
+      if (fp < cyc.duty) {
+        const u = fp / cyc.duty;
+        footZ = cyc.ampM - 2 * cyc.ampM * u;
+        const sFrac = 0.16;
+        const tStart = 0.72;
+        footPitch =
+          u < sFrac
+            ? GAIT_STRIKE_RAD * (1 - u / sFrac)
+            : u > tStart
+              ? GAIT_TOEOFF_RAD * ((u - tStart) / (1 - tStart))
+              : 0;
+      } else {
+        const u = (fp - cyc.duty) / (1 - cyc.duty);
+        const e = u * u * (3 - 2 * u);
+        footZ = -cyc.ampM + 2 * cyc.ampM * e;
+        lift = cyc.liftM * Math.sin(Math.PI * u);
+        footPitch = GAIT_STRIKE_RAD * Math.sin(Math.PI * u);
+      }
       const probeW = toWorld(side * hipHalfX, 0, footZ);
       const groundLocal = spec.groundYAt ? clamp(spec.groundYAt(probeW[0], probeW[2]) - y, -0.02, 0.3) : 0;
-      const lift = isWalking || isRunning ? swingLift * (isRunning ? 0.11 : 0.048) : 0;
-      const footY = groundLocal + 0.070 + lift;
-      footPitch = (isWalking || isRunning) && lift >= 0.005 ? -ph * 0.22 * Math.min(1, swingLift / 0.6) : 0;
-      const ankleGoalW = toWorld(side * hipHalfX, footY, footZ);
+      // G1 plantar contact: flat stance ankle 0.070·h above the surface; when the pitch
+      // rotates the foot, the ankle rides the F4 ground-line pivot so shoe and leg stay
+      // connected at strike / toe-off.
+      let footY = groundLocal + 0.070;
+      let ankleZ = footZ;
+      if (footPitch !== 0) {
+        const theta = -footPitch;
+        const pvF = footPitch > 0 ? 0.112 : -0.050;
+        footY = groundLocal + -pvF * Math.sin(theta) + 0.070 * Math.cos(theta);
+        ankleZ = pvF + -pvF * Math.cos(theta) - 0.070 * Math.sin(theta);
+      }
+      const ankleGoalW = toWorld(side * hipHalfX, footY, ankleZ);
       const ik = solveTwoBoneIK(hipW, ankleGoalW, poleFwd, femurLen, tibiaLen);
       midJointW = ik.mid;
       endAnkleW = ik.end;
+      shoeGroundVy = (groundLocal - footY) * hScale;
     }
 
     const midThigh: Vec3 = [
@@ -709,7 +904,7 @@ export function appendCharacter3D(
       false,
       false,
     );
-    emitSculptedShoe(endAnkleW, footPitch);
+    emitSculptedShoe(endAnkleW, footPitch, shoeGroundVy);
   }
 
   // --- 2. SUPERELLIPSOID ANATOMICAL PELVIS, RIBCAGE, CHEST, SHOULDERS & COLLAR ---
@@ -887,6 +1082,13 @@ export function appendCharacter3D(
   if (isRunning) {
     lWristLocal = [-(shBreadth + 0.02), hipY + 0.26, 0.18 - stride * 0.15];
     rWristLocal = [shBreadth + 0.02, hipY + 0.26, 0.18 + stride * 0.15];
+  } else if (isWalking) {
+    // H1: contralateral arm swing — the right arm leads with the LEFT leg (phase-matched
+    // to sin(gaitPhase)); amplitude 0.28 rad at the 1.0 m/s reference, scaled by speed.
+    const armAmp = 0.28 * clamp((spec.moveSpeed ?? gaitStridePerCycle('walk') * (GAIT_WALK.cycleRad / (2 * Math.PI))) / 1.0, 0, 2.2);
+    const swing = humerusLen * Math.sin(armAmp);
+    rWristLocal = [shBreadth + 0.028, hipY + 0.02 - Math.abs(Math.sin(gaitPhase)) * 0.012, 0.03 + swing * Math.sin(gaitPhase)];
+    lWristLocal = [-(shBreadth + 0.028), hipY + 0.02 - Math.abs(Math.sin(gaitPhase)) * 0.012, 0.03 - swing * Math.sin(gaitPhase)];
   } else if (pose === 'chat' || pose === 'sit_chat' || pose === 'speak_pulpit') {
     const amp = pose === 'speak_pulpit' ? 0.09 : 0.065;
     rWristLocal = [0.16, hipY + 0.28 + Math.sin(t * 4.8 + spec.idx) * amp, 0.26];
@@ -969,7 +1171,14 @@ export function appendCharacter3D(
   let handAnchorR: HandAnchor = { curlCenter: null, pinchPoint: null };
 
   for (const side of [-1, 1] as const) {
-    const shW = bp(side * shBreadth, hipY + 0.455, -0.004);
+    // H1: thorax counter-rotation −3° against the pelvis, applied to the shoulder line.
+    const thoraxYaw = isWalking || isRunning ? -(3 * Math.PI) / 180 * Math.sin(gaitPhase) : 0;
+    const sxx = side * shBreadth;
+    const shW = bp(
+      sxx * Math.cos(thoraxYaw),
+      hipY + 0.455,
+      -0.004 - sxx * Math.sin(thoraxYaw),
+    );
     const wrGoalW = bp(
       side === -1 ? lWristLocal[0] : rWristLocal[0],
       side === -1 ? lWristLocal[1] : rWristLocal[1],
@@ -1190,34 +1399,59 @@ export function appendCharacter3D(
 
   // --- 4. BIOMETRIC 1:7.5 3D HEAD, BLINKING EYELIDS, GAZE & LIVE SPEECH VISEMES ---
   const headTurnYaw =
-    pose === 'chat' || pose === 'sit_chat' || pose === 'speak_pulpit'
-      ? Math.sin(t * 2.4 + spec.idx) * 0.14
-      : pose === 'admire_art' || pose === 'browse_shelf' || pose === 'window_gaze'
-        ? Math.sin(t * 0.75 + spec.idx) * 0.22
-        : Math.sin(t * 0.85 + spec.idx) * 0.065;
+    (pose === 'chat' || pose === 'sit_chat' || pose === 'speak_pulpit') && spec.chatGazeYaw !== undefined
+      ? // H3: conversational gaze — the head turns most of the way to the partner (standing
+        // bodies already face them via the behaviour pairing, so the head finishes the
+        // residual; seated bodies are fixed, so the head does ~all the turning), plus a
+        // small t-wobble so it breathes.
+        clamp(spec.chatGazeYaw * (spec.seatHeight !== undefined ? 0.85 : 0.62), -0.5, 0.5) + Math.sin(t * 2.4 + spec.idx) * 0.05
+      : pose === 'chat' || pose === 'sit_chat' || pose === 'speak_pulpit'
+        ? Math.sin(t * 2.4 + spec.idx) * 0.14
+        : pose === 'admire_art' || pose === 'browse_shelf' || pose === 'window_gaze'
+          ? Math.sin(t * 0.75 + spec.idx) * 0.22
+          : Math.sin(t * 0.85 + spec.idx) * 0.065;
 
-  const headPitch =
+  const headPitchBase =
     pose === 'phone_scroll' || pose === 'sit_phone' || pose === 'read' || pose === 'sit_read'
       ? 0.22
       : pose === 'type_desk' || pose === 'cook' || pose === 'wipe_counter' || pose === 'barista_pull'
         ? 0.12
         : Math.sin(t * 1.1 + spec.idx) * 0.025;
+  const talkingNow = Boolean(spec.isTalking) || pose === 'chat' || pose === 'sit_chat' || pose === 'speak_pulpit';
+  // H3: 4° nod on speech beats while conversing.
+  const headPitch = headPitchBase + (talkingNow ? Math.sin(t * 2.9 + spec.idx) * 0.07 : 0);
 
-  // Periodic natural blink every ~4.1 seconds
-  const blinkCycle = (spec.t + spec.idx * 0.79) % 4.2;
-  const blink = blinkCycle < 0.15 ? Math.sin((blinkCycle / 0.15) * Math.PI) : 0.0;
+  // Periodic natural blink every ~4.1 s (≈14/min) with a deterministic occasional
+  // double-blink (H3): every 7th cycle blinks twice, phase-offset per actor idx.
+  const blinkAbs = spec.t + spec.idx * 0.79;
+  const blinkCycle = blinkAbs % 4.2;
+  const blinkIdx = Math.floor(blinkAbs / 4.2);
+  const isDoubleBlink = (spec.idx * 5 + blinkIdx) % 7 === 3;
+  const blink =
+    blinkCycle < 0.15
+      ? Math.sin((blinkCycle / 0.15) * Math.PI)
+      : isDoubleBlink && blinkCycle >= 0.24 && blinkCycle < 0.39
+        ? Math.sin(((blinkCycle - 0.24) / 0.15) * Math.PI)
+        : 0.0;
 
-  // Natural saccade eye gaze micro-shifts
-  const gazeYaw = Math.sin(spec.t * 0.65 + spec.idx * 1.9) * 0.12;
+  // Natural saccade eye gaze micro-shifts; while conversing the eyes lead the head
+  // toward the chat partner (H3).
+  const gazeYaw =
+    talkingNow && spec.chatGazeYaw !== undefined
+      ? clamp(spec.chatGazeYaw * 0.85, -0.35, 0.35) + Math.sin(spec.t * 0.65 + spec.idx * 1.9) * 0.04
+      : Math.sin(spec.t * 0.65 + spec.idx * 1.9) * 0.12;
   const gazePitch = Math.cos(spec.t * 0.48 + spec.idx * 1.1) * 0.05;
 
   // Live syllable-modulated speech opening when chatting
-  const talkingNow = Boolean(spec.isTalking) || pose === 'chat' || pose === 'sit_chat' || pose === 'speak_pulpit';
   const syllableEnv = 0.5 * (1 + Math.sin(spec.t * 12.2 + spec.idx * 2.1)) * (0.35 + 0.65 * Math.abs(Math.sin(spec.t * 2.9 + spec.idx)));
   const speechOpen = talkingNow ? clamp(syllableEnv, 0, 0.92) : 0.0;
   const moodSmile = clamp(((spec.moodScore ?? 65) - 52) / 36, -0.25, 0.85);
 
-  const headCenter = bp(0, hipY + 0.742, 0.008);
+  const headCenterRaw = bp(0, hipY + 0.742, 0.008);
+  // H1: head stabilisation — absorb ~62% of the body bob at head height so the gaze
+  // stays level (net pitch oscillation well inside 2°).
+  const headStab = isWalking || isRunning ? bob * 0.62 : 0;
+  const headCenter: Vec3 = [headCenterRaw[0], headCenterRaw[1] - headStab, headCenterRaw[2]];
   const { crownTopY } = appendBiometricHead3D(mb, {
     dna,
     headCenter,

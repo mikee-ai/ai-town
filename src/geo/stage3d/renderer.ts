@@ -54,11 +54,13 @@ import {
 import { type BuiltScene3D, buildScene3D, computeSkyState } from './scenes';
 import { type CharacterDrawSpec, type Pose, appendBedReader3D, appendCharacter3D, appendSleeper3D } from './characters';
 import {
+  GAZE_BUCKETS,
   RebuildBudget,
   characterCacheKey,
   hScaleFor,
   localBuildSpec,
   plumbobAnchor,
+  quantizePhase,
   transformAabb,
 } from './meshCache';
 import { resolveSceneActors, type StageActorInput } from './behavior';
@@ -127,6 +129,8 @@ type ActorCacheEntry = {
 
 /** Rolling window size for the `window.__stagePerf` p95 readouts. */
 const PERF_HIST = 240;
+/** H3: poses whose actors gaze at a chat partner (standing + seated conversation). */
+const CHAT_GAZE_POSES = new Set<Pose>(['chat', 'sit_chat', 'coffee', 'sit_coffee', 'sit_drink', 'sit_relax']);
 /** Max cached character meshes before LRU eviction. */
 const ACTOR_CACHE_CAP = 48;
 /** Hard ceiling on character-mesh rebuilds per rolling second (story I1: under 8 actors x 2). */
@@ -1157,6 +1161,28 @@ export class Stage3DRenderer {
       const drawY = phys ? phys.y : act.y;
       const drawZ = phys ? phys.z : act.z;
       const drawYaw = phys ? phys.yaw : act.yaw;
+      // H3: conversational gaze — the nearest chatting neighbour within 3 m becomes the
+      // gaze target (their head); pre-quantized onto GAZE_BUCKETS (15° steps, inside the
+      // 20°/frame snap budget) so the mesh cache key and the baked head turn agree and a
+      // standing chat rebuilds nothing extra. Alone, gaze stays the t-driven wander.
+      let chatGazeYaw: number | undefined;
+      if (CHAT_GAZE_POSES.has(act.pose)) {
+        let bestD = 3.0;
+        for (const other of actors) {
+          if (other === act || other.sleeping || other.readingInBed) continue;
+          if (!CHAT_GAZE_POSES.has(other.pose)) continue;
+          const op = physMap.get(other.input.channelNumber || other.input.idx + 1);
+          const ox = op ? op.x : other.x;
+          const oz = op ? op.z : other.z;
+          const d = Math.hypot(ox - drawX, oz - drawZ);
+          if (d > 0.35 && d < bestD) {
+            bestD = d;
+            let rel = Math.atan2(ox - drawX, oz - drawZ) - drawYaw;
+            rel = ((rel + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+            chatGazeYaw = quantizePhase(rel + Math.PI, GAZE_BUCKETS) - Math.PI;
+          }
+        }
+      }
       const actorT = input.t + (ch.isMain ? 0 : i * 1.15);
       // Story I1: build the body once in local space and place it with a model matrix.
       const spec: CharacterDrawSpec = {
@@ -1195,6 +1221,7 @@ export class Stage3DRenderer {
         bankRoll: phys?.bankRoll,
         hairSway: phys ? [phys.hairSwayX, phys.hairSwayZ] : undefined,
         apronSwing: phys?.apronSwing,
+        chatGazeYaw,
       };
       const entry = this.actorMeshFor(spec, actorT);
       const model = mat4TRS(drawX, drawY, drawZ, 0, drawYaw, 0);

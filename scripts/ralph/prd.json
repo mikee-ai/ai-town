@@ -201,8 +201,8 @@
         "Verify in browser using dev-browser skill on a chat scene in Close"
       ],
       "priority": 13,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "DONE 2026-11-26 — H3 gaze/blinks/head motion: behavior.ts CHAT_FACE_POSES pairing turns standing chat bodies toward the nearest partner within 2.6 m (home + venue branches); characters.ts head turn 62% of residual standing / 85% seated + 4° speech nod + eyes lead the head (0.85·bearing) + deterministic double-blink; renderer.ts computes per-actor partner bearing pre-quantized onto GAZE_BUCKETS(24, 15° steps) and passes spec.chatGazeYaw; meshCache.ts keys gaze into the cache so standing chats rebuild nothing extra. Gates: tsc 0, build OK, H3 3/3 (suite 62 total; 5 red = F4×2 + H4×3 owned by in-flight peers). Deployed + live: CH 1 rug chat Estelle↔Warren face each other with bubbles; 0 console errors / 0 failed requests. Incident: convex backend container exited 137 mid-story — restarted, healthy (200)."
     },
     {
       "id": "US-014",
