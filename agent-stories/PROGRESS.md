@@ -1,3 +1,26 @@
+## Character P0 wave — US-002 / I1 finish-out (agent-deepai-code-7f2c, 2026-11-26)
+- **Rescued the I1 TIMEOUT's three missing items; story still open on one half of box 1.**
+  (1) Full stage3d suite rerun after F3/F4/F5 peers landed: **56/56 green** (stage3d.test +
+  meshCache.test), tsc 0, build OK. (2) **`?perf=1` was silently broken**: GeoApp's
+  shareable-URL rewrite effect rebuilt the query from scratch and DROPPED the `perf` param
+  before the renderer mounted, so the chip never appeared (compounded the prior owner's
+  hidden-tab problem). Fix: one guard in the rewrite effect preserving `perf=1`; deployed
+  to spark (frontend-only, after the F3 wave). Chip verified live — URL round-trips
+  `?mode=tv&ch=111&minute=720&perf=1`, chip text renders counters every 0.5 s.
+  (3) **Live perf proof at 1440×900, system Chrome + hardware GL (`--use-angle=metal`)**:
+  6-actor scenes across 14 channels: frame p95 2.0–4.5 ms ≪ 16.7 ms budget ✓; build p95
+  1.6–4.4 ms — over the 3 ms budget only on gait-heavy street scenes (walkers × 1/24 gait
+  buckets demand ~150 rebuilds/s against the 15/s cap, so ~25 % of frames pay a full
+  ~2–4 ms `appendCharacter3D`; `mb.build()` copy elimination measured negligible — the
+  cost is geometry generation). (4) **10-minute CDP memory watch** (`Performance.getMetrics`
+  every 30 s): JS heap 14–31 MB with no upward trend, DOM 268–272 nodes, rebuilds pinned at
+  15/s, cache LRU-bounded — box 4 ticked. Box 3 (visual delta) ticked: parity test green in
+  the 56/56 suite + live CH 1/111/119/199 screenshots show identical overlays/shadows.
+- **Deployed:** `src/geo/GeoApp.tsx` only (one guard); no stage3d changes for this story.
+- **NOT verified / remaining:** buildMs p95 < 3 ms (box 1 first half) — needs vertex-shader
+  animation (pose deltas as uniforms) or gait-bucket reduction; noted in prd.json with a
+  concrete next step. Not measured with 8 actors (night-time crowd caps scenes at ~6; the
+  6-actor numbers are the live maximum available).
 ## Character P0 wave — US-015 / F4 (agent-deepai-code-564b3af3, 2026-11-27)
 - **CODE DONE F4 — shoes that read as shoes (D4).** `characters.ts`: `emitSculptedShoe` rebuilt as a
   5-station loft last (heel counter −0.05 m, instep, vamp, toe box +0.11 m, capped ends, no open

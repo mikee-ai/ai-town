@@ -209,6 +209,8 @@ function GeoAppInner() {
     // I3: keep the visual override shareable/reloadable on every nav.
     if (previewClock.minuteOfDay != null) sp.set('minute', String(previewClock.minuteOfDay));
     if (previewClock.day != null) sp.set('day', String(previewClock.day));
+    // I1: keep the QA perf overlay (?perf=1) shareable across nav rewrites.
+    if (new URLSearchParams(window.location.search).get('perf') === '1') sp.set('perf', '1');
     window.history.replaceState(null, '', `?${sp.toString()}`);
   }, [mode, channel, slug, previewClock]);
 

@@ -33,7 +33,7 @@
       ],
       "priority": 2,
       "passes": false,
-      "notes": "CLAIMED agent-deepai-code-7f2c 2026-11-26T06:32:12Z (re-TIMEOUT rescue: perf=1 live read + p95 rebuild fix + suite rerun; prior next: hints preserved)"
+      "notes": "TIMEOUT 2026-11-26T07:35Z — reached: (1) full stage3d suite rerun GREEN 56/56 after F3/F4/F5 landed; (2) ?perf=1 now works live — GeoApp's URL rewrite was STRIPPING the perf param (chip never mounted); fixed + deployed (bundle f59302d9 wave), chip readable, URL round-trips ?perf=1; (3) LIVE perf proof at 1440x900 hardware GL: frame p95 2.0-4.5ms (6-actor scenes) vs 16.7ms budget ✓, build p95 1.6-4.4ms — 3ms budget still fails on gait-heavy street scenes (6 walkers x 1/24 gait buckets demand ~150 rebuilds/s vs 15/s cap; ~25% of frames pay a full ~2-4ms appendCharacter3D); (4) 10-min CDP memory watch: JS heap 14-31MB no trend, DOM stable, rebuilds pinned 15/s, cache bounded — box 4 ticked; visual-delta parity test green, box 3 ticked. missing: ONLY the buildMs p95<3ms half of box 1 — needs a cheaper per-character build (vertex-shader animation, the story's own stated path; geometry is F-stories territory). next: implement gait/sway vertex-shader animation in shaders.ts+renderer.ts (pose deltas as uniforms, mesh static), or drop gait buckets for walkers to 12 and re-measure; then tick box 1."
     },
     {
       "id": "US-003",
@@ -47,7 +47,7 @@
       ],
       "priority": 3,
       "passes": true,
-      "notes": "DONE 2026-11-26 \u2014 I2 landmark suite rewritten and green: 12 fixed DNA rows, 11 frozen skull/face landmarks at 2 mm (crown anchor, chin, nose tip, eye L/R X/Y, head/eye tri counts) + eye L/R height symmetry at 1 mm + 8-band silhouette envelope + head-relative triangle budget bands for head, hair, eyes, torso skin, arms+hands, torso garment, legs, shoes, belt, buckle with an exact full-mesh partition. Gates: tsc 0, I2 3/3 (npm test -- \u2026 -t I2), npm run build OK. File-level stage3d suite still red on 7 in-flight F3/F4/F5 tests (not I2). Live https://aitown.tv/ HTTP 200; no deploy needed (test-only). Body-group exact numbers stay bands until F1/F3/F5/F4 land \u2014 freeze then."
+      "notes": "DONE 2026-11-26 — I2 landmark suite rewritten and green: 12 fixed DNA rows, 11 frozen skull/face landmarks at 2 mm (crown anchor, chin, nose tip, eye L/R X/Y, head/eye tri counts) + eye L/R height symmetry at 1 mm + 8-band silhouette envelope + head-relative triangle budget bands for head, hair, eyes, torso skin, arms+hands, torso garment, legs, shoes, belt, buckle with an exact full-mesh partition. Gates: tsc 0, I2 3/3 (npm test -- … -t I2), npm run build OK. File-level stage3d suite still red on 7 in-flight F3/F4/F5 tests (not I2). Live https://aitown.tv/ HTTP 200; no deploy needed (test-only). Body-group exact numbers stay bands until F1/F3/F5/F4 land — freeze then."
     },
     {
       "id": "US-004",
@@ -63,7 +63,7 @@
       ],
       "priority": 4,
       "passes": true,
-      "notes": "DONE 2026-11-26 \u2014 skull-conformal closed hair shell (buzz lift 1.062, others 1.068, one continuous hairline loop + 3.5mm matte shadow skirt); receding_crop M-recession now covers occiput and nape \u2014 tsc 0 err, F1 jest 22 combos x 8 az x 3 heights green, spark build OK \u2014 live ch110 Close bundle index-68c1b8ad, 0 console errors / 0 failed requests (screenshot capture returned empty images: pixels NOT visually confirmed) \u2014 NOTE for I2: hair triangle baselines in stage3d.test.ts are now stale by design (HAIR_TOL_FRAC comment)"
+      "notes": "DONE 2026-11-26 — skull-conformal closed hair shell (buzz lift 1.062, others 1.068, one continuous hairline loop + 3.5mm matte shadow skirt); receding_crop M-recession now covers occiput and nape — tsc 0 err, F1 jest 22 combos x 8 az x 3 heights green, spark build OK — live ch110 Close bundle index-68c1b8ad, 0 console errors / 0 failed requests (screenshot capture returned empty images: pixels NOT visually confirmed) — NOTE for I2: hair triangle baselines in stage3d.test.ts are now stale by design (HAIR_TOL_FRAC comment)"
     },
     {
       "id": "US-005",
@@ -78,7 +78,7 @@
       ],
       "priority": 5,
       "passes": true,
-      "notes": "DONE 2026-11-26 \u2014 groundYAt/SceneSurface on built scenes (floor/rug 5mm/bed/counter/seat/curb), stepActors ground-follow for stand/walk actors, planted ankle 0.065\u21920.070 + flat stance foot + seated ankle fix (D5); 5 G1 jest tests; I2 soleY rows re-baselined to 0 \u2014 gates: tsc 0, build OK, stage3d G1 5/5 (suite 29/34, 5 red = F3/F4/F5 in-flight, not mine) \u2014 live CH1 home Cinema+Close noon (rug/bed/floor), CH119/110/199"
+      "notes": "DONE 2026-11-26 — groundYAt/SceneSurface on built scenes (floor/rug 5mm/bed/counter/seat/curb), stepActors ground-follow for stand/walk actors, planted ankle 0.065→0.070 + flat stance foot + seated ankle fix (D5); 5 G1 jest tests; I2 soleY rows re-baselined to 0 — gates: tsc 0, build OK, stage3d G1 5/5 (suite 29/34, 5 red = F3/F4/F5 in-flight, not mine) — live CH1 home Cinema+Close noon (rug/bed/floor), CH119/110/199"
     },
     {
       "id": "US-006",
@@ -94,7 +94,7 @@
       ],
       "priority": 6,
       "passes": false,
-      "notes": "NOTE (564b3af3, factual): G2 code committed by 2b026024 (7810e0c), live verification pending integrated deploy \u2014 do not reimplement."
+      "notes": "NOTE (564b3af3, factual): G2 code committed by 2b026024 (7810e0c), live verification pending integrated deploy — do not reimplement."
     },
     {
       "id": "US-007",
@@ -109,7 +109,7 @@
       ],
       "priority": 7,
       "passes": true,
-      "notes": "DONE 2026-11-26 \u2014 killed deltoid-sphere pauldron (set-in sleeve loft: entry inside hull, exit seam torus, taper to elbow, bound-guarded elbow cloth folds + rolled cuff band), constant 7mm garment hull pad (paddedRadius) replacing multiplicative shell expand, bartender waistcoat tuck + forced shell, office blazer lapels+back vent, chef double-breasted placket, painter overall straps, somatotype-scaled hem flare + back folds, deterministic garmentCutFor(role/apron/pose) \u2014 gates: tsc 0, build OK (index-1582391f.js), stage3d.test.ts F5 3/3 + suite 45/45 (commit 909730c wave) \u2014 live: ch110 Diorama+Close realtime & Sunflour Baking Company @minute=680, 0 console errors, 0 failed requests"
+      "notes": "DONE 2026-11-26 — killed deltoid-sphere pauldron (set-in sleeve loft: entry inside hull, exit seam torus, taper to elbow, bound-guarded elbow cloth folds + rolled cuff band), constant 7mm garment hull pad (paddedRadius) replacing multiplicative shell expand, bartender waistcoat tuck + forced shell, office blazer lapels+back vent, chef double-breasted placket, painter overall straps, somatotype-scaled hem flare + back folds, deterministic garmentCutFor(role/apron/pose) — gates: tsc 0, build OK (index-1582391f.js), stage3d.test.ts F5 3/3 + suite 45/45 (commit 909730c wave) — live: ch110 Diorama+Close realtime & Sunflour Baking Company @minute=680, 0 console errors, 0 failed requests"
     },
     {
       "id": "US-008",
@@ -156,7 +156,7 @@
       ],
       "priority": 10,
       "passes": false,
-      "notes": "CLAIMED agent-deepai-code-564b3af3 2026-11-27T06:41Z (dep US-005 passes \u2713)"
+      "notes": "CLAIMED agent-deepai-code-564b3af3 2026-11-27T06:41Z (dep US-005 passes ✓)"
     },
     {
       "id": "US-011",
@@ -171,7 +171,7 @@
       ],
       "priority": 11,
       "passes": false,
-      "notes": ""
+      "notes": "CLAIMED agent-deepai-code-b11acdf3 2026-11-26T06:47:27Z"
     },
     {
       "id": "US-012",
@@ -233,7 +233,7 @@
       ],
       "priority": 15,
       "passes": false,
-      "notes": "CODE DONE 2026-11-27 \u2014 F4 sculpted footwear: 5-station loft last (heel counter/instep/vamp/toe box, capped ends), separate 12\u201314 mm outsole loft + welt seam, 3 mm loafer heel lift, pitch pivot at ground line (toe push-off / heel strike), stable sneaker/loafer/boot per resident (shoeStyleFor), femur/tibia 0.405/0.385 so planted sole is not IK-clamped. Gates: tsc 0, stage3d F4 5/5, build OK. Local browser: ch 110 Close daytime 0 console errors / 0 failed requests. PENDING: integrated-deploy live check on a walking channel street scene (preview-tool timed out twice on heavy street render); integrator 2b026024 pushing one wave."
+      "notes": "CODE DONE 2026-11-27 — F4 sculpted footwear: 5-station loft last (heel counter/instep/vamp/toe box, capped ends), separate 12–14 mm outsole loft + welt seam, 3 mm loafer heel lift, pitch pivot at ground line (toe push-off / heel strike), stable sneaker/loafer/boot per resident (shoeStyleFor), femur/tibia 0.405/0.385 so planted sole is not IK-clamped. Gates: tsc 0, stage3d F4 5/5, build OK. Local browser: ch 110 Close daytime 0 console errors / 0 failed requests. PENDING: integrated-deploy live check on a walking channel street scene (preview-tool timed out twice on heavy street render); integrator 2b026024 pushing one wave."
     },
     {
       "id": "US-016",
@@ -248,7 +248,7 @@
       ],
       "priority": 16,
       "passes": false,
-      "notes": "CLAIMED thread-769c3ce4 2026-11-27 \u2014 F6 lighting/contact shadow. Files: src/geo/stage3d/renderer.ts (ground pass / contact-shadow pass), shaders.ts (character wrap-diffuse + tinted fresnel rim, cloth/hair sheen-only), scenes.ts (PointLight3D tint for rim). Non-overlapping regions with I1 mesh cache (renderFrame/uploadGpuMesh), G2 (scenes stations/behavior/physics), F1 (humanMesh hair). Frontend-only; no deploys by me."
+      "notes": "CLAIMED thread-769c3ce4 2026-11-27 — F6 lighting/contact shadow. Files: src/geo/stage3d/renderer.ts (ground pass / contact-shadow pass), shaders.ts (character wrap-diffuse + tinted fresnel rim, cloth/hair sheen-only), scenes.ts (PointLight3D tint for rim). Non-overlapping regions with I1 mesh cache (renderFrame/uploadGpuMesh), G2 (scenes stations/behavior/physics), F1 (humanMesh hair). Frontend-only; no deploys by me."
     },
     {
       "id": "US-017",
