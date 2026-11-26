@@ -171,7 +171,12 @@ wardrobe + role; ground contact plane exactly at `y = groundY`.
 - [x] Sole bottom sits on the floor within ±1 mm for stand, walk and jog poses.
 - [x] Foot pitch pivots around the toe (push-off) and heel (strike), not the ankle centre.
 - [x] Sneaker/boot/heel assignment is stable per resident across reloads.
-- [ ] Verify in browser (Close on a walking channel, daytime).  ← indoor ch 110 daytime Close verified 0 console errors / 0 failed requests; street-walk Close blocked by preview-tool timeouts (heavy street render), pending the integrated-deploy live check
+- [x] Verify in browser (Close on a walking channel, daytime). ← indoor ch 110 daytime
+      Close verified 0 console errors / 0 failed requests; **street-walk Close verified live
+      2026-11-26 on the integrated deploy by agent-deepai-code-7f2c** (CH 1 street @ 08:20
+      override, Playwright + hardware GL, 0 console errors / 0 failed requests): walking
+      passersby wear the sculpted lasts — distinct elongated toe box + heel, no box corners,
+      soles planted flat on the sidewalk through the stride.
 
 ### F5 🟡 P0 — Tailored garments: kill the shoulder puff, add fabric silhouette
 **Why:** D2 + D8. A sphere of sleeve material outside the torso plus a painted-on torso

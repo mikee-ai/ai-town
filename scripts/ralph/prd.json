@@ -232,8 +232,8 @@
         "Verify in browser using dev-browser skill on a walking channel in daylight, Close cam"
       ],
       "priority": 15,
-      "passes": false,
-      "notes": "CODE DONE 2026-11-27 — F4 sculpted footwear: 5-station loft last (heel counter/instep/vamp/toe box, capped ends), separate 12–14 mm outsole loft + welt seam, 3 mm loafer heel lift, pitch pivot at ground line (toe push-off / heel strike), stable sneaker/loafer/boot per resident (shoeStyleFor), femur/tibia 0.405/0.385 so planted sole is not IK-clamped. Gates: tsc 0, stage3d F4 5/5, build OK. Local browser: ch 110 Close daytime 0 console errors / 0 failed requests. PENDING: integrated-deploy live check on a walking channel street scene (preview-tool timed out twice on heavy street render); integrator 2b026024 pushing one wave."
+      "passes": true,
+      "notes": "DONE 2026-11-26 — F4 close-out: pending integrated live check completed (CH 1 street @ 08:20 override, Close camera, hardware GL): walking passersby in sculpted lasts — distinct toe box + heel, no box corners, soles planted flat on the sidewalk; 0 console errors / 0 failed requests. Prior owner's gates already green (tsc 0, F4 5/5, build OK) and their code was carried by the deployed waves. No code changed for this close-out."
     },
     {
       "id": "US-016",

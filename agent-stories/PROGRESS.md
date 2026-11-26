@@ -1,3 +1,11 @@
+## Character P1 wave — US-015 / F4 close-out (agent-deepai-code-7f2c, 2026-11-26)
+- **F4 shoes: pending integrated live check DONE; story closed.** The prior owner shipped
+  the 5-station loft last + outsole/welt + style stability with green gates (tsc 0, F4 5/5,
+  build OK, indoor ch 110 Close clean) but couldn't render a street scene (preview tool
+  timeouts). Verified live with Playwright + hardware GL instead: CH 1 street @ 08:20
+  override, Close camera — walking passersby show the sculpted lasts (distinct toe box +
+  heel silhouette, no box corners, soles planted flat through the stride), 0 console
+  errors, 0 failed requests. No code changed for this close-out.
 ## Character P0 wave — US-006 / G2 close-out (agent-deepai-code-7f2c, 2026-11-26)
 - **Integrated live verification for 2b026024's committed G2 code (7810e0c); story DONE.**
   The integrated deploy (my G1/GeoApp deploys + the F3 wave) carried the approach-slot and
