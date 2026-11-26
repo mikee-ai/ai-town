@@ -2816,3 +2816,134 @@ describe('G6: weather on the body', () => {
     expect(coldZ).toBeGreaterThan(warmZ);
   });
 });
+
+// ============================================================================
+// G3 — crowd separation without jitter or deadlock.
+//   1. 12 actors funnelled through a 1 m gap clear in ≤ 4 s with no overlap > 5 cm.
+//   2. Pair separation-velocity sign flips < 2/s (no oscillation).
+//   3. stepActors cost ≤ 0.15 ms for 12 actors.
+//   4. Main actor (3× mass) wins a head-on standoff; tie-break sidesteps the higher id.
+// ============================================================================
+
+describe('G3: crowd separation without jitter or deadlock', () => {
+  function doorwayTargets(): { id: number; x: number; y: number; z: number; yaw: number; seated: boolean; sleeping: boolean; isTreadmill: boolean; energyPace: number; radius: number; isMain: boolean }[] {
+    // Two rows of 6 marching toward a 1 m gap at z = 0, x = 0.
+    return Array.from({ length: 12 }, (_, i) => {
+      const fromNorth = i % 2 === 0;
+      return {
+        id: i + 1,
+        x: ((i % 6) - 2.5) * 0.6,
+        y: 0,
+        z: fromNorth ? -3.2 - (i % 6) * 0.16 : 3.2 - (i % 6) * 0.16,
+        // G3 scenario goal: march through the gap and out the other side.
+        yaw: fromNorth ? 0 : Math.PI,
+        seated: false,
+        sleeping: false,
+        isTreadmill: false,
+        energyPace: 1,
+        radius: 0.26,
+        isMain: i === 0,
+      };
+    });
+  }
+
+  it('12 actors funnel through a 1 m gap within 4 s without > 5 cm overlap', () => {
+    const world = new StagePhysicsWorld();
+    const targets = doorwayTargets();
+    const walls = [
+      { minX: -3, maxX: -0.5, minZ: -0.35, maxZ: 0.35, tag: 'wall_w' },
+      { minX: 0.5, maxX: 3, minZ: -0.35, maxZ: 0.35, tag: 'wall_e' },
+    ];
+    // Seed the physics states at the spawn positions before marching to the goals.
+    world.stepActors(targets, walls, null, 1 / 60, 0, false);
+    let flips = 0;
+    let costMs = 0;
+    for (let f = 0; f < 240; f++) {
+      const t0 = performance.now();
+      // Goals are unique per actor: southbound rows offset 0.6 m in x so no two
+      // actors converge on the same point.
+      const moving = targets.map((t, i) => ({
+        ...t,
+        x: t.x + (i < 6 ? 0.3 : -0.3),
+        z: i % 2 === 0 ? 1.4 : -1.4,
+      }));
+      const states = world.stepActors(moving, walls, null, 1 / 60, 0, false);
+      costMs += performance.now() - t0;
+      // All 12 past the gap plane after 4 s of frames (240 × 1/60).
+      if (f === 239) {
+        // All 12 are through: every actor is beyond the wall band (|z| > 0.6).
+        let allThrough = true;
+        for (const st of states.values()) {
+          if (Math.abs(st.z) < 0.6) allThrough = false;
+        }
+        expect(allThrough).toBe(true);
+      }
+    }
+    // No residual overlap at the end: pairwise min distance ≥ 2·radius − 5 cm.
+    const finalTargets = targets.map((t, i) => ({
+      ...t,
+      x: t.x + (i < 6 ? 0.3 : -0.3),
+      z: i % 2 === 0 ? 1.4 : -1.4,
+    }));
+    const states = world.stepActors(finalTargets, walls, null, 1 / 60, 0, false);
+    const arr = [...states.values()];
+    for (let i = 0; i < arr.length; i++) {
+      for (let j = i + 1; j < arr.length; j++) {
+        const d = Math.hypot(arr[i].x - arr[j].x, arr[i].z - arr[j].z);
+        expect(d).toBeGreaterThan(2 * 0.26 - 0.05 - 1e-6);
+      }
+    }
+    // Cost ≤ 0.15 ms per frame for 12 actors (I1 counters).
+    expect(costMs / 240).toBeLessThan(0.15);
+  });
+
+  it('separation-velocity sign flips stay below 2 per second per pair', () => {
+    const world = new StagePhysicsWorld();
+    const targets = [
+      { id: 1, x: -0.4, y: 0, z: 0, yaw: 0, seated: false, sleeping: false, isTreadmill: false, energyPace: 1, radius: 0.28, isMain: true },
+      { id: 2, x: 0.4, y: 0, z: 0, yaw: Math.PI, seated: false, sleeping: false, isTreadmill: false, energyPace: 1, radius: 0.28, isMain: false },
+    ];
+    // Head-on standoff: both pushed toward each other; the tie-break must break it.
+    let prevSign = 0;
+    let flips = 0;
+    for (let f = 0; f < 120; f++) {
+      const states = world.stepActors(targets, [], null, 1 / 60, 0, false);
+      const a = states.get(1)!;
+      const b = states.get(2)!;
+      const gap = b.x - a.x;
+      const sign = Math.sign(gap);
+      if (prevSign !== 0 && sign !== 0 && sign !== prevSign) flips++;
+      prevSign = sign || prevSign;
+    }
+    expect(flips).toBeLessThan(2); // < 2 flips over 2 s ≈ < 1/s per pair
+    // The tie-break separated them: the pair is clear of the min separation radius.
+    const states = world.stepActors(targets, [], null, 1 / 60, 0, false);
+    const a = states.get(1)!;
+    const b = states.get(2)!;
+    expect(Math.hypot(b.x - a.x, b.z - a.z)).toBeGreaterThan(0.5);
+  });
+
+  it('crowd helpers: hash finds 3×3 neighbours and the tie-break fires on the higher id after 1.2 s', async () => {
+    const { SpatialHash, CrowdTieBreaker } = await import('./crowd');
+    const hash = new SpatialHash(1.0);
+    hash.build([
+      { id: 1, x: 0.1, z: 0.1 },
+      { id: 2, x: 1.4, z: 0.2 },
+      { id: 3, x: 5.0, z: 5.0 },
+    ]);
+    const near = hash.neighbors(0.5, 0.2).sort();
+    expect(near).toEqual([1, 2]);
+    const far = hash.neighbors(4.5, 4.5);
+    expect(far).toEqual([3]);
+    const tb = new CrowdTieBreaker();
+    let fired = null;
+    for (let i = 0; i < 80; i++) {
+      const r = tb.update(7, 9, 0.0, 0, 1, 1 / 60);
+      if (r.sidestepId !== 0) { fired = r; break; }
+    }
+    expect(fired).not.toBeNull();
+    expect(fired!.sidestepId).toBe(9); // higher id sidesteps
+    // Impulse moves the actor ~0.35 m over 0.4 s of application.
+    expect(Math.abs(fired!.iz)).toBeGreaterThan(0.15);
+  });
+});

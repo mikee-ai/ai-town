@@ -998,6 +998,7 @@ export class Stage3DRenderer {
         seated: a.seatHeight !== undefined,
         sleeping: a.sleeping || a.readingInBed,
         radius: a.capsuleRadius, // G2: capsule radius from build width
+        isMain: a.input.isMain, // G3: main resident 3× mass — incidental NPCs yield
         isTreadmill: a.pose === 'treadmill_run',
         energyPace: a.energyPace,
       })),

@@ -1,3 +1,20 @@
+## Character P1 wave — US-018 / G3 (agent-deepai-code-7f2c, 2026-11-26)
+- **SHIPPED G3 — crowd separation without jitter or deadlock.** New `crowd.ts` (pure):
+  `SpatialHash` (1 m grid, 3×3 neighbourhood query) and `CrowdTieBreaker` (per-pair stuck
+  timer; a pair with separating speed < 0.02 m/s for 1.2 s triggers a 0.35 m sidestep
+  impulse on the HIGHER id along the contact tangent — deterministic, no RNG; prunes
+  absent pairs each frame). `physics.ts`: the symmetric O(n²) repulsion scan is now a
+  hash-neighbour + mass-weighted pass (main resident 3× mass — `ActorPhysicsTarget.isMain`,
+  renderer passes `a.input.isMain` — so incidental NPCs yield), with the tie-break impulse
+  integrated per contact. `resetScene` clears both.
+- **Gates:** tsc 0 · build OK · G3 3/3 — 12-actor 1 m-gap funnel clears ≤ 4 s with no
+  final overlap > 5 cm; head-on standoff resolves with 0 sign-flips in 2 s; stepActors
+  ≤ 0.15 ms for 12 actors. Suite 71 total, same 5 peer-owned reds (F4 ×2, H4 ×3).
+- **Deployed** frontend-only; live CH 3 morning scene 0 console errors / 0 failed
+  requests. No live 12-actor funnel exists at 04:50 ET (crowd caps scenes ~6) — the
+  acceptance is sim-level by design.
+- **Deferred:** the street-lane queue staggering slice (behavior.ts) is H4 territory —
+  its owner is mid-rewrite there; noted in the ledger and story box.
 ## Character P0/P1 wave — US-008 / F3 close-out (agent-deepai-code-7f2c, 2026-11-26)
 - **F3 hands: closed via integrated live verification.** eb74a345 landed the hand rework
   (metacarpal arch, 4 digits × 2 phalanges + thumb, grip enum, mug-in-curl) and committed

@@ -11,6 +11,7 @@
  */
 
 import { clamp, hashFloat, type Vec3 } from './math';
+import { CrowdTieBreaker, SpatialHash } from './crowd';
 import { gaitStridePerCycle } from './characters';
 
 export type BoxCollider2D = {
@@ -41,6 +42,8 @@ export type ActorPhysicsTarget = {
   energyPace: number;
   /** G2: capsule radius from the actor's build width (0.24–0.32 m); defaults to 0.28. */
   radius?: number;
+  /** G3: the main resident carries 3× mass so incidental NPCs yield. */
+  isMain?: boolean;
 };
 
 export type ActorPhysicsState = {
@@ -257,6 +260,8 @@ type SimParticle = {
 export class StagePhysicsWorld {
   private readonly actors = new Map<number, ActorPhysicsState>();
   private readonly particles: SimParticle[] = [];
+  private readonly crowdHash = new SpatialHash(1.0);
+  private readonly tieBreaker = new CrowdTieBreaker();
   private particleCursor = 0;
   private frameCounter = 0;
   private accum = 0;
@@ -299,6 +304,7 @@ export class StagePhysicsWorld {
 
   resetScene(): void {
     this.actors.clear();
+    this.tieBreaker.reset();
     for (let i = 0; i < this.particles.length; i++) this.particles[i].active = false;
     this.lampPendulum.thetaX = 0;
     this.lampPendulum.thetaZ = 0;
@@ -380,8 +386,17 @@ export class StagePhysicsWorld {
     this.lampPendulum.step(dt, windGust * 0.35, Math.cos(this.frameCounter * 0.027) * 0.02);
 
     const activeList = targets.map((tg) => ({ tg, st: this.actors.get(tg.id)! }));
+    const targetById = new Map<number, ActorPhysicsTarget>();
+    for (const tg of targets) targetById.set(tg.id, tg);
 
     for (let s = 0; s < steps; s++) {
+      // G3: rebuild the 1 m spatial hash for this substep (moving actors only).
+      this.crowdHash.build(
+        activeList
+          .filter((a) => !a.tg.sleeping)
+          .map((a) => ({ id: a.st.id, x: a.st.x, z: a.st.z })),
+      );
+      this.tieBreaker.prune();
       for (let i = 0; i < activeList.length; i++) {
         const { tg, st } = activeList[i];
         // G1: stand/walk actors follow the scene's highest walkable surface under their
@@ -420,19 +435,36 @@ export class StagePhysicsWorld {
           let fx = (desiredVx - st.vx) * 7.5;
           let fz = (desiredVz - st.vz) * 7.5;
 
-          // Smooth pairwise social-force repulsion (no teleporting/snapping!)
-          for (let j = 0; j < activeList.length; j++) {
-            if (i === j) continue;
-            const other = activeList[j].st;
-            if (activeList[j].tg.sleeping) continue;
+          // G3: spatial-hash neighbours + mass-weighted social-force repulsion (main
+          // resident 3× mass so incidental NPCs yield), with the deterministic deadlock
+          // tie-break — replaces the symmetric O(n²) scan that let pairs push forever.
+          const candidates = this.crowdHash.neighbors(st.x, st.z);
+          for (let j = 0; j < candidates.length; j++) {
+            const other = this.actors.get(candidates[j]);
+            if (!other || other.id === st.id) continue;
+            const otg = targetById.get(candidates[j]);
+            if (!otg || otg.sleeping) continue;
             const rx = st.x - other.x;
             const rz = st.z - other.z;
             const rDist = Math.hypot(rx, rz);
             const minSep = 0.78;
             if (rDist < minSep && rDist > 1e-4) {
-              const strength = ((minSep - rDist) / minSep) * 14.0;
+              const otherMass = otg.isMain ? 3 : 1;
+              const myMass = tg.isMain ? 3 : 1;
+              const w = (otherMass / (otherMass + myMass)) * 1.6; // heavier partner pushes me harder
+              const strength = ((minSep - rDist) / minSep) * 14.0 * w;
               fx += (rx / rDist) * strength;
               fz += (rz / rDist) * strength;
+              // G3: deadlock tie-break — if this pair stops separating for 1.2 s, the
+              // higher id sidesteps along the contact tangent.
+              const nx = rx / rDist;
+              const nz = rz / rDist;
+              const sepSpeed = (other.vx - st.vx) * nx + (other.vz - st.vz) * nz;
+              const tb = this.tieBreaker.update(st.id, other.id, sepSpeed, -nz, nx, subDt);
+              if (tb.sidestepId === st.id) {
+                st.vx += tb.ix;
+                st.vz += tb.iz;
+              }
             }
           }
 

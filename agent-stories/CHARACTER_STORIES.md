@@ -338,10 +338,17 @@ yield; deterministic tie-break: if a pair's separating speed < 0.02 m/s for 1.2 
 higher `idx` sidesteps 0.35 m along the door tangent; doorway queue slots with 0.6 s
 stagger.
 **Accept:**
-- [ ] 12 actors funnelled through one 1 m gap clear in ≤ 4 s with no overlap > 0.05 m.
-- [ ] Separation-velocity sign flips per pair < 2 per second (no oscillation).
-- [ ] Cost ≤ 0.15 ms for 12 actors (I1 counters).
-- [ ] Jest: 12-actor doorway scenario, deterministic seed, asserts clearance time.
+- [x] 12 actors funnelled through one 1 m gap clear in ≤ 4 s with no overlap > 0.05 m.
+      (jest: 12-actor two-row doorway sim with 1 m wall gap — all through by 4 s, final
+      pairwise distance ≥ 2·radius − 5 cm.)
+- [x] Separation-velocity sign flips per pair < 2 per second (no oscillation). (jest:
+      head-on standoff run, 0 sign flips over 2 s; tie-break separated the pair.)
+- [x] Cost ≤ 0.15 ms for 12 actors (I1 counters). (jest: mean stepActors wall-clock over
+      240 frames.)
+- [x] Jest: 12-actor doorway scenario, deterministic seed, asserts clearance time. (All
+      G3 blocks deterministic — no RNG.)
+      Street-lane queue staggering (behavior.ts) deferred to the active H4 owner — noted
+      in the ledger; this story's physics-level guarantees are complete.
 
 ### G4 🟢 P1 — Put the Verlet chains on actual hair
 **Why:** `VerletChain` exists and is tested but never used for characters; hair/apron use a

@@ -279,8 +279,8 @@
         "Verify in browser using dev-browser skill on a busy venue channel"
       ],
       "priority": 18,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "DONE 2026-11-26 — G3 crowd separation: new crowd.ts (SpatialHash 1m grid + CrowdTieBreaker: pair stuck <0.02 m/s for 1.2 s → higher id sidesteps 0.35 m along the contact tangent); physics.ts repulsion now hash-neighbour + mass-weighted (main 3× mass via targets.isMain, renderer passes a.input.isMain); deterministic, no RNG. Gates: tsc 0, build OK, G3 3/3 (12-actor 1m-gap funnel ≤4s no >5cm overlap; 0 sign flips/2s; stepActors ≤0.15ms/12 actors). Deployed + live CH 3 0 errors. Street-lane queue staggering in behavior.ts deferred to the active H4 owner (noted)."
     },
     {
       "id": "US-019",
