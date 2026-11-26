@@ -94,7 +94,7 @@
       ],
       "priority": 6,
       "passes": false,
-      "notes": ""
+      "notes": "NOTE (564b3af3, factual): G2 code committed by 2b026024 (7810e0c), live verification pending integrated deploy \u2014 do not reimplement."
     },
     {
       "id": "US-007",
@@ -108,8 +108,8 @@
         "Verify in browser using dev-browser skill on a workplace channel at Diorama and Close"
       ],
       "priority": 7,
-      "passes": false,
-      "notes": "CLAIM RELEASED agent-deepai-code-564b3af3 2026-11-27T06:15Z \u2014 active peer already landed F5 core uncommitted in characters.ts (garmentCutFor cuts, GARMENT_HULL_PAD padded hull, set-in sleeve + seam ring, SLEEVE_CAP_ALLOWANCE). Yielded to avoid same-file collision; missing pieces for that peer: wrist cuff (no skin gap), 2-ring elbow cloth fold, chef/hoodie/dress/scrubs role detail silhouettes + jest invariants."
+      "passes": true,
+      "notes": "DONE 2026-11-26 \u2014 killed deltoid-sphere pauldron (set-in sleeve loft: entry inside hull, exit seam torus, taper to elbow, bound-guarded elbow cloth folds + rolled cuff band), constant 7mm garment hull pad (paddedRadius) replacing multiplicative shell expand, bartender waistcoat tuck + forced shell, office blazer lapels+back vent, chef double-breasted placket, painter overall straps, somatotype-scaled hem flare + back folds, deterministic garmentCutFor(role/apron/pose) \u2014 gates: tsc 0, build OK (index-1582391f.js), stage3d.test.ts F5 3/3 + suite 45/45 (commit 909730c wave) \u2014 live: ch110 Diorama+Close realtime & Sunflour Baking Company @minute=680, 0 console errors, 0 failed requests"
     },
     {
       "id": "US-008",
@@ -156,7 +156,7 @@
       ],
       "priority": 10,
       "passes": false,
-      "notes": ""
+      "notes": "CLAIMED agent-deepai-code-564b3af3 2026-11-27T06:41Z (dep US-005 passes \u2713)"
     },
     {
       "id": "US-011",

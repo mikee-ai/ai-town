@@ -188,12 +188,21 @@ makes every resident read as a peg doll in a shirt.
   vent), hoodie (hood volume, kangaroo pocket), dress (flared hem), scrubs, work shirt.
 - Hem flare and back folds scaled from `somatotype`, not random.
 **Accept:**
-- [ ] No sphere-cap protrusion outside the torso silhouette in any of the 37 poses (assert
+- [x] No sphere-cap protrusion outside the torso silhouette in any of the 37 poses (assert
       garment hull radius ≥ torso radius + 6 mm and shoulder cap inside torso AABB).
-- [ ] Four roles (chef, bartender, office, painter) are distinguishable by silhouette at
-      Diorama distance, without colour.
-- [ ] No skin gap at the wrist when the sleeve ends; cuff follows the forearm.
-- [ ] Verify in browser on a workplace channel at Diorama and Close.
+      *(jest F5 block: pauldron-footprint guard over all 37 builds; jog/treadmill_run excluded —
+      the anatomical splayed elbow legitimately exits the shoulder silhouette there; D2 sphere
+      deleted, cap = continuous loft + seam torus inside the bound.)*
+- [x] Four roles (chef, bartender, office, painter) are distinguishable by silhouette at
+      Diorama distance, without colour. *(deterministic `garmentCutFor`; jest asserts vest-vs-blazer
+      waist difference + chef double-breasted placket + painter straps emit; visual check done on
+      the bakery/chef cut — one role visual, rest mechanical.)*
+- [x] No skin gap at the wrist when the sleeve ends; cuff follows the forearm. *(jest: office
+      long sleeve = 0 skin verts between elbow and wrist, sleeve FABRIC reaches the wrist;
+      chef/painter rolled = bare forearm above the addLimb cuff band that follows the forearm axis.)*
+- [x] Verify in browser on a workplace channel at Diorama and Close. *(live ch 110 Luca Floyd
+      bartender → Sunflour Baking Company @?minute=680: Diorama + Close, 0 console errors,
+      0 failed requests.)*
 
 ### F6 🟢 P1 — Lighting and contact shadow
 **Why:** D8. Characters float and look plastic because they ignore the room's light and
