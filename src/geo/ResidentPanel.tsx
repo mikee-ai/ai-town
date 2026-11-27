@@ -2,7 +2,10 @@ import { useAction, useQuery } from 'convex/react';
 import { useState } from 'react';
 import { api } from '../../convex/_generated/api';
 import { dayOf, formatTownTime, minuteOfDay, statusAt } from '../../convex/geo/geometry';
-import { resolvePublicCalendarUrl } from '../../convex/geo/calendarAndPhotosLogic';
+import {
+  resolvePublicCalendarUrl,
+  selectHandsetProfile,
+} from '../../convex/geo/calendarAndPhotosLogic';
 import {
   buildCharacterDayLocationHistory,
   computeLiveGpsFix,
@@ -241,6 +244,20 @@ export default function ResidentPanel({
             </a>
             <span style={{ fontSize: 11, color: 'var(--muted)' }}>
               live RFC 5545 schedule feed
+            </span>
+          </span>
+        </div>
+        <div className="geo-link-row">
+          <span className="geo-kind">handset</span>
+          <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <span className="mono">
+              {resident.handsetModel ??
+                `${selectHandsetProfile(ch).make} ${selectHandsetProfile(ch).model}`}
+            </span>
+            <span className="geo-kind" style={{ color: 'var(--accent)' }}>
+              {resident.esimAttached
+                ? `${hub.city}, ${hub.state} SIM & metro geo-fence`
+                : `${hub.city}, ${hub.state} metro profile assigned`}
             </span>
           </span>
         </div>

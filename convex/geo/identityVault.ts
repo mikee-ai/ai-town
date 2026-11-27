@@ -499,6 +499,7 @@ const SECRET_KEYS = new Set([
   'oauthRefreshToken',
   'matchingId',
   'confirmationCode',
+  'androidId',
   'token',
 ]);
 
@@ -527,6 +528,31 @@ export function redactAuditDetails(details: Record<string, unknown>): Record<str
     }
     if (key === 'iccid' && typeof value === 'string') {
       out[key] = maskIccid(value);
+      continue;
+    }
+    if (key === 'imei' && typeof value === 'string') {
+      out[key] = value.length >= 15 ? `${value.slice(0, 6)}*****${value.slice(-4)}` : '***';
+      continue;
+    }
+    if ((key === 'wifiMac' || key === 'wifiBssid') && typeof value === 'string') {
+      out[key] = `${value.slice(0, 8)}:**:**:**`;
+      continue;
+    }
+    if (
+      (key === 'pinnedExitIp' ||
+        key === 'observedIp' ||
+        key === 'lastObservedIp' ||
+        key === 'stickyIpCidr') &&
+      typeof value === 'string'
+    ) {
+      const [ipPart, prefix] = value.split('/');
+      const octets = ipPart.split('.');
+      const maskedIp = octets.length === 4 ? `${octets[0]}.${octets[1]}.*.*` : '***';
+      out[key] = prefix ? `${maskedIp}/${prefix}` : maskedIp;
+      continue;
+    }
+    if (key === 'proxyEndpoint' && typeof value === 'string') {
+      out[key] = value.replace(/(\/\/)([^/@]+)(@)/, '$1***$3');
       continue;
     }
     if (key === 'lpaUri' && typeof value === 'string') {

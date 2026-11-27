@@ -250,10 +250,21 @@ export const realCommsHandlers = {
   ) {
     const nowMs = args.nowMs ?? Date.now();
     const resident = await resolveResident(db, args);
-    const esimRows = await db
-      .query('characterEsims')
-      .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
-      .collect();
+    const [esimRows, devDoc] = await Promise.all([
+      db
+        .query('characterEsims')
+        .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+        .collect(),
+      db
+        .query('characterDevices')
+        .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+        .first(),
+    ]);
+    if (devDoc && String(devDoc.lockComplianceStatus).startsWith('blocked_')) {
+      throw new Error(
+        `Session guard blocked outbound SMS for ${resident.name} (${devDoc.lockComplianceStatus})`,
+      );
+    }
     const activeEsim = esimRows.find((e) => isEsimSendable(e));
     if (!activeEsim) {
       throw new Error(`No active eSIM connected to ${resident.name}`);
@@ -863,6 +874,16 @@ export const realCommsHandlers = {
         ? (args.subject?.trim().slice(0, 180) || doc.subject || `Note from ${doc.characterName}`)
         : undefined;
 
+    const devDoc = await db
+      .query('characterDevices')
+      .withIndex('character', (q) => q.eq('hubSlug', doc.hubSlug).eq('idx', doc.idx))
+      .first();
+    if (devDoc && String(devDoc.lockComplianceStatus).startsWith('blocked_')) {
+      throw new Error(
+        `Session guard blocked outbound reply for ${doc.characterName} (${devDoc.lockComplianceStatus})`,
+      );
+    }
+
     if (chKind === 'sms') {
       const esims = await db
         .query('characterEsims')
@@ -975,17 +996,31 @@ export const realCommsHandlers = {
     const nowMs = args.nowMs ?? Date.now();
     const minIntervalMs = Math.max(30_000, args.minIntervalMs ?? 240_000);
     const limit = Math.min(Math.max(Math.floor(args.limit ?? 3), 1), 10);
-    const gmails = await db.query('characterGmails').collect();
+    const [gmails, devices] = await Promise.all([
+      db.query('characterGmails').collect(),
+      db.query('characterDevices').collect(),
+    ]);
+    const devByKey = new Map<string, any>(
+      devices.map((d) => [`${d.hubSlug}:${d.idx}`, d]),
+    );
 
     const eligible = gmails
-      .filter(
-        (g) =>
-          g.hubSlug !== undefined &&
-          g.idx !== undefined &&
-          (g.warmupStatus === 'active' || g.warmupStatus === 'warming') &&
-          Boolean(g.appPassword || g.password || g.oauthRefreshToken) &&
-          nowMs - (g.lastInboxPollAt ?? 0) >= minIntervalMs,
-      )
+      .filter((g) => {
+        if (
+          g.hubSlug === undefined ||
+          g.idx === undefined ||
+          (g.warmupStatus !== 'active' && g.warmupStatus !== 'warming') ||
+          !Boolean(g.appPassword || g.password || g.oauthRefreshToken) ||
+          nowMs - (g.lastInboxPollAt ?? 0) < minIntervalMs
+        ) {
+          return false;
+        }
+        const dev = devByKey.get(`${g.hubSlug}:${g.idx}`);
+        if (!dev) return true;
+        if (String(dev.lockComplianceStatus).startsWith('blocked_')) return false;
+        const hasTunnel = Boolean(dev.proxyEndpoint || g.proxyEndpoint);
+        return hasTunnel || dev.lockComplianceStatus === 'verified_locked';
+      })
       .sort((a, b) => (a.lastInboxPollAt ?? 0) - (b.lastInboxPollAt ?? 0))
       .slice(0, limit);
 
@@ -1198,7 +1233,7 @@ export const getCharacterCommsContextInternal = internalQuery({
   },
   handler: async (ctx, args) => {
     const resident = await resolveResident(ctx.db, args);
-    const [gmailRows, esimRows] = await Promise.all([
+    const [gmailRows, esimRows, deviceDoc] = await Promise.all([
       ctx.db
         .query('characterGmails')
         .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
@@ -1207,6 +1242,10 @@ export const getCharacterCommsContextInternal = internalQuery({
         .query('characterEsims')
         .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
         .collect(),
+      ctx.db
+        .query('characterDevices')
+        .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+        .first(),
     ]);
     const activeGmail = gmailRows.find((g) => isGmailSendable(g)) ?? null;
     const activeEsim = esimRows.find((e) => isEsimSendable(e)) ?? null;
@@ -1233,6 +1272,7 @@ export const getCharacterCommsContextInternal = internalQuery({
             appPassword: activeGmail.appPassword,
             oauthRefreshToken: activeGmail.oauthRefreshToken,
             warmupStatus: activeGmail.warmupStatus,
+            proxyEndpoint: activeGmail.proxyEndpoint,
             deviceId: activeGmail.deviceId,
           }
         : null,
@@ -1242,6 +1282,16 @@ export const getCharacterCommsContextInternal = internalQuery({
             phoneNumber: activeEsim.phoneNumber,
             carrier: activeEsim.carrier,
             deviceId: activeEsim.deviceId,
+          }
+        : null,
+      device: deviceDoc
+        ? {
+            deviceId: deviceDoc.deviceId,
+            lockComplianceStatus: deviceDoc.lockComplianceStatus,
+            lastLockReason: deviceDoc.lastLockReason,
+            proxyEndpoint: deviceDoc.proxyEndpoint,
+            pinnedExitIp: deviceDoc.pinnedExitIp,
+            stickyIpCidr: deviceDoc.stickyIpCidr,
           }
         : null,
     };

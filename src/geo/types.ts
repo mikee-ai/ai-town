@@ -136,6 +136,8 @@ export type Resident = {
   lastGpsPlace?: string;
   lastGpsAt?: number;
   esimAttached?: boolean;
+  androidDeviceAttached?: boolean;
+  handsetModel?: string;
   googleCalendarId?: string;
   website?: string;
   socials?: { network: string; handle: string; url?: string }[];

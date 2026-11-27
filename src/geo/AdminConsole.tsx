@@ -170,6 +170,109 @@ const attachAllCalendarsRef = makeFunctionReference<
   { hubsProcessed: number; residentsTotal: number; residentsUpdated: number }
 >('geo/calendarAndPhotos:attachAllCalendars');
 
+type AdminCharacterDeviceView = {
+  _id: string;
+  channelNumber: number;
+  deviceId: string;
+  runtimeKind: string;
+  powerState: string;
+  make: string;
+  model: string;
+  marketingName: string;
+  buildFingerprint: string;
+  maskedImei: string;
+  imei?: string;
+  androidId?: string;
+  wifiMac?: string;
+  wifiSsid?: string;
+  mccMnc: string;
+  simOperatorName: string;
+  modemSlot: string;
+  adbPort: number;
+  timezone: string;
+  egressMode: string;
+  maskedPinnedExitIp?: string;
+  pinnedExitIp?: string;
+  stickyIpCidr?: string;
+  expectedAsn?: string;
+  maskedProxyEndpoint?: string;
+  proxyEndpoint?: string;
+  geoLock: {
+    hubSlug: string;
+    state: string;
+    latMin: number;
+    latMax: number;
+    lngMin: number;
+    lngMax: number;
+    homeLat: number;
+    homeLng: number;
+  };
+  lockComplianceStatus: string;
+  lastLockReason?: string;
+  maskedLastObservedIp?: string;
+  lastSessionCheckAt?: number;
+  updatedAt: number;
+};
+
+const getAdminCharacterDeviceRef = makeFunctionReference<
+  'query',
+  { token: string; channelNumber: number; includeSecrets?: boolean },
+  { attached: boolean; channelNumber: number; characterName: string; device: AdminCharacterDeviceView }
+>('geo/androidDevices:getAdminCharacterDevice');
+
+const configureCharacterDeviceRef = makeFunctionReference<
+  'mutation',
+  {
+    token: string;
+    channelNumber: number;
+    runtimeKind?: string;
+    egressMode?: string;
+    pinnedExitIp?: string;
+    stickyIpCidr?: string;
+    expectedAsn?: string;
+    proxyEndpoint?: string;
+    modemSlot?: string;
+  },
+  AdminCharacterDeviceView
+>('geo/androidDevices:configureCharacterDevice');
+
+const exportAdminDeviceBundleRef = makeFunctionReference<
+  'query',
+  { token: string; channelNumber: number },
+  {
+    channelNumber: number;
+    characterName: string;
+    deviceId: string;
+    instanceDirName: string;
+    liveLat: number;
+    liveLng: number;
+    device: AdminCharacterDeviceView;
+    files: Record<string, string>;
+  }
+>('geo/androidDevices:exportAdminDeviceBundle');
+
+const attachAllCharacterDevicesRef = makeFunctionReference<
+  'action',
+  { token: string; overwrite?: boolean },
+  { hubsProcessed: number; residentsAttached: number; created: number; updated: number }
+>('geo/androidDevices:attachAllCharacterDevices');
+
+const recordDeviceSessionHeartbeatRef = makeFunctionReference<
+  'mutation',
+  {
+    token: string;
+    channelNumber: number;
+    deviceId: string;
+    observedIp: string;
+    observedAsn?: string;
+    lat: number;
+    lng: number;
+    ipRegionState?: string;
+    timezone?: string;
+  },
+  { allowed: boolean; status: string; reason: string; deviceId: string }
+>('geo/androidDevices:recordDeviceSessionHeartbeat');
+
 type RosterFilter =
   | 'all'
   | 'fully_connected'
@@ -310,6 +413,16 @@ export default function AdminConsole({
         }
       : 'skip',
   );
+  const androidDevice = useQuery(
+    getAdminCharacterDeviceRef,
+    unlocked
+      ? {
+          token,
+          channelNumber: selectedCh,
+          includeSecrets: revealSecrets,
+        }
+      : 'skip',
+  );
 
   const connectEsimMut = useMutation(api.geo.admin.connectEsim);
   const disconnectEsimMut = useMutation(api.geo.admin.disconnectEsim);
@@ -326,6 +439,9 @@ export default function AdminConsole({
   const approveReplyAct = useAction(approveAndSendCharacterReplyRef);
   const rejectReplyMut = useMutation(rejectCharacterReplyRef);
   const attachAllCalendarsAct = useAction(attachAllCalendarsRef);
+  const configureDeviceMut = useMutation(configureCharacterDeviceRef);
+  const attachAllDevicesAct = useAction(attachAllCharacterDevicesRef);
+  const recordDeviceHeartbeatMut = useMutation(recordDeviceSessionHeartbeatRef);
 
   // Selected character form state — eSIM
   const [esimForm, setEsimForm] = useState({
@@ -373,6 +489,16 @@ export default function AdminConsole({
     toPhone: '',
     body: '',
   });
+  const [deviceForm, setDeviceForm] = useState({
+    runtimeKind: 'redroid_arm64',
+    egressMode: 'lte_modem_netns',
+    pinnedExitIp: '',
+    stickyIpCidr: '',
+    expectedAsn: '',
+    proxyEndpoint: '',
+    modemSlot: '',
+  });
+  const [guardProbeIp, setGuardProbeIp] = useState('');
 
   // Reset secret reveal & clear flash when switching characters
   useEffect(() => {
@@ -427,6 +553,20 @@ export default function AdminConsole({
     detail?.gmail?.updatedAt,
     revealSecrets,
   ]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!androidDevice?.device) return;
+    const d = androidDevice.device;
+    setDeviceForm({
+      runtimeKind: d.runtimeKind || 'redroid_arm64',
+      egressMode: d.egressMode || 'lte_modem_netns',
+      pinnedExitIp: d.pinnedExitIp ?? '',
+      stickyIpCidr: d.stickyIpCidr ?? '',
+      expectedAsn: d.expectedAsn ?? '',
+      proxyEndpoint: d.proxyEndpoint ?? '',
+      modemSlot: d.modemSlot ?? '',
+    });
+  }, [androidDevice?.device.deviceId, androidDevice?.device.updatedAt, revealSecrets]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Live 1-second TOTP ticker when TOTP secret is revealed or fetched via verify/totp
   const [nowTick, setNowTick] = useState(() => Date.now());
@@ -821,6 +961,120 @@ export default function AdminConsole({
     }
   }
 
+  async function handleSyncAllDevices() {
+    setBusyAction('dev-sync-all');
+    setFlash(null);
+    try {
+      const res = await attachAllDevicesAct({ token, overwrite: false });
+      setFlash({
+        kind: 'ok',
+        text: `Provisioned 1:1 Android phone & sticky-IP/geo-lock profiles across ${res.residentsAttached} characters in ${res.hubsProcessed} hubs.`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleSaveDeviceLock(e: React.FormEvent) {
+    e.preventDefault();
+    setBusyAction('dev-save');
+    setFlash(null);
+    try {
+      const hasHiddenIp = !revealSecrets && Boolean(androidDevice?.device.maskedPinnedExitIp);
+      const hasHiddenProxy = !revealSecrets && Boolean(androidDevice?.device.maskedProxyEndpoint);
+      const saved = await configureDeviceMut({
+        token,
+        channelNumber: selectedCh,
+        runtimeKind: deviceForm.runtimeKind,
+        egressMode: deviceForm.egressMode,
+        pinnedExitIp:
+          hasHiddenIp && !deviceForm.pinnedExitIp.trim()
+            ? undefined
+            : deviceForm.pinnedExitIp.trim(),
+        stickyIpCidr: deviceForm.stickyIpCidr.trim(),
+        expectedAsn: deviceForm.expectedAsn.trim(),
+        proxyEndpoint:
+          hasHiddenProxy && !deviceForm.proxyEndpoint.trim()
+            ? undefined
+            : deviceForm.proxyEndpoint.trim(),
+        modemSlot: deviceForm.modemSlot.trim() || undefined,
+      });
+      setFlash({
+        kind: 'ok',
+        text: `Saved 1:1 Android device & sticky-IP/geo lock for ${saved.deviceId} (${saved.marketingName}).`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleTestSessionGuard() {
+    if (!androidDevice?.device || !detail) return;
+    const ipCandidate = guardProbeIp.trim();
+    if (!ipCandidate) {
+      setFlash({ kind: 'err', text: 'Enter an observed public IPv4 address to test the session guard.' });
+      return;
+    }
+    setBusyAction('dev-guard-test');
+    setFlash(null);
+    try {
+      const lat =
+        locHistory?.liveFix.lat ??
+        detail.character.lastGpsLat ??
+        androidDevice.device.geoLock.homeLat;
+      const lng =
+        locHistory?.liveFix.lng ??
+        detail.character.lastGpsLng ??
+        androidDevice.device.geoLock.homeLng;
+      const res = await recordDeviceHeartbeatMut({
+        token,
+        channelNumber: selectedCh,
+        deviceId: androidDevice.device.deviceId,
+        observedIp: ipCandidate,
+        observedAsn: androidDevice.device.expectedAsn,
+        lat,
+        lng,
+        ipRegionState: androidDevice.device.geoLock.state,
+        timezone: androidDevice.device.timezone,
+      });
+      setFlash({
+        kind: res.allowed ? 'ok' : 'err',
+        text: `${res.status}: ${res.reason}`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleDownloadDeviceBundle() {
+    setBusyAction('dev-bundle');
+    setFlash(null);
+    try {
+      const bundle = await convex.query(exportAdminDeviceBundleRef, {
+        token,
+        channelNumber: selectedCh,
+      });
+      const blob = new Blob([JSON.stringify(bundle, null, 2)], {
+        type: 'application/json; charset=utf-8',
+      });
+      triggerBrowserDownload(blob, `${bundle.deviceId}-redroid-killswitch-bundle.json`);
+      setFlash({
+        kind: 'ok',
+        text: `Downloaded Redroid ARM64 + iptables sticky-IP kill-switch bundle for ${bundle.deviceId}.`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   async function handleDownloadCalendarIcs() {
     setBusyAction('cal-dl');
     setFlash(null);
@@ -1016,6 +1270,14 @@ export default function AdminConsole({
             </span>
           </div>
           <div className="adm-kpi accent">
+            <span className="lbl">Android Phones (1:1)</span>
+            <span className="val mono">
+              {overview ? overview.androidDevicesConnected : '...'}
+              <span className="sub">/ {overview ? overview.totalCharacters : '...'}</span>
+              <span className="sub">· {overview ? overview.ipGeoLockedCount : 0} verified</span>
+            </span>
+          </div>
+          <div className="adm-kpi accent">
             <span className="lbl">Google Location History</span>
             <span className="val mono">
               {overview ? overview.locationHistoryConnected : '...'}
@@ -1047,6 +1309,15 @@ export default function AdminConsole({
         </div>
 
         <div className="adm-actions">
+          <button
+            type="button"
+            className="geo-btn"
+            disabled={busyAction !== null}
+            onClick={handleSyncAllDevices}
+            title="Provision 1:1 dedicated Android 14 phone identities and Carolinas sticky-IP/geo-fence locks across all 1,620 residents"
+          >
+            {busyAction === 'dev-sync-all' ? 'Syncing 1,620 Phones...' : 'Sync All 1,620 Phones'}
+          </button>
           <button
             type="button"
             className="geo-btn"
@@ -1221,6 +1492,11 @@ export default function AdminConsole({
                               ? 'Attached'
                               : 'Pending'}
                         </span>
+                        {item.character.androidDeviceAttached ? (
+                          <span className="adm-badge ok mono">
+                            Phone · {item.character.handsetModel ?? 'Android 14'}
+                          </span>
+                        ) : null}
                       </div>
                     </div>
                   </button>
@@ -2253,6 +2529,257 @@ export default function AdminConsole({
                         </div>
                       );
                     })()}
+                  </>
+                )}
+              </div>
+
+              {/* ==================== DEDICATED 1:1 ANDROID PHONE + REAL SIM + STICKY IP / GEO LOCK ==================== */}
+              <div className="adm-card" style={{ marginTop: 16 }}>
+                <div className="adm-card-head">
+                  <div>
+                    <div className="adm-card-title">
+                      Dedicated Android Phone (1:1 Redroid ARM64), Real SIM Bridge &amp; Sticky IP /
+                      Geo-Fence Lock
+                    </div>
+                    <div className="geo-hint" style={{ margin: 0 }}>
+                      Immutable handset IMEI/ANDROID_ID, physical SIM carrier MCC/MNC, and
+                      fail-closed iptables kill-switch so every login stays on one device, one
+                      sticky IP, and one Carolinas metro area.
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    {androidDevice?.device ? (
+                      <span
+                        className={`adm-badge mono ${
+                          androidDevice.device.lockComplianceStatus === 'verified_locked'
+                            ? 'ok'
+                            : androidDevice.device.lockComplianceStatus.startsWith('blocked_')
+                              ? 'err'
+                              : 'warn'
+                        }`}
+                      >
+                        {androidDevice.device.lockComplianceStatus}
+                      </span>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="geo-btn active"
+                      disabled={busyAction !== null}
+                      onClick={handleDownloadDeviceBundle}
+                    >
+                      {busyAction === 'dev-bundle'
+                        ? 'Packaging...'
+                        : 'Download Redroid + Kill-Switch'}
+                    </button>
+                  </div>
+                </div>
+
+                {androidDevice === undefined ? (
+                  <div className="geo-hint" style={{ margin: 0 }}>
+                    Loading 1:1 Android phone &amp; sticky-IP lock profile...
+                  </div>
+                ) : (
+                  <>
+                    <div className="adm-summary-box">
+                      <div className="adm-kv">
+                        <span className="k">1:1 Device ID &amp; OEM</span>
+                        <span className="v mono">
+                          {androidDevice.device.deviceId} · {androidDevice.device.marketingName} (
+                          {androidDevice.device.model}) · ADB 127.0.0.1:
+                          {androidDevice.device.adbPort}
+                        </span>
+                      </div>
+                      <div className="adm-kv">
+                        <span className="k">IMEI &amp; SIM Baseband</span>
+                        <span className="v mono">
+                          IMEI{' '}
+                          {revealSecrets && androidDevice.device.imei
+                            ? androidDevice.device.imei
+                            : androidDevice.device.maskedImei}{' '}
+                          · {androidDevice.device.simOperatorName} ({androidDevice.device.mccMnc}) ·
+                          slot {androidDevice.device.modemSlot}
+                        </span>
+                      </div>
+                      <div className="adm-kv">
+                        <span className="k">Carolinas Metro Lock</span>
+                        <span className="v mono">
+                          {androidDevice.device.geoLock.hubSlug} (
+                          {androidDevice.device.geoLock.state}) [
+                          {androidDevice.device.geoLock.latMin.toFixed(2)}..
+                          {androidDevice.device.geoLock.latMax.toFixed(2)},{' '}
+                          {androidDevice.device.geoLock.lngMin.toFixed(2)}..
+                          {androidDevice.device.geoLock.lngMax.toFixed(2)}] ·{' '}
+                          {androidDevice.device.timezone}
+                        </span>
+                      </div>
+                      <div className="adm-kv">
+                        <span className="k">Sticky IP &amp; Egress</span>
+                        <span className="v mono">
+                          {androidDevice.device.egressMode} ·{' '}
+                          {androidDevice.device.stickyIpCidr ||
+                            (revealSecrets && androidDevice.device.pinnedExitIp
+                              ? androidDevice.device.pinnedExitIp
+                              : androidDevice.device.maskedPinnedExitIp) ||
+                            'Auto-pins on first Carolinas LTE session'}
+                          {androidDevice.device.expectedAsn
+                            ? ` · ${androidDevice.device.expectedAsn}`
+                            : ''}
+                        </span>
+                      </div>
+                      {androidDevice.device.lastLockReason ? (
+                        <div className="adm-kv">
+                          <span className="k">Last Guard Check</span>
+                          <span className="v mono">{androidDevice.device.lastLockReason}</span>
+                        </div>
+                      ) : null}
+                    </div>
+
+                    <form onSubmit={handleSaveDeviceLock} className="adm-field-grid">
+                      <div className="adm-field">
+                        <label htmlFor="adm-dev-runtime">Android Runtime</label>
+                        <select
+                          id="adm-dev-runtime"
+                          className="adm-select mono"
+                          value={deviceForm.runtimeKind}
+                          onChange={(e) =>
+                            setDeviceForm({ ...deviceForm, runtimeKind: e.target.value })
+                          }
+                        >
+                          <option value="redroid_arm64">redroid_arm64 (spark Android 14)</option>
+                          <option value="waydroid_arm64">waydroid_arm64 (LXC Android)</option>
+                          <option value="qemu_kvm_arm64">qemu_kvm_arm64 (KVM Cuttlefish)</option>
+                          <option value="physical_adb">physical_adb (USB Handset P4)</option>
+                        </select>
+                      </div>
+                      <div className="adm-field">
+                        <label htmlFor="adm-dev-egress">Sticky Egress Mode</label>
+                        <select
+                          id="adm-dev-egress"
+                          className="adm-select mono"
+                          value={deviceForm.egressMode}
+                          onChange={(e) =>
+                            setDeviceForm({ ...deviceForm, egressMode: e.target.value })
+                          }
+                        >
+                          <option value="lte_modem_netns">lte_modem_netns (Real SIM CGNAT)</option>
+                          <option value="wireguard_sticky">wireguard_sticky (Carolinas WG)</option>
+                          <option value="socks5_tun2socks">socks5_tun2socks (Sticky SOCKS5)</option>
+                        </select>
+                      </div>
+                      <div className="adm-field">
+                        <label htmlFor="adm-dev-ip">Pinned Exit IPv4 (optional)</label>
+                        <input
+                          id="adm-dev-ip"
+                          className="adm-input mono"
+                          value={deviceForm.pinnedExitIp}
+                          onChange={(e) =>
+                            setDeviceForm({ ...deviceForm, pinnedExitIp: e.target.value })
+                          }
+                          placeholder={
+                            androidDevice.device.maskedPinnedExitIp
+                              ? `${androidDevice.device.maskedPinnedExitIp} (configured)`
+                              : '174.196.88.14'
+                          }
+                        />
+                      </div>
+                      <div className="adm-field">
+                        <label htmlFor="adm-dev-cidr">Sticky IPv4 CIDR Lock</label>
+                        <input
+                          id="adm-dev-cidr"
+                          className="adm-input mono"
+                          value={deviceForm.stickyIpCidr}
+                          onChange={(e) =>
+                            setDeviceForm({ ...deviceForm, stickyIpCidr: e.target.value })
+                          }
+                          placeholder="174.196.88.0/24"
+                        />
+                      </div>
+                      <div className="adm-field">
+                        <label htmlFor="adm-dev-asn">Expected Carrier / ISP ASN</label>
+                        <input
+                          id="adm-dev-asn"
+                          className="adm-input mono"
+                          value={deviceForm.expectedAsn}
+                          onChange={(e) =>
+                            setDeviceForm({ ...deviceForm, expectedAsn: e.target.value })
+                          }
+                          placeholder="AS6167"
+                        />
+                      </div>
+                      <div className="adm-field">
+                        <label htmlFor="adm-dev-modem">Bound SIM / Modem Slot</label>
+                        <input
+                          id="adm-dev-modem"
+                          className="adm-input mono"
+                          value={deviceForm.modemSlot}
+                          onChange={(e) =>
+                            setDeviceForm({ ...deviceForm, modemSlot: e.target.value })
+                          }
+                          placeholder="modem-ch0110"
+                        />
+                      </div>
+                      <div className="adm-field full">
+                        <label htmlFor="adm-dev-proxy">
+                          Sticky Carolinas SOCKS5 Tunnel (used by both tun2socks &amp; Gmail
+                          SMTPS/IMAPS)
+                        </label>
+                        <input
+                          id="adm-dev-proxy"
+                          type={revealSecrets ? 'text' : 'password'}
+                          autoComplete="off"
+                          className="adm-input mono"
+                          value={deviceForm.proxyEndpoint}
+                          onChange={(e) =>
+                            setDeviceForm({ ...deviceForm, proxyEndpoint: e.target.value })
+                          }
+                          placeholder={
+                            androidDevice.device.maskedProxyEndpoint
+                              ? `${androidDevice.device.maskedProxyEndpoint} (configured)`
+                              : 'socks5://127.0.0.1:1080'
+                          }
+                        />
+                      </div>
+                      <div className="adm-btn-row full">
+                        <button
+                          type="submit"
+                          className="geo-btn active"
+                          disabled={busyAction !== null}
+                        >
+                          {busyAction === 'dev-save'
+                            ? 'Saving Lock...'
+                            : 'Save Phone & Sticky IP Lock'}
+                        </button>
+                      </div>
+                    </form>
+
+                    <div
+                      style={{
+                        display: 'flex',
+                        gap: 8,
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        marginTop: 8,
+                      }}
+                    >
+                      <input
+                        aria-label="Observed exit IPv4 for session guard check"
+                        className="adm-input mono"
+                        style={{ maxWidth: 240 }}
+                        value={guardProbeIp}
+                        onChange={(e) => setGuardProbeIp(e.target.value)}
+                        placeholder="Test exit IP (e.g. 174.196.88.14)"
+                      />
+                      <button
+                        type="button"
+                        className="geo-btn"
+                        disabled={busyAction !== null || !guardProbeIp.trim()}
+                        onClick={handleTestSessionGuard}
+                      >
+                        {busyAction === 'dev-guard-test'
+                          ? 'Verifying Lock...'
+                          : 'Test Session Guard'}
+                      </button>
+                    </div>
                   </>
                 )}
               </div>

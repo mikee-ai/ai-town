@@ -19,6 +19,7 @@ import type * as crons from "../crons.js";
 import type * as engine_abstractGame from "../engine/abstractGame.js";
 import type * as engine_queries from "../engine/queries.js";
 import type * as geo_admin from "../geo/admin.js";
+import type * as geo_androidDevices from "../geo/androidDevices.js";
 import type * as geo_arc from "../geo/arc.js";
 import type * as geo_calendarAndPhotos from "../geo/calendarAndPhotos.js";
 import type * as geo_chat from "../geo/chat.js";
@@ -67,6 +68,7 @@ declare const fullApi: ApiFromModules<{
   "engine/abstractGame": typeof engine_abstractGame;
   "engine/queries": typeof engine_queries;
   "geo/admin": typeof geo_admin;
+  "geo/androidDevices": typeof geo_androidDevices;
   "geo/arc": typeof geo_arc;
   "geo/calendarAndPhotos": typeof geo_calendarAndPhotos;
   "geo/chat": typeof geo_chat;

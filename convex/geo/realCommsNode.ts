@@ -1,11 +1,13 @@
 'use node';
 
 import { randomUUID } from 'node:crypto';
+import * as net from 'node:net';
 import * as tls from 'node:tls';
 import { v } from 'convex/values';
 import { internal } from '../_generated/api';
 import { action, internalAction, type ActionCtx } from '../_generated/server';
 import { requireAdminToken } from './admin';
+import { parseSocks5Endpoint } from './androidDevicesLogic';
 import { normalizeGmailAddress } from './identityVault';
 import { chat, llmConfigured, parseJsonBlock } from './llm';
 
@@ -125,7 +127,36 @@ class TlsLineSession {
     });
   }
 
-  static async connect(host: string, port: number): Promise<TlsLineSession> {
+  static async connect(
+    host: string,
+    port: number,
+    proxyEndpoint?: string,
+  ): Promise<TlsLineSession> {
+    if (proxyEndpoint && proxyEndpoint.trim()) {
+      const socks = parseSocks5Endpoint(proxyEndpoint);
+      if (!socks) {
+        throw new Error(
+          'Refusing direct TLS egress (P8): proxyEndpoint must be a valid socks5://host:port URL',
+        );
+      }
+      const rawTcp = await openSocks5Tunnel(socks, host, port);
+      const socket = await new Promise<tls.TLSSocket>((resolve, reject) => {
+        const s: tls.TLSSocket = tls.connect(
+          {
+            socket: rawTcp,
+            servername: host,
+            minVersion: 'TLSv1.2',
+          },
+          () => resolve(s),
+        );
+        s.once('error', reject);
+        s.setTimeout(SOCKET_TIMEOUT_MS, () => {
+          s.destroy(new Error(`TLS over SOCKS5 timeout (${host}:${port})`));
+        });
+      });
+      return new TlsLineSession(socket);
+    }
+
     const socket = await new Promise<tls.TLSSocket>((resolve, reject) => {
       const s: tls.TLSSocket = tls.connect(
         {
@@ -211,6 +242,152 @@ class TlsLineSession {
   }
 }
 
+function readExactBytes(sock: net.Socket, count: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    let acc = Buffer.alloc(0);
+    const onData = (chunk: Buffer) => {
+      acc = Buffer.concat([acc, chunk]);
+      if (acc.length >= count) {
+        cleanup();
+        const needed = acc.subarray(0, count);
+        const extra = acc.subarray(count);
+        if (extra.length > 0) sock.unshift(extra);
+        resolve(needed);
+      }
+    };
+    const onErr = (err: Error) => {
+      cleanup();
+      reject(err);
+    };
+    const onClose = () => {
+      cleanup();
+      reject(new Error('SOCKS5 socket closed during handshake'));
+    };
+    const cleanup = () => {
+      sock.off('data', onData);
+      sock.off('error', onErr);
+      sock.off('close', onClose);
+    };
+    sock.on('data', onData);
+    sock.once('error', onErr);
+    sock.once('close', onClose);
+  });
+}
+
+async function openSocks5Tunnel(
+  proxy: { host: string; port: number; username?: string; password?: string },
+  targetHost: string,
+  targetPort: number,
+): Promise<net.Socket> {
+  const sock = await new Promise<net.Socket>((resolve, reject) => {
+    const s: net.Socket = net.connect({ host: proxy.host, port: proxy.port }, () => resolve(s));
+    s.once('error', reject);
+    s.setTimeout(SOCKET_TIMEOUT_MS, () => s.destroy(new Error('SOCKS5 proxy connect timeout')));
+  });
+
+  try {
+    const hasAuth = Boolean(proxy.username !== undefined && proxy.username !== '');
+    sock.write(hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]));
+    const greet = await readExactBytes(sock, 2);
+    if (
+      greet[0] !== 0x05 ||
+      greet[1] === 0xff ||
+      (!hasAuth && greet[1] !== 0x00) ||
+      (hasAuth && greet[1] !== 0x00 && greet[1] !== 0x02)
+    ) {
+      throw new Error('SOCKS5 proxy rejected authentication methods');
+    }
+    if (greet[1] === 0x02) {
+      const uBuf = Buffer.from(proxy.username ?? '', 'utf8');
+      const pBuf = Buffer.from(proxy.password ?? '', 'utf8');
+      if (uBuf.length < 1 || uBuf.length > 255 || pBuf.length > 255) {
+        throw new Error('SOCKS5 credentials exceed 255-byte RFC 1929 limit');
+      }
+      sock.write(
+        Buffer.concat([
+          Buffer.from([0x01, uBuf.length]),
+          uBuf,
+          Buffer.from([pBuf.length]),
+          pBuf,
+        ]),
+      );
+      const authRes = await readExactBytes(sock, 2);
+      if (authRes[0] !== 0x01 || authRes[1] !== 0x00) {
+        throw new Error('SOCKS5 username/password authentication failed');
+      }
+    }
+
+    const portBuf = Buffer.alloc(2);
+    portBuf.writeUInt16BE(targetPort, 0);
+    const ipVer = net.isIP(targetHost);
+    if (ipVer === 4) {
+      const v4Bytes = Buffer.from(targetHost.split('.').map((o) => Number(o)));
+      sock.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x01]), v4Bytes, portBuf]));
+    } else {
+      const hostBuf = Buffer.from(targetHost, 'utf8');
+      if (hostBuf.length < 1 || hostBuf.length > 255) {
+        throw new Error('SOCKS5 target hostname exceeds 255 bytes');
+      }
+      sock.write(
+        Buffer.concat([Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]), hostBuf, portBuf]),
+      );
+    }
+
+    const head = await readExactBytes(sock, 4);
+    if (head[0] !== 0x05 || head[1] !== 0x00) {
+      throw new Error(`SOCKS5 CONNECT failed (code ${head[1]})`);
+    }
+    const atyp = head[3];
+    if (atyp === 0x01) {
+      await readExactBytes(sock, 4 + 2);
+    } else if (atyp === 0x04) {
+      await readExactBytes(sock, 16 + 2);
+    } else if (atyp === 0x03) {
+      const lenBuf = await readExactBytes(sock, 1);
+      await readExactBytes(sock, lenBuf[0] + 2);
+    } else {
+      throw new Error(`Unsupported SOCKS5 reply ATYP ${atyp}`);
+    }
+    sock.setTimeout(0);
+    return sock;
+  } catch (err) {
+    sock.destroy();
+    throw err;
+  }
+}
+
+function assertCharacterSessionUnlocked(context: any): string | undefined {
+  const dev = context?.device;
+  const proxyUrl = dev?.proxyEndpoint || context?.gmail?.proxyEndpoint || undefined;
+  if (dev) {
+    if (context?.gmail?.deviceId && context.gmail.deviceId !== dev.deviceId) {
+      throw new Error(
+        `One-Device Law (L3): Gmail bound to ${context.gmail.deviceId} mismatches character phone ${dev.deviceId}`,
+      );
+    }
+    if (String(dev.lockComplianceStatus).startsWith('blocked_')) {
+      throw new Error(
+        `Sticky IP / Geo-Fence guard blocked Gmail session for ${context.resident.name} (${dev.lockComplianceStatus}: ${dev.lastLockReason ?? 'lock violation'})`,
+      );
+    }
+    if (
+      !proxyUrl &&
+      dev.lockComplianceStatus !== 'verified_locked' &&
+      process.env.ALLOW_UNVERIFIED_GMAIL_EGRESS !== '1'
+    ) {
+      throw new Error(
+        `Fail-closed sticky-IP lock: configure a Carolinas socks5:// tunnel or verify ${dev.deviceId} sticky egress before server-side Gmail access`,
+      );
+    }
+    if (proxyUrl && context?.gmail?.oauthRefreshToken && !context?.gmail?.appPassword) {
+      throw new Error(
+        'Refusing direct OAuth token fetch while sticky SOCKS5 tunnel is active; configure a 16-char Gmail App Password so 100% of packets use the sticky tunnel',
+      );
+    }
+  }
+  return proxyUrl;
+}
+
 async function sendViaSmtps(opts: {
   fromName: string;
   fromEmail: string;
@@ -218,12 +395,13 @@ async function sendViaSmtps(opts: {
   subject: string;
   body: string;
   secretAuth: { kind: 'plain'; secret: string } | { kind: 'xoauth2'; accessToken: string };
+  proxyEndpoint?: string;
 }): Promise<{ messageId: string }> {
   const host = process.env.GMAIL_SMTP_HOST || DEFAULT_SMTP_HOST;
   const port = Number(process.env.GMAIL_SMTP_PORT || DEFAULT_SMTP_PORT);
   const messageId = `<${randomUUID()}@aitown.tv>`;
 
-  const session = await TlsLineSession.connect(host, port);
+  const session = await TlsLineSession.connect(host, port, opts.proxyEndpoint);
   try {
     const greeting = await session.readSmtpResponse();
     if (greeting.code !== 220) {
@@ -455,6 +633,7 @@ export const sendCharacterGmail = action({
       };
     }
 
+    const proxyEndpoint = assertCharacterSessionUnlocked(context);
     const secretAuth = await resolveGmailAuth(context.gmail);
 
     try {
@@ -465,6 +644,7 @@ export const sendCharacterGmail = action({
         subject: finalSubject,
         body: finalBody,
         secretAuth,
+        proxyEndpoint,
       });
 
       const recorded = await ctx.runMutation(
@@ -517,9 +697,10 @@ async function pollSingleGmailContext(
   const markSeen = opts.markSeen !== false;
   const host = process.env.GMAIL_IMAP_HOST || DEFAULT_IMAP_HOST;
   const port = Number(process.env.GMAIL_IMAP_PORT || DEFAULT_IMAP_PORT);
+  const proxyEndpoint = assertCharacterSessionUnlocked(context);
   const secretAuth = await resolveGmailAuth(context.gmail);
 
-  const session = await TlsLineSession.connect(host, port);
+  const session = await TlsLineSession.connect(host, port, proxyEndpoint);
   try {
     const greeting = await session.readLine();
     if (!greeting.startsWith('* OK')) {
@@ -756,6 +937,7 @@ async function dispatchApprovedGmailById(ctx: ActionCtx, commId: string) {
   if (!context.gmail) {
     throw new Error(`No active Gmail connected to ${draft.characterName}`);
   }
+  const proxyEndpoint = assertCharacterSessionUnlocked(context);
   const secretAuth = await resolveGmailAuth(context.gmail);
   try {
     const sent = await sendViaSmtps({
@@ -765,6 +947,7 @@ async function dispatchApprovedGmailById(ctx: ActionCtx, commId: string) {
       subject: draft.subject || `Re: Note from ${context.resident.name}`,
       body: draft.body,
       secretAuth,
+      proxyEndpoint,
     });
     return await ctx.runMutation(
       internal.geo.realComms.finalizeApprovedGmailSendInternal,

@@ -65,6 +65,7 @@ export const geoTables = {
     agentCount: v.number(),
     locationHistoryCount: v.optional(v.number()),
     calendarCount: v.optional(v.number()),
+    deviceCount: v.optional(v.number()),
     /** Total metres of the canonical walking loop. */
     loopMeters: v.number(),
   }).index('slug', ['slug']),
@@ -111,6 +112,8 @@ export const geoTables = {
     esimAttached: v.optional(v.boolean()),
     esimCarrier: v.optional(v.string()),
     esimMaskedPhone: v.optional(v.string()),
+    androidDeviceAttached: v.optional(v.boolean()),
+    handsetModel: v.optional(v.string()),
     googleCalendarId: v.optional(v.string()),
     website: v.optional(v.string()),
     socials: v.optional(
@@ -607,4 +610,67 @@ export const geoTables = {
     .index('channelTime', ['channelNumber', 'timestampMs'])
     .index('sourceTime', ['source', 'timestampMs'])
     .index('recent', ['timestampMs']),
+
+  /**
+   * Admin-only 1:1 Dedicated Android Emulator / Handset + Real SIM Bridge + Sticky-IP &
+   * Carolinas Metro Geo-Fence Vault (`L3`, `L6`, `P8`).
+   * Public `townsfolk` never receives `imei`, `androidId`, `wifiMac`, `pinnedExitIp`, or `proxyEndpoint`.
+   */
+  characterDevices: defineTable({
+    hubSlug: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    deviceId: v.string(),
+    runtimeKind: v.string(), // 'redroid_arm64' | 'waydroid_arm64' | 'qemu_kvm_arm64' | 'physical_adb'
+    powerState: v.string(), // 'hibernated' | 'booted' | 'offline'
+    make: v.string(),
+    model: v.string(),
+    marketingName: v.string(),
+    buildFingerprint: v.string(),
+    imei: v.string(),
+    androidId: v.string(),
+    wifiMac: v.string(),
+    wifiBssid: v.string(),
+    wifiSsid: v.string(),
+    widthPx: v.number(),
+    heightPx: v.number(),
+    dpi: v.number(),
+    mccMnc: v.string(),
+    simOperatorName: v.string(),
+    modemSlot: v.string(),
+    adbPort: v.number(),
+    timezone: v.string(),
+    locale: v.string(),
+    egressMode: v.string(), // 'lte_modem_netns' | 'wireguard_sticky' | 'socks5_tun2socks'
+    ipLockPolicy: v.string(), // 'strict_sticky'
+    pinnedExitIp: v.optional(v.string()),
+    stickyIpCidr: v.optional(v.string()),
+    expectedAsn: v.optional(v.string()),
+    proxyEndpoint: v.optional(v.string()),
+    geoLock: v.object({
+      hubSlug: v.string(),
+      state: v.string(),
+      latMin: v.number(),
+      latMax: v.number(),
+      lngMin: v.number(),
+      lngMax: v.number(),
+      homeLat: v.number(),
+      homeLng: v.number(),
+    }),
+    lockComplianceStatus: v.string(), // 'pending_egress' | 'verified_locked' | 'blocked_device_mismatch' | 'blocked_ip_mismatch' | 'blocked_geo_drift'
+    lastLockReason: v.optional(v.string()),
+    lastObservedIp: v.optional(v.string()),
+    lastObservedAsn: v.optional(v.string()),
+    lastObservedLat: v.optional(v.number()),
+    lastObservedLng: v.optional(v.number()),
+    lastSessionCheckAt: v.optional(v.number()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+    updatedBy: v.string(),
+  })
+    .index('character', ['hubSlug', 'idx'])
+    .index('channel', ['channelNumber'])
+    .index('deviceId', ['deviceId'])
+    .index('imei', ['imei'])
+    .index('lockStatus', ['lockComplianceStatus', 'updatedAt']),
 };

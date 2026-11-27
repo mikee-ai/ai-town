@@ -743,4 +743,121 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
       });
     }),
   });
+
+  /* ==================== DEDICATED ANDROID EMULATOR + SIM + STICKY IP / GEO LOCK ==================== */
+
+  http.route({
+    path: '/admin-api/devices',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const secParam = (
+        url.searchParams.get('secrets') ??
+        url.searchParams.get('includeSecrets') ??
+        ''
+      ).toLowerCase();
+      const includeSecrets = secParam === '1' || secParam === 'true';
+      return ctx.runQuery(api.geo.androidDevices.getAdminCharacterDevice, {
+        token,
+        ...loc,
+        includeSecrets,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/devices/power',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.androidDevices.setDevicePowerState, {
+        token,
+        channelNumber:
+          typeof body.channelNumber === 'number' ? body.channelNumber : loc.channelNumber,
+        hubSlug: typeof body.hubSlug === 'string' ? body.hubSlug : loc.hubSlug,
+        idx: typeof body.idx === 'number' ? body.idx : loc.idx,
+        powerState: String(body.powerState ?? ''),
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/devices/bundle',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      return ctx.runQuery(api.geo.androidDevices.exportAdminDeviceBundle, {
+        token,
+        ...loc,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/devices/configure',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.androidDevices.configureCharacterDevice, {
+        token,
+        channelNumber:
+          typeof body.channelNumber === 'number' ? body.channelNumber : loc.channelNumber,
+        hubSlug: typeof body.hubSlug === 'string' ? body.hubSlug : loc.hubSlug,
+        idx: typeof body.idx === 'number' ? body.idx : loc.idx,
+        runtimeKind: typeof body.runtimeKind === 'string' ? body.runtimeKind : undefined,
+        egressMode: typeof body.egressMode === 'string' ? body.egressMode : undefined,
+        pinnedExitIp: typeof body.pinnedExitIp === 'string' ? body.pinnedExitIp : undefined,
+        stickyIpCidr: typeof body.stickyIpCidr === 'string' ? body.stickyIpCidr : undefined,
+        expectedAsn: typeof body.expectedAsn === 'string' ? body.expectedAsn : undefined,
+        proxyEndpoint: typeof body.proxyEndpoint === 'string' ? body.proxyEndpoint : undefined,
+        modemSlot: typeof body.modemSlot === 'string' ? body.modemSlot : undefined,
+        carrier: typeof body.carrier === 'string' ? body.carrier : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/devices/heartbeat',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.androidDevices.recordDeviceSessionHeartbeat, {
+        token,
+        channelNumber:
+          typeof body.channelNumber === 'number' ? body.channelNumber : loc.channelNumber,
+        hubSlug: typeof body.hubSlug === 'string' ? body.hubSlug : loc.hubSlug,
+        idx: typeof body.idx === 'number' ? body.idx : loc.idx,
+        deviceId: String(body.deviceId ?? ''),
+        observedIp: String(body.observedIp ?? ''),
+        observedAsn: typeof body.observedAsn === 'string' ? body.observedAsn : undefined,
+        lat: Number(body.lat),
+        lng: Number(body.lng),
+        ipRegionState: typeof body.ipRegionState === 'string' ? body.ipRegionState : undefined,
+        timezone: typeof body.timezone === 'string' ? body.timezone : undefined,
+        powerState: typeof body.powerState === 'string' ? body.powerState : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/devices/attach-all',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      if (typeof body.hubSlug === 'string' && body.hubSlug.trim()) {
+        return ctx.runMutation(api.geo.androidDevices.attachHubCharacterDevices, {
+          token,
+          hubSlug: body.hubSlug.trim(),
+          overwrite: Boolean(body.overwrite),
+        });
+      }
+      return ctx.runAction(api.geo.androidDevices.attachAllCharacterDevices, {
+        token,
+        overwrite: Boolean(body.overwrite),
+      });
+    }),
+  });
 }
