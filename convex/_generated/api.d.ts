@@ -24,6 +24,7 @@ import type * as geo_chat from "../geo/chat.js";
 import type * as geo_director from "../geo/director.js";
 import type * as geo_eventsLedger from "../geo/eventsLedger.js";
 import type * as geo_life from "../geo/life.js";
+import type * as geo_locationHistory from "../geo/locationHistory.js";
 import type * as geo_nightdiary from "../geo/nightdiary.js";
 import type * as geo_parties from "../geo/parties.js";
 import type * as geo_persona from "../geo/persona.js";
@@ -70,6 +71,7 @@ declare const fullApi: ApiFromModules<{
   "geo/director": typeof geo_director;
   "geo/eventsLedger": typeof geo_eventsLedger;
   "geo/life": typeof geo_life;
+  "geo/locationHistory": typeof geo_locationHistory;
   "geo/nightdiary": typeof geo_nightdiary;
   "geo/parties": typeof geo_parties;
   "geo/persona": typeof geo_persona;

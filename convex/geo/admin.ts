@@ -21,6 +21,8 @@ import {
   type EsimStatus,
   type GmailWarmupStatus,
 } from './identityVault';
+import { computeLiveGpsFix } from './locationHistoryLogic';
+import { easternMinute } from './sim';
 
 /**
  * AI Town · Carolinas — Character Identity Vault & Admin Backend.
@@ -307,7 +309,11 @@ export function formatGmailView(doc: any, includeSecrets = false): GmailView | n
   };
 }
 
-function formatCharacterSummary(resident: any) {
+function formatCharacterSummary(resident: any, hub?: any, simMin?: number) {
+  const liveFix =
+    hub && Array.isArray(hub.places) && Array.isArray(hub.legs) && simMin !== undefined
+      ? computeLiveGpsFix(resident, hub, simMin)
+      : null;
   return {
     _id: String(resident._id),
     channelNumber: resident.channelNumber as number | undefined,
@@ -324,6 +330,11 @@ function formatCharacterSummary(resident: any) {
     esimCarrier: resident.esimCarrier as string | undefined,
     esimMaskedPhone: resident.esimMaskedPhone as string | undefined,
     googleAttached: Boolean(resident.googleAttached),
+    locationHistoryAttached: Boolean(resident.locationHistoryAttached),
+    lastGpsLat: liveFix?.lat ?? (resident.lastGpsLat as number | undefined) ?? (resident.homeLat as number),
+    lastGpsLng: liveFix?.lng ?? (resident.lastGpsLng as number | undefined) ?? (resident.homeLng as number),
+    lastGpsPlace: liveFix?.placeName ?? (resident.lastGpsPlace as string | undefined) ?? (resident.homeName as string),
+    lastGpsAt: resident.lastGpsAt as number | undefined,
     profileUpdatedAt: resident.profileUpdatedAt as number | undefined,
   };
 }
@@ -494,6 +505,7 @@ export const adminHandlers = {
       for (const k of hEsims) {
         if (hGmails.has(k)) hFull++;
       }
+      const hLocHist = h.locationHistoryCount ?? 0;
       return {
         slug: h.slug,
         name: h.name,
@@ -503,14 +515,21 @@ export const adminHandlers = {
         esimConnected: hEsims.size,
         gmailConnected: hGmails.size,
         fullyConnected: hFull,
+        locationHistoryConnected: hLocHist,
       };
     });
+
+    const locationHistoryConnected = byHub.reduce(
+      (sum, h) => sum + h.locationHistoryConnected,
+      0,
+    );
 
     return {
       totalCharacters,
       esimConnected: esimSet.size,
       gmailConnected: gmailSet.size,
       fullyConnected,
+      locationHistoryConnected,
       esimPoolUnassigned,
       gmailPoolUnassigned,
       challengedGmails,
@@ -536,10 +555,13 @@ export const adminHandlers = {
     const filter = (args.filter ?? 'all').trim().toLowerCase();
     const qRaw = (args.search ?? '').trim().toLowerCase();
 
-    const [esims, gmails] = await Promise.all([
+    const [esims, gmails, hubs] = await Promise.all([
       db.query('characterEsims').collect(),
       db.query('characterGmails').collect(),
+      db.query('hubs').collect(),
     ]);
+    const hubBySlug = new Map(hubs.map((h) => [h.slug, h]));
+    const simMin = easternMinute(nowMs);
 
     const esimByKey = new Map<string, any>();
     for (const e of esims) {
@@ -557,7 +579,6 @@ export const adminHandlers = {
     // Fast path: unfiltered browse across all 15 hubs uses bounded channel-index window
     // so initial page load reads <= `limit` townsfolk docs instead of all 1,620.
     if (!args.hubSlug && !qRaw && filter === 'all') {
-      const hubs = await db.query('hubs').collect();
       const expectedTotal = hubs.reduce((sum, h) => sum + (h.agentCount ?? 0), 0);
       if (expectedTotal > 450) {
         const pageDocs = await db
@@ -574,7 +595,7 @@ export const adminHandlers = {
             const esim = esimByKey.get(key);
             const gmail = gmailByKey.get(key);
             return {
-              character: formatCharacterSummary(r),
+              character: formatCharacterSummary(r, hubBySlug.get(r.hubSlug), simMin),
               channelNumber: r.channelNumber,
               esim: formatEsimView(esim, false),
               gmail: formatGmailView(gmail, false),
@@ -683,7 +704,7 @@ export const adminHandlers = {
       }
 
       matched.push({
-        character: formatCharacterSummary(r),
+        character: formatCharacterSummary(r, hubBySlug.get(r.hubSlug), simMin),
         channelNumber: r.channelNumber,
         esim: formatEsimView(esim, false),
         gmail: formatGmailView(gmail, false),
@@ -1831,10 +1852,13 @@ export const adminHandlers = {
     const onlyConnected = args.onlyConnected !== false;
     const includeSecrets = Boolean(args.includeSecrets);
 
-    const [esims, gmails] = await Promise.all([
+    const [esims, gmails, hubs] = await Promise.all([
       db.query('characterEsims').collect(),
       db.query('characterGmails').collect(),
+      db.query('hubs').collect(),
     ]);
+    const hubBySlug = new Map(hubs.map((h) => [h.slug, h]));
+    const simMin = easternMinute(nowMs);
 
     const esimByKey = new Map<string, any>();
     for (const e of esims) {

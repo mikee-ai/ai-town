@@ -63,6 +63,7 @@ export const geoTables = {
     stops: v.array(geoStop),
     legs: v.array(geoLeg),
     agentCount: v.number(),
+    locationHistoryCount: v.optional(v.number()),
     /** Total metres of the canonical walking loop. */
     loopMeters: v.number(),
   }).index('slug', ['slug']),
@@ -101,6 +102,11 @@ export const geoTables = {
     phone: v.optional(v.string()),
     googleEmail: v.optional(v.string()),
     googleAttached: v.optional(v.boolean()),
+    locationHistoryAttached: v.optional(v.boolean()),
+    lastGpsLat: v.optional(v.number()),
+    lastGpsLng: v.optional(v.number()),
+    lastGpsPlace: v.optional(v.string()),
+    lastGpsAt: v.optional(v.number()),
     esimAttached: v.optional(v.boolean()),
     esimCarrier: v.optional(v.string()),
     esimMaskedPhone: v.optional(v.string()),
@@ -543,4 +549,36 @@ export const geoTables = {
     .index('outbox', ['channel', 'status', 'createdAt'])
     .index('outboxDevice', ['channel', 'status', 'deviceId', 'createdAt'])
     .index('externalId', ['externalId']),
+
+  /**
+   * Real-GPS Google Location History (Google Maps Timeline) checkpoints per character.
+   * Stores WGS84 decimal degrees + Google E7 integers, accuracy, speed, bearing,
+   * OpenStreetMap address/place, and source (`google_timeline_sim` | `google_takeout` |
+   * `phone_farm_gps` | `operator`).
+   */
+  characterLocationHistory: defineTable({
+    hubSlug: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    timestampMs: v.number(),
+    lat: v.number(),
+    lng: v.number(),
+    latE7: v.number(),
+    lngE7: v.number(),
+    accuracyM: v.number(),
+    speedMps: v.optional(v.number()),
+    bearingDeg: v.optional(v.number()),
+    placeName: v.string(),
+    address: v.optional(v.string()),
+    semanticType: v.string(),
+    activityType: v.string(),
+    source: v.string(),
+    deviceId: v.optional(v.string()),
+    routeId: v.optional(v.string()),
+    createdAt: v.number(),
+  })
+    .index('characterTime', ['hubSlug', 'idx', 'timestampMs'])
+    .index('channelTime', ['channelNumber', 'timestampMs'])
+    .index('sourceTime', ['source', 'timestampMs'])
+    .index('recent', ['timestampMs']),
 };

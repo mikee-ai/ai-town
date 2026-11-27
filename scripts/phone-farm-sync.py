@@ -280,6 +280,17 @@ class AitownAdminClient:
         self._token = token.strip()
         self.timeout = timeout
 
+    def _format_http_error(
+        self, method: str, rel: str, err: urllib.error.HTTPError
+    ) -> SyncBridgeError:
+        try:
+            body_txt = err.read().decode("utf-8", errors="replace")
+            parsed = json.loads(body_txt)
+            detail = redact_error_text(str(parsed.get("error") or body_txt[:200]))
+        except Exception:
+            detail = f"HTTP {err.code}"
+        return SyncBridgeError(f"{method} {rel} failed ({err.code}): {detail}")
+
     def request(
         self,
         method: str,
@@ -298,7 +309,7 @@ class AitownAdminClient:
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Accept": "application/json",
-            "User-Agent": "phone-farm-aitown-sync/1.0",
+            "User-Agent": "phone-farm-aitown-sync/1.1",
         }
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
@@ -310,13 +321,36 @@ class AitownAdminClient:
                 raw = resp.read().decode("utf-8")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as err:
-            try:
-                body_txt = err.read().decode("utf-8", errors="replace")
-                parsed = json.loads(body_txt)
-                detail = redact_error_text(str(parsed.get("error") or body_txt[:200]))
-            except Exception:
-                detail = f"HTTP {err.code}"
-            raise SyncBridgeError(f"{method} {rel} failed ({err.code}): {detail}") from err
+            raise self._format_http_error(method, rel, err) from err
+        except urllib.error.URLError as err:
+            raise SyncBridgeError(
+                f"{method} {rel} network error: {redact_error_text(str(err.reason))}"
+            ) from err
+
+    def request_text(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+    ) -> str:
+        rel = path if path.startswith("/") else f"/{path}"
+        url = f"{self.base_url}{rel}"
+        if params:
+            clean_q = {k: str(v) for k, v in params.items() if v is not None}
+            if clean_q:
+                url = f"{url}?{urllib.parse.urlencode(clean_q)}"
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Accept": "*/*",
+            "User-Agent": "phone-farm-aitown-sync/1.1",
+        }
+        req = urllib.request.Request(url, headers=headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return resp.read().decode("utf-8")
+        except urllib.error.HTTPError as err:
+            raise self._format_http_error(method, rel, err) from err
         except urllib.error.URLError as err:
             raise SyncBridgeError(
                 f"{method} {rel} network error: {redact_error_text(str(err.reason))}"
@@ -869,6 +903,258 @@ def cmd_push_inbound(
     }
 
 
+def _validate_gps_pair(lat: float, lng: float) -> tuple[float, float]:
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
+        raise SyncBridgeError(f"Out-of-range GPS coordinate ({lat}, {lng})")
+    if abs(lat) < 1e-5 and abs(lng) < 1e-5:
+        raise SyncBridgeError("Refusing (0, 0) Null Island coordinate")
+    return round(lat, 6), round(lng, 6)
+
+
+def _render_aosp_mock_replay_script(
+    channel_number: int,
+    character_name: str,
+    fixes: Sequence[Mapping[str, Any]],
+    serial_env: str = "PF_SERIAL_PHONE_1",
+) -> str:
+    if not re.match(r"^[A-Z0-9_]{3,64}$", serial_env):
+        raise SyncBridgeError("serial_env must be an uppercase env var identifier")
+    lines = [
+        "#!/usr/bin/env bash",
+        f"# AI Town CH {channel_number:04d} ({character_name}) -> Android Google Location History replay",
+        "set -euo pipefail",
+        f': "${{{serial_env}:?set {serial_env} to the target Android ADB serial}}"',
+        f'adb -s "${{{serial_env}}}" shell appops set --uid 2000 android:mock_location allow',
+        f'adb -s "${{{serial_env}}}" shell cmd location providers add-test-provider gps --supportsSpeed --supportsBearing || true',
+        f'adb -s "${{{serial_env}}}" shell cmd location providers set-test-provider-enabled gps true',
+    ]
+    for fx in fixes:
+        lat, lng = _validate_gps_pair(float(fx["lat"]), float(fx["lng"]))
+        acc = max(3.0, float(fx.get("accuracyM") or 5.0))
+        ts = int(fx.get("timestampMs") or 0)
+        line = (
+            f'adb -s "${{{serial_env}}}" shell cmd location providers set-test-provider-location gps '
+            f"--location {lat:.6f},{lng:.6f} --accuracy {acc:.1f}"
+        )
+        if ts > 0:
+            line += f" --time {ts}"
+        lines.append(line)
+    lines.append(
+        f'echo "Replayed {len(fixes)} GPS fixes for CH {channel_number:04d} ({character_name})"'
+    )
+    return "\n".join(lines) + "\n"
+
+
+def cmd_pull_gps_track(
+    client: AitownAdminClient,
+    *,
+    channel_number: int,
+    days: int = 7,
+    fmt: str = "gpx",
+    out_file: str | None = None,
+    serial_env: str = "PF_SERIAL_PHONE_1",
+) -> dict[str, Any]:
+    loc_data = client.request(
+        "GET",
+        "/admin-api/location-history",
+        params={"ch": int(channel_number), "days": int(days)},
+    )
+    char_name = str(loc_data.get("characterName") or f"CH {channel_number}")
+    live_fix = loc_data.get("liveFix") or {}
+    all_fixes = sorted(
+        [
+            *[
+                fx
+                for day_obj in (loc_data.get("days") or [])
+                for fx in (day_obj.get("fixes") or [])
+            ],
+            *(loc_data.get("recordedFixes") or []),
+        ],
+        key=lambda item: int(item.get("timestampMs") or 0),
+    )
+
+    clean_fmt = fmt.strip().lower()
+    if clean_fmt in ("timeline", "gpx"):
+        rendered = client.request_text(
+            "GET",
+            "/admin-api/location-history/export",
+            params={"ch": int(channel_number), "days": int(days), "format": clean_fmt},
+        )
+    elif clean_fmt == "android-replay":
+        rendered = _render_aosp_mock_replay_script(
+            int(channel_number), char_name, all_fixes, serial_env=serial_env
+        )
+    else:
+        raise SyncBridgeError("Unsupported format; expected timeline, gpx, or android-replay")
+
+    if out_file:
+        target = Path(out_file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(rendered, encoding="utf-8")
+        if clean_fmt == "android-replay":
+            target.chmod(0o755)
+
+    return {
+        "ok": True,
+        "channelNumber": int(channel_number),
+        "characterName": char_name,
+        "format": clean_fmt,
+        "days": int(days),
+        "fixCount": len(all_fixes),
+        "liveGps": {
+            "lat": live_fix.get("lat"),
+            "lng": live_fix.get("lng"),
+            "placeName": live_fix.get("placeName"),
+        },
+        "outFile": str(out_file) if out_file else None,
+        "bytes": len(rendered.encode("utf-8")),
+    }
+
+
+def _load_gps_fixes_from_postgres(
+    dsn: str, device_id: str | None, limit: int
+) -> list[dict[str, Any]]:
+    try:
+        import psycopg  # type: ignore
+    except ImportError as exc:
+        raise SyncBridgeError("psycopg is required to read phone-farm gps_fix table") from exc
+
+    sql = """
+        SELECT
+            device_id,
+            route_id,
+            t_ms,
+            lat::float8,
+            lon::float8,
+            COALESCE(bearing_deg::float8, 0.0) AS bearing_deg,
+            COALESCE(speed_mps::float8, 0.0) AS speed_mps,
+            COALESCE(accuracy_m::float8, 5.0) AS accuracy_m,
+            COALESCE(road, 'Road GPS Fix') AS road
+        FROM gps_fix
+        WHERE (%s::text IS NULL OR device_id = %s)
+        ORDER BY t_ms DESC
+        LIMIT %s
+    """
+    rows_out: list[dict[str, Any]] = []
+    with psycopg.connect(dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, (device_id, device_id, int(limit)))
+            for dev, route_id, t_ms, lat, lon, brg, spd, acc, road in cur.fetchall():
+                c_lat, c_lon = _validate_gps_pair(float(lat), float(lon))
+                rows_out.append(
+                    {
+                        "device_id": str(dev),
+                        "route_id": str(route_id),
+                        "t_ms": int(t_ms),
+                        "lat": c_lat,
+                        "lon": c_lon,
+                        "bearing_deg": float(brg),
+                        "speed_mps": float(spd),
+                        "accuracy_m": float(acc),
+                        "road": str(road),
+                    }
+                )
+    rows_out.reverse()
+    return rows_out
+
+
+def cmd_push_gps_fixes(
+    client: AitownAdminClient,
+    *,
+    channel_number: int,
+    fixes_file: str | None = None,
+    dsn: str | None = None,
+    device_id: str | None = None,
+    limit: int = 100,
+    apply: bool = False,
+) -> dict[str, Any]:
+    if fixes_file:
+        p = Path(fixes_file)
+        if not p.is_file():
+            raise SyncBridgeError(f"Fixes file not found: {p}")
+        raw_payload = p.read_text(encoding="utf-8")
+        if not raw_payload.strip():
+            raise SyncBridgeError("Fixes file is empty")
+        prepared_count = 1
+        if not raw_payload.lstrip().startswith("<"):
+            parsed = json.loads(raw_payload)
+            arr = (
+                parsed
+                if isinstance(parsed, list)
+                else parsed.get("fixes")
+                or parsed.get("locations")
+                or parsed.get("semanticSegments")
+                or parsed.get("rawSignals")
+                or []
+            )
+            prepared_count = len(arr)
+            for item in arr:
+                if not isinstance(item, Mapping):
+                    continue
+                if "lat" in item or "latitudeE7" in item:
+                    lat = (
+                        float(item["latitudeE7"]) / 1e7
+                        if "latitudeE7" in item
+                        else float(item["lat"])
+                    )
+                    lng = (
+                        float(item["longitudeE7"]) / 1e7
+                        if "longitudeE7" in item
+                        else float(item.get("lng", item.get("lon", 0.0)))
+                    )
+                    _validate_gps_pair(lat, lng)
+                elif isinstance(item.get("visit"), Mapping):
+                    loc_str = (
+                        item["visit"]
+                        .get("topCandidate", {})
+                        .get("placeLocation", {})
+                        .get("latLng")
+                    )
+                    if isinstance(loc_str, str) and "," in loc_str:
+                        la_s, ln_s = loc_str.replace("°", "").split(",", 1)
+                        _validate_gps_pair(float(la_s.strip()), float(ln_s.strip()))
+                elif isinstance(item.get("position"), Mapping):
+                    pos = item["position"]
+                    if "latitudeE7" in pos and "longitudeE7" in pos:
+                        _validate_gps_pair(
+                            float(pos["latitudeE7"]) / 1e7, float(pos["longitudeE7"]) / 1e7
+                        )
+    elif dsn:
+        db_fixes = _load_gps_fixes_from_postgres(dsn, device_id=device_id, limit=limit)
+        prepared_count = len(db_fixes)
+        raw_payload = json.dumps(db_fixes)
+    else:
+        raise SyncBridgeError("Provide --fixes-file or DATABASE_URL / --dsn-file for push-gps-fixes")
+
+    if not apply:
+        return {
+            "ok": True,
+            "applied": False,
+            "channelNumber": int(channel_number),
+            "fixesPrepared": prepared_count,
+        }
+
+    res = client.request(
+        "POST",
+        "/admin-api/location-history/import",
+        payload={
+            "channelNumber": int(channel_number),
+            "payload": raw_payload,
+            "source": "phone_farm_gps",
+            "deviceId": device_id,
+        },
+    )
+    return {
+        "ok": True,
+        "applied": True,
+        "channelNumber": res.get("channelNumber", int(channel_number)),
+        "characterName": res.get("characterName"),
+        "format": res.get("format"),
+        "importedCount": int(res.get("importedCount", 0)),
+        "latestFix": res.get("latestFix"),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Sync phone-farm real SIMs & Gmails with aitown.tv and bridge Gammu SMS."
@@ -920,6 +1206,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_in.add_argument("--stdin-json", action="store_true", help="Read inbound JSON payload from stdin")
     p_in.add_argument("--channel", dest="channel_number", type=int, default=None)
     p_in.add_argument("--external-id", default=None)
+
+    p_pull_gps = sub.add_parser(
+        "pull-gps-track",
+        help="Pull character Google Location History (Timeline.json, GPX 1.1, or Android AOSP replay script)",
+    )
+    p_pull_gps.add_argument("--channel", dest="channel_number", type=int, required=True)
+    p_pull_gps.add_argument("--days", type=int, default=7)
+    p_pull_gps.add_argument(
+        "--format",
+        dest="fmt",
+        choices=("timeline", "gpx", "android-replay"),
+        default="gpx",
+    )
+    p_pull_gps.add_argument("--out-file", default=None)
+    p_pull_gps.add_argument("--serial-env", default="PF_SERIAL_PHONE_1")
+
+    p_push_gps = sub.add_parser(
+        "push-gps-fixes",
+        help="Push phone-farm GPS fixes or Takeout JSON/GPX to a character's Google Location History",
+    )
+    p_push_gps.add_argument("--channel", dest="channel_number", type=int, required=True)
+    p_push_gps.add_argument("--fixes-file", default=None)
+    p_push_gps.add_argument("--dsn-file", default=None)
+    p_push_gps.add_argument("--device-id", default=None)
+    p_push_gps.add_argument("--limit", type=int, default=100)
+    p_push_gps.add_argument("--apply", action="store_true")
 
     return parser
 
@@ -990,6 +1302,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 channel_number=args.channel_number or in_data.get("channelNumber"),
                 body=str(in_data.get("body") or ""),
                 external_id=args.external_id or in_data.get("externalId"),
+            )
+        elif args.command == "pull-gps-track":
+            out = cmd_pull_gps_track(
+                client,
+                channel_number=args.channel_number,
+                days=args.days,
+                fmt=args.fmt,
+                out_file=args.out_file,
+                serial_env=args.serial_env,
+            )
+        elif args.command == "push-gps-fixes":
+            out = cmd_push_gps_fixes(
+                client,
+                channel_number=args.channel_number,
+                fixes_file=args.fixes_file,
+                dsn=load_dsn(args.dsn_file),
+                device_id=args.device_id,
+                limit=args.limit,
+                apply=bool(args.apply),
             )
         else:
             raise SyncBridgeError(f"Unknown command {args.command}")

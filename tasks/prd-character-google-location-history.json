@@ -1,0 +1,31 @@
+{
+  "project": "ai-town-google-location-history",
+  "targetDomain": "https://aitown.tv",
+  "userStories": [
+    {
+      "id": "GLH-1",
+      "title": "Pure WGS84 GPS math, OSRM Timeline builder, and Google Timeline.json / Records.json / GPX 1.1 codecs",
+      "passes": true
+    },
+    {
+      "id": "GLH-2",
+      "title": "Convex characterLocationHistory schema, 1,620-resident attachment, live GPS cron, and /admin-api/location-history/* routes",
+      "passes": true
+    },
+    {
+      "id": "GLH-3",
+      "title": "AdminConsole Google Location History card + SVG GPS plot and public Timeline/ResidentPanel/ProfileCard GPS display",
+      "passes": true
+    },
+    {
+      "id": "GLH-4",
+      "title": "Phone-farm aitown_sync.py pull-gps-track and push-gps-fixes Android GPS bridge",
+      "passes": true
+    },
+    {
+      "id": "GLH-5",
+      "title": "Two-axis code review, spark deploy, 1,620-character live backfill, and browser verification",
+      "passes": true
+    }
+  ]
+}

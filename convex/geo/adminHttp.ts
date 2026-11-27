@@ -460,4 +460,125 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
       });
     }),
   });
+
+  /* ==================== GOOGLE LOCATION HISTORY & REAL GPS ROUTES ==================== */
+
+  http.route({
+    path: '/admin-api/location-history',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const daysRaw = url.searchParams.get('days') ?? url.searchParams.get('daysCount');
+      return ctx.runQuery(api.geo.locationHistory.getAdminCharacterLocationHistory, {
+        token,
+        ...loc,
+        daysCount: daysRaw ? Number(daysRaw) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/location-history/export',
+    method: 'GET',
+    handler: httpAction(async (ctx, request) => {
+      const auth = extractAdminTokenFromRequest(request);
+      if (!auth.ok) {
+        return jsonAdminResponse(auth.status, { ok: false, error: auth.error });
+      }
+      try {
+        const url = new URL(request.url);
+        const loc = parseLocatorFromUrl(url);
+        const daysRaw = url.searchParams.get('days') ?? url.searchParams.get('daysCount');
+        const format = url.searchParams.get('format') ?? 'timeline';
+        const exported = await ctx.runQuery(
+          api.geo.locationHistory.exportCharacterLocationHistory,
+          {
+            token: auth.token,
+            ...loc,
+            daysCount: daysRaw ? Number(daysRaw) : undefined,
+            format,
+          },
+        );
+        return new Response(exported.body, {
+          status: 200,
+          headers: {
+            'Content-Type': exported.contentType,
+            'Content-Disposition': `attachment; filename="${exported.filename}"`,
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          },
+        });
+      } catch (err) {
+        const mapped = classifyAdminHttpError(err);
+        return jsonAdminResponse(mapped.status, { ok: false, error: mapped.error });
+      }
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/location-history/import',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const body = await parseJsonBody(req);
+      const payloadStr =
+        typeof body.payload === 'string'
+          ? body.payload
+          : JSON.stringify(body.fixes ?? body.timeline ?? body);
+      return ctx.runMutation(api.geo.locationHistory.importLocationHistory, {
+        token,
+        ...loc,
+        channelNumber: body.channelNumber ?? loc.channelNumber,
+        hubSlug: body.hubSlug ?? loc.hubSlug,
+        idx: body.idx ?? loc.idx,
+        payload: payloadStr,
+        source: body.source,
+        deviceId: body.deviceId,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/location-history/fix',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.locationHistory.recordCharacterGpsFix, {
+        token,
+        channelNumber:
+          typeof body.channelNumber === 'number' ? body.channelNumber : loc.channelNumber,
+        hubSlug: typeof body.hubSlug === 'string' ? body.hubSlug : loc.hubSlug,
+        idx: typeof body.idx === 'number' ? body.idx : loc.idx,
+        lat: Number(body.lat),
+        lng: Number(body.lng),
+        accuracyM: body.accuracyM !== undefined ? Number(body.accuracyM) : undefined,
+        speedMps: body.speedMps !== undefined ? Number(body.speedMps) : undefined,
+        bearingDeg: body.bearingDeg !== undefined ? Number(body.bearingDeg) : undefined,
+        placeName: typeof body.placeName === 'string' ? body.placeName : undefined,
+        address: typeof body.address === 'string' ? body.address : undefined,
+        source: typeof body.source === 'string' ? body.source : undefined,
+        deviceId: typeof body.deviceId === 'string' ? body.deviceId : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/location-history/attach-all',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      if (typeof body.hubSlug === 'string' && body.hubSlug.trim()) {
+        return ctx.runMutation(api.geo.locationHistory.attachHubLocationHistory, {
+          token,
+          hubSlug: body.hubSlug.trim(),
+          seedCheckpoints: body.seedCheckpoints !== false,
+        });
+      }
+      return ctx.runAction(api.geo.locationHistory.attachAllLocationHistory, {
+        token,
+        seedCheckpoints: body.seedCheckpoints !== false,
+      });
+    }),
+  });
 }

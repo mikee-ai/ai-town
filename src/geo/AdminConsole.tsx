@@ -4,6 +4,11 @@ import { makeFunctionReference } from 'convex/server';
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../../convex/_generated/api';
 import { generateTotpCode } from '../../convex/geo/identityVault';
+import {
+  formatGpsPair,
+  type DayLocationHistory,
+  type LiveGpsFix,
+} from '../../convex/geo/locationHistoryLogic';
 import FaceImage from './FaceImage';
 import { formatCh } from './types';
 
@@ -54,6 +59,54 @@ const pollCharacterGmailInboxRef = makeFunctionReference<
   { email: string; ingested: number; unseenTotal: number }
 >('geo/realCommsNode:pollCharacterGmailInbox');
 
+type RecordedGpsFixView = {
+  _id: string;
+  lat: number;
+  lng: number;
+  timestampMs: number;
+  placeName: string;
+  source: string;
+};
+
+type AdminLocationHistoryPayload = {
+  attached: boolean;
+  channelNumber: number;
+  characterName: string;
+  liveFix: LiveGpsFix;
+  days: DayLocationHistory[];
+  recordedFixes: RecordedGpsFixView[];
+  stats: {
+    daysCount: number;
+    totalDistanceMeters: number;
+    totalVisits: number;
+    recordedFixCount: number;
+  };
+};
+
+const getAdminCharacterLocationHistoryRef = makeFunctionReference<
+  'query',
+  { token: string; channelNumber: number; daysCount?: number },
+  AdminLocationHistoryPayload
+>('geo/locationHistory:getAdminCharacterLocationHistory');
+
+const exportCharacterLocationHistoryRef = makeFunctionReference<
+  'query',
+  { token: string; channelNumber: number; daysCount?: number; format?: string },
+  { format: 'gpx' | 'timeline'; filename: string; contentType: string; body: string }
+>('geo/locationHistory:exportCharacterLocationHistory');
+
+const importLocationHistoryRef = makeFunctionReference<
+  'mutation',
+  { token: string; channelNumber: number; payload: string; source?: string; deviceId?: string },
+  { channelNumber: number; characterName: string; format: string; importedCount: number }
+>('geo/locationHistory:importLocationHistory');
+
+const attachAllLocationHistoryRef = makeFunctionReference<
+  'action',
+  { token: string; seedCheckpoints?: boolean },
+  { hubsProcessed: number; residentsAttached: number; checkpointsSeeded: number }
+>('geo/locationHistory:attachAllLocationHistory');
+
 type RosterFilter =
   | 'all'
   | 'fully_connected'
@@ -98,7 +151,9 @@ export default function AdminConsole({
   const [revealSecrets, setRevealSecrets] = useState(false);
 
   const [showImportModal, setShowImportModal] = useState(false);
+  const [showGpsImportModal, setShowGpsImportModal] = useState(false);
   const [showApiModal, setShowApiModal] = useState(false);
+  const [selectedDayIdx, setSelectedDayIdx] = useState<number>(6);
   const [flash, setFlash] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
@@ -150,6 +205,16 @@ export default function AdminConsole({
         }
       : 'skip',
   );
+  const locHistory = useQuery(
+    getAdminCharacterLocationHistoryRef,
+    unlocked
+      ? {
+          token,
+          channelNumber: selectedCh,
+          daysCount: 7,
+        }
+      : 'skip',
+  );
 
   const connectEsimMut = useMutation(api.geo.admin.connectEsim);
   const disconnectEsimMut = useMutation(api.geo.admin.disconnectEsim);
@@ -161,6 +226,8 @@ export default function AdminConsole({
   const queueSmsMut = useMutation(queueCharacterSmsRef);
   const sendGmailAct = useAction(sendCharacterGmailRef);
   const pollGmailAct = useAction(pollCharacterGmailInboxRef);
+  const importLocHistoryMut = useMutation(importLocationHistoryRef);
+  const attachAllLocHistoryAct = useAction(attachAllLocationHistoryRef);
 
   // Selected character form state — eSIM
   const [esimForm, setEsimForm] = useState({
@@ -213,6 +280,7 @@ export default function AdminConsole({
   useEffect(() => {
     setRevealSecrets(false);
     setFlash(null);
+    setSelectedDayIdx(6);
     setEmailDraft({ toEmail: '', subject: '', body: '', prompt: '' });
     setSmsDraft({ toPhone: '', body: '' });
   }, [selectedCh]);
@@ -602,6 +670,50 @@ export default function AdminConsole({
     }
   }
 
+  async function handleExportLocationHistory(format: 'timeline' | 'gpx') {
+    setBusyAction(`gps-export-${format}`);
+    setFlash(null);
+    try {
+      const exported = await convex.query(exportCharacterLocationHistoryRef, {
+        token,
+        channelNumber: selectedCh,
+        daysCount: 7,
+        format,
+      });
+      const blob = new Blob([exported.body], { type: exported.contentType });
+      const href = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = href;
+      a.download = exported.filename;
+      a.click();
+      URL.revokeObjectURL(href);
+      setFlash({
+        kind: 'ok',
+        text: `Downloaded 7-day ${format === 'gpx' ? 'GPX 1.1 GPS track' : 'Google Timeline.json'} for ${formatCh(selectedCh)}.`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleSyncAllLocationHistory() {
+    setBusyAction('gps-sync-all');
+    setFlash(null);
+    try {
+      const res = await attachAllLocHistoryAct({ token, seedCheckpoints: true });
+      setFlash({
+        kind: 'ok',
+        text: `Synced Google Location History across ${res.residentsAttached} characters in ${res.hubsProcessed} hubs (${res.checkpointsSeeded} new GPS fixes recorded).`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
   if (!unlocked) {
     return (
       <div className="adm-shell">
@@ -673,8 +785,8 @@ export default function AdminConsole({
           <div className="adm-kpi accent">
             <span className="lbl">Paired (eSIM + Gmail)</span>
             <span className="val mono">
-              {overview?.fullyConnected ?? 0}
-              <span className="sub">/ {overview?.totalCharacters ?? 1620}</span>
+              {overview ? overview.fullyConnected : '...'}
+              <span className="sub">/ {overview ? overview.totalCharacters : '...'}</span>
             </span>
           </div>
           <div className="adm-kpi">
@@ -699,6 +811,13 @@ export default function AdminConsole({
               ) : null}
             </span>
           </div>
+          <div className="adm-kpi accent">
+            <span className="lbl">Google Location History</span>
+            <span className="val mono">
+              {overview ? overview.locationHistoryConnected : '...'}
+              <span className="sub">/ {overview ? overview.totalCharacters : '...'} GPS</span>
+            </span>
+          </div>
           <div className="adm-kpi">
             <span className="lbl">Unassigned Pool</span>
             <span className="val mono">
@@ -711,6 +830,15 @@ export default function AdminConsole({
         </div>
 
         <div className="adm-actions">
+          <button
+            type="button"
+            className="geo-btn"
+            disabled={busyAction === 'gps-sync-all'}
+            onClick={handleSyncAllLocationHistory}
+            title="Refresh live GPS coordinates and Google Location History checkpoints across all 1,620 residents"
+          >
+            {busyAction === 'gps-sync-all' ? 'Syncing 1,620 GPS...' : 'Sync All 1,620 GPS'}
+          </button>
           <button
             type="button"
             className="geo-btn active"
@@ -766,7 +894,7 @@ export default function AdminConsole({
               onChange={(e) => setHubFilter(e.target.value)}
             >
               <option value="">
-                All 15 towns ({overview?.fullyConnected ?? 0}/{overview?.totalCharacters ?? 1620}{' '}
+                All 15 towns ({overview ? `${overview.fullyConnected}/${overview.totalCharacters}` : '...'}{' '}
                 paired)
               </option>
               {(overview?.byHub ?? []).map((h) => (
@@ -856,6 +984,17 @@ export default function AdminConsole({
                         ) : (
                           <span className="adm-badge">No Gmail</span>
                         )}
+                        <span
+                          className={`adm-badge ${item.character.locationHistoryAttached ? 'ok' : ''} mono`}
+                        >
+                          GPS ·{' '}
+                          {item.character.lastGpsLat !== undefined &&
+                          item.character.lastGpsLng !== undefined
+                            ? `${item.character.lastGpsLat.toFixed(4)},${item.character.lastGpsLng.toFixed(4)}`
+                            : item.character.locationHistoryAttached
+                              ? 'Attached'
+                              : 'Pending'}
+                        </span>
                       </div>
                     </div>
                   </button>
@@ -1646,6 +1785,244 @@ export default function AdminConsole({
                 </div>
               </div>
 
+              {/* ==================== GOOGLE LOCATION HISTORY (REAL GPS TIMELINE) ==================== */}
+              <div className="adm-card adm-gps-card">
+                <div className="adm-card-head">
+                  <div>
+                    <div className="adm-card-title">
+                      Google Location History (Real WGS84 GPS &amp; OSRM Street Timeline)
+                    </div>
+                    <div className="geo-hint" style={{ margin: 0 }}>
+                      Attached to {detail.character.name}: real Carolinas residential, workplace,
+                      and OpenStreetMap venue GPS coordinates plus street-routed waypoints.
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                    <button
+                      type="button"
+                      className="geo-btn"
+                      disabled={busyAction !== null}
+                      onClick={() => handleExportLocationHistory('timeline')}
+                    >
+                      {busyAction === 'gps-export-timeline'
+                        ? 'Exporting...'
+                        : 'Download Timeline.json'}
+                    </button>
+                    <button
+                      type="button"
+                      className="geo-btn"
+                      disabled={busyAction !== null}
+                      onClick={() => handleExportLocationHistory('gpx')}
+                    >
+                      {busyAction === 'gps-export-gpx' ? 'Exporting...' : 'Download .gpx'}
+                    </button>
+                    <button
+                      type="button"
+                      className="geo-btn active"
+                      onClick={() => setShowGpsImportModal(true)}
+                    >
+                      Import Takeout / GPX
+                    </button>
+                  </div>
+                </div>
+
+                {locHistory === undefined ? (
+                  <div className="geo-hint" style={{ margin: 0 }}>
+                    Loading 7-day Google Location History and live GPS fix...
+                  </div>
+                ) : (
+                  <>
+                    <div className="adm-gps-live">
+                      <div>
+                        <div className="geo-kicker">Live GPS Fix (WGS84 / E7)</div>
+                        <div className="mono" style={{ fontSize: 15, fontWeight: 700, color: 'var(--accent)', marginTop: 2 }}>
+                          {formatGpsPair(locHistory.liveFix.lat, locHistory.liveFix.lng, 6)}
+                          <span style={{ fontSize: 11.5, fontWeight: 500, color: 'var(--text)', marginLeft: 10 }}>
+                            ±{locHistory.liveFix.accuracyM}m ·{' '}
+                            {locHistory.liveFix.activityType === 'WALKING'
+                              ? `WALKING ${locHistory.liveFix.speedMps} m/s (${locHistory.liveFix.bearingDeg}° ${locHistory.liveFix.compass})`
+                              : 'STILL'}
+                          </span>
+                        </div>
+                        <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>
+                          {locHistory.liveFix.placeName} · {locHistory.liveFix.address} ·{' '}
+                          <span className="mono">
+                            E7 ({locHistory.liveFix.latE7}, {locHistory.liveFix.lngE7})
+                          </span>
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                        <button
+                          type="button"
+                          className="geo-btn"
+                          onClick={() =>
+                            copyText(
+                              'GPS coordinates',
+                              formatGpsPair(locHistory.liveFix.lat, locHistory.liveFix.lng, 6),
+                            )
+                          }
+                        >
+                          Copy GPS
+                        </button>
+                        <a
+                          href={locHistory.liveFix.osmUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="geo-btn active"
+                          style={{ textDecoration: 'none' }}
+                        >
+                          OpenStreetMap ↗
+                        </a>
+                      </div>
+                    </div>
+
+                    <div className="adm-pills">
+                      {locHistory.days.map((d, idx) => {
+                        const activeIdx = Math.min(selectedDayIdx, locHistory.days.length - 1);
+                        const isLatest = idx === locHistory.days.length - 1;
+                        return (
+                          <button
+                            key={d.dayNumber}
+                            type="button"
+                            className={`adm-pill${activeIdx === idx ? ' active' : ''}`}
+                            onClick={() => setSelectedDayIdx(idx)}
+                          >
+                            {isLatest ? `Today (${d.shortDate})` : `${d.dateLabel.slice(0, 3)} ${d.shortDate}`}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {(() => {
+                      const activeDay =
+                        locHistory.days[Math.min(selectedDayIdx, locHistory.days.length - 1)];
+                      if (!activeDay) return null;
+                      return (
+                        <div className="adm-gps-grid">
+                          <GpsRoutePlot
+                            day={activeDay}
+                            liveFix={
+                              selectedDayIdx >= locHistory.days.length - 1
+                                ? locHistory.liveFix
+                                : null
+                            }
+                          />
+                          <div className="adm-gps-segments">
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'baseline',
+                                gap: 8,
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              <span className="geo-kicker">
+                                {activeDay.dateLabel} · {activeDay.dateIso} ·{' '}
+                                {activeDay.visits.length} visits ·{' '}
+                                {(activeDay.summary.totalDistanceMeters / 1000).toFixed(2)} km
+                                walked
+                              </span>
+                              <span className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                                {locHistory.stats.recordedFixCount} stored DB fixes
+                              </span>
+                            </div>
+
+                            {activeDay.visits.length === 0 ? (
+                              <div className="geo-hint" style={{ margin: 0 }}>
+                                No location visits recorded for {activeDay.dateIso}.
+                              </div>
+                            ) : null}
+
+                            {activeDay.visits.map((v, i) => {
+                              const walkBefore = activeDay.activities.find(
+                                (a) => Math.abs(a.endMinute - v.startMinute) <= 2,
+                              );
+                              return (
+                                <div key={`${v.placeId}-${i}`} className="adm-gps-seg">
+                                  {walkBefore ? (
+                                    <div
+                                      className="mono"
+                                      style={{
+                                        fontSize: 11,
+                                        color: 'var(--accent)',
+                                        paddingBottom: 4,
+                                        borderBottom: '1px solid rgba(255,255,255,0.05)',
+                                      }}
+                                    >
+                                      WALKING · {walkBefore.distanceMeters}m ({walkBefore.durationMinutes}{' '}
+                                      min, {walkBefore.avgSpeedMps} m/s, {walkBefore.bearingDeg}°{' '}
+                                      {walkBefore.compass}) · {walkBefore.waypoints.length} OSRM GPS
+                                      pts
+                                    </div>
+                                  ) : null}
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      justifyContent: 'space-between',
+                                      gap: 8,
+                                      flexWrap: 'wrap',
+                                    }}
+                                  >
+                                    <b>{v.placeName}</b>
+                                    <span className="adm-badge ok mono">{v.semanticType}</span>
+                                  </div>
+                                  <div className="mono" style={{ fontSize: 11.5, color: '#eae8e3' }}>
+                                    GPS {formatGpsPair(v.lat, v.lng, 6)} (±{v.accuracyM}m) ·{' '}
+                                    <a
+                                      href={v.osmUrl}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      style={{ color: 'var(--accent)' }}
+                                    >
+                                      OSM ↗
+                                    </a>
+                                  </div>
+                                  <div style={{ fontSize: 11.5, color: 'var(--muted)' }}>
+                                    {v.address} · {v.startTimeIso.slice(11, 16)} to{' '}
+                                    {v.endTimeIso.slice(11, 16)} ({v.durationMinutes} min)
+                                  </div>
+                                </div>
+                              );
+                            })}
+
+                            {locHistory.recordedFixes.length > 0 ? (
+                              <div style={{ borderTop: '1px solid var(--line)', paddingTop: 8 }}>
+                                <div className="geo-kicker" style={{ marginBottom: 4 }}>
+                                  Recorded / Imported Hardware GPS Fixes (
+                                  {locHistory.recordedFixes.length})
+                                </div>
+                                {locHistory.recordedFixes.slice(0, 6).map((fx) => (
+                                  <div
+                                    key={fx._id}
+                                    className="mono"
+                                    style={{
+                                      fontSize: 11,
+                                      color: 'var(--muted)',
+                                      padding: '3px 0',
+                                      display: 'flex',
+                                      justifyContent: 'space-between',
+                                      gap: 8,
+                                      flexWrap: 'wrap',
+                                    }}
+                                  >
+                                    <span>
+                                      [{fx.source}] {formatGpsPair(fx.lat, fx.lng, 6)} ·{' '}
+                                      {fx.placeName}
+                                    </span>
+                                    <span>{new Date(fx.timestampMs).toLocaleString()}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </>
+                )}
+              </div>
+
               {/* ==================== LIVE REAL GMAIL & SMS COMMS ==================== */}
               <div className="adm-card adm-comms-card">
                 <div className="adm-card-head">
@@ -1930,6 +2307,27 @@ export default function AdminConsole({
         />
       ) : null}
 
+      {showGpsImportModal ? (
+        <LocationHistoryImportModal
+          channelNumber={selectedCh}
+          characterName={detail?.character.name ?? formatCh(selectedCh)}
+          onClose={() => setShowGpsImportModal(false)}
+          onSubmit={async (payload, source) => {
+            const res = await importLocHistoryMut({
+              token,
+              channelNumber: selectedCh,
+              payload,
+              source,
+            });
+            setFlash({
+              kind: 'ok',
+              text: `Imported ${res.importedCount} real GPS fixes (${res.format}) into ${res.characterName}'s Google Location History.`,
+            });
+            setShowGpsImportModal(false);
+          }}
+        />
+      ) : null}
+
       {showApiModal ? (
         <ApiReferenceModal
           selectedCh={selectedCh}
@@ -1940,6 +2338,217 @@ export default function AdminConsole({
           onClose={() => setShowApiModal(false)}
         />
       ) : null}
+    </div>
+  );
+}
+
+function GpsRoutePlot({
+  day,
+  liveFix,
+}: {
+  day: DayLocationHistory;
+  liveFix: LiveGpsFix | null;
+}) {
+  const width = 320;
+  const height = 220;
+  const pad = 22;
+  const bb = day.summary.boundingBox;
+  const latSpan = Math.max(0.0025, bb.maxLat - bb.minLat);
+  const lngSpan = Math.max(0.0025, bb.maxLng - bb.minLng);
+  const minLat = bb.minLat - latSpan * 0.12;
+  const maxLat = bb.maxLat + latSpan * 0.12;
+  const minLng = bb.minLng - lngSpan * 0.12;
+  const maxLng = bb.maxLng + lngSpan * 0.12;
+
+  const project = (lat: number, lng: number): [number, number] => {
+    const x = pad + ((lng - minLng) / (maxLng - minLng)) * (width - pad * 2);
+    const y = height - pad - ((lat - minLat) / (maxLat - minLat)) * (height - pad * 2);
+    return [Math.round(x * 10) / 10, Math.round(y * 10) / 10];
+  };
+
+  const polyPoints = day.fixes.map((f) => project(f.lat, f.lng).join(',')).join(' ');
+  const livePt = liveFix ? project(liveFix.lat, liveFix.lng) : null;
+
+  return (
+    <div className="adm-gps-map-box">
+      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+        <span className="geo-kicker">WGS84 GPS Track Plot</span>
+        <span className="mono" style={{ color: 'var(--muted)' }}>
+          {day.fixes.length} GPS pts
+        </span>
+      </div>
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        style={{ width: '100%', height: 'auto', borderRadius: 7, background: '#07090b' }}
+        role="img"
+        aria-label={`GPS route plot for ${day.dateIso}`}
+      >
+        <line x1={pad} y1={height / 2} x2={width - pad} y2={height / 2} stroke="#171d22" strokeDasharray="3 3" />
+        <line x1={width / 2} y1={pad} x2={width / 2} y2={height - pad} stroke="#171d22" strokeDasharray="3 3" />
+        {polyPoints ? (
+          <polyline
+            fill="none"
+            stroke="rgba(216, 255, 62, 0.55)"
+            strokeWidth={2.2}
+            strokeLinejoin="round"
+            strokeLinecap="round"
+            points={polyPoints}
+          />
+        ) : null}
+        {day.visits.map((v, idx) => {
+          const [cx, cy] = project(v.lat, v.lng);
+          const isHome = v.semanticType === 'TYPE_HOME';
+          return (
+            <g key={`${v.placeId}-${idx}`}>
+              <circle
+                cx={cx}
+                cy={cy}
+                r={isHome ? 5 : 4}
+                fill={isHome ? '#6ec8ff' : '#eae8e3'}
+                stroke="#07090b"
+                strokeWidth={1.5}
+              />
+            </g>
+          );
+        })}
+        {livePt ? (
+          <g>
+            <circle cx={livePt[0]} cy={livePt[1]} r={9} fill="rgba(216, 255, 62, 0.22)" />
+            <circle cx={livePt[0]} cy={livePt[1]} r={4.5} fill="#d8ff3e" stroke="#07090b" strokeWidth={1.5} />
+          </g>
+        ) : null}
+      </svg>
+      <div
+        className="mono"
+        style={{
+          display: 'flex',
+          justifyContent: 'space-between',
+          fontSize: 10,
+          color: 'var(--muted)',
+        }}
+      >
+        <span>
+          SW {bb.minLat.toFixed(4)}, {bb.minLng.toFixed(4)}
+        </span>
+        <span>
+          NE {bb.maxLat.toFixed(4)}, {bb.maxLng.toFixed(4)}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+type TelemetrySource = 'google_takeout' | 'phone_farm_gps' | 'operator';
+
+function parseTelemetrySource(val: string): TelemetrySource {
+  if (val === 'phone_farm_gps' || val === 'operator') return val;
+  return 'google_takeout';
+}
+
+function LocationHistoryImportModal({
+  channelNumber,
+  characterName,
+  onClose,
+  onSubmit,
+}: {
+  channelNumber: number;
+  characterName: string;
+  onClose: () => void;
+  onSubmit: (payload: string, source: TelemetrySource) => Promise<void>;
+}) {
+  const [source, setSource] = useState<TelemetrySource>('google_takeout');
+  const [raw, setRaw] = useState('');
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key === 'Escape') onClose();
+    }
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [onClose]);
+
+  async function handleSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    setErr(null);
+    setBusy(true);
+    try {
+      await onSubmit(raw, source);
+    } catch (ex) {
+      setErr(formatErr(ex));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div
+      className="adm-modal-scrim"
+      onClick={onClose}
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Import Google Location History for ${characterName}`}
+    >
+      <div className="adm-modal" onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <div>
+            <div className="geo-kicker">
+              {formatCh(channelNumber)} · {characterName}
+            </div>
+            <h3 className="geo-h2 serif" style={{ margin: '4px 0 0' }}>
+              Import Google Location History / GPX Fixes
+            </h3>
+          </div>
+          <button type="button" className="geo-btn" onClick={onClose}>
+            Close
+          </button>
+        </div>
+        <p className="geo-hint">
+          Paste Google Maps <span className="mono">Timeline.json</span> (
+          <span className="mono">semanticSegments</span>), Takeout{' '}
+          <span className="mono">Records.json</span> (<span className="mono">latitudeE7</span>),
+          phone-farm <span className="mono">gps_fix</span> JSON, or <span className="mono">GPX 1.1</span>{' '}
+          XML.
+        </p>
+
+        <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div className="adm-field">
+            <label htmlFor="adm-gps-source">Telemetry Source</label>
+            <select
+              id="adm-gps-source"
+              className="adm-select"
+              value={source}
+              onChange={(e) => setSource(parseTelemetrySource(e.target.value))}
+            >
+              <option value="google_takeout">Google Takeout / Timeline.json</option>
+              <option value="phone_farm_gps">Phone-Farm Android GPS Fix Stream</option>
+              <option value="operator">Operator Manual GPS Trace</option>
+            </select>
+          </div>
+          <div className="adm-field">
+            <label htmlFor="adm-gps-payload">Timeline JSON or GPX 1.1 Track</label>
+            <textarea
+              id="adm-gps-payload"
+              className="adm-textarea mono"
+              rows={10}
+              required
+              value={raw}
+              onChange={(e) => setRaw(e.target.value)}
+              placeholder={`{\n  "locations": [\n    { "latitudeE7": 352270850, "longitudeE7": -808431240, "accuracy": 6, "timestamp": "2026-11-27T14:00:00Z" }\n  ]\n}`}
+            />
+          </div>
+          {err ? <div className="adm-banner-msg err">{err}</div> : null}
+          <div className="adm-btn-row" style={{ justifyContent: 'flex-end' }}>
+            <button type="button" className="geo-btn" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" className="geo-btn active" disabled={busy || !raw.trim()}>
+              {busy ? 'Importing GPS...' : 'Validate & Attach GPS'}
+            </button>
+          </div>
+        </form>
+      </div>
     </div>
   );
 }
@@ -2116,7 +2725,13 @@ curl -sS -X POST "${origin}/admin-api/comms/email/poll?ch=${selectedCh}" -H "Aut
 curl -sS -X POST "${origin}/admin-api/comms/sms/send" \\
   -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
   -d '{"channelNumber":${selectedCh},"toPhone":"+17043429911","body":"On my way"}'
-curl -sS -X POST "${origin}/admin-api/comms/sms-claim" -H "Authorization: Bearer $ADMIN_TOKEN"`;
+curl -sS -X POST "${origin}/admin-api/comms/sms-claim" -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# 7. Fetch 7-day Google Location History (Timeline.json or GPX 1.1) & sync all 1,620 characters
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/location-history?ch=${selectedCh}&days=7"
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/location-history/export?ch=${selectedCh}&format=timeline" -o Timeline.json
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/location-history/export?ch=${selectedCh}&format=gpx" -o track.gpx
+curl -sS -X POST "${origin}/admin-api/location-history/attach-all" -H "Authorization: Bearer $ADMIN_TOKEN"`;
 
   return (
     <div className="adm-modal-scrim" onClick={onClose}>

@@ -130,6 +130,11 @@ export type Resident = {
   phone?: string;
   googleEmail?: string;
   googleAttached?: boolean;
+  locationHistoryAttached?: boolean;
+  lastGpsLat?: number;
+  lastGpsLng?: number;
+  lastGpsPlace?: string;
+  lastGpsAt?: number;
   esimAttached?: boolean;
   googleCalendarId?: string;
   website?: string;

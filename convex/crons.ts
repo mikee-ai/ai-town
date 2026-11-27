@@ -17,38 +17,75 @@ crons.interval('restart dead worlds', { seconds: 60 }, internal.world.restartDea
 
 crons.daily('vacuum old entries', { hourUTC: 4, minuteUTC: 20 }, internal.crons.vacuumOldEntries);
 
+// AI Town · Carolinas: rich pair conversation every 2 minutes (paced for macmini tiny-llm-proxy).
+crons.interval('town conversations', { seconds: 120 }, internal.geo.sim.pickConversation, {});
+
+// AI Town · Carolinas: fast background Life Pulse (thoughts, actions, SMS/posts/diary) prioritizing watched TV channels.
+crons.interval('life pulse', { seconds: 150 }, internal.geo.life.runLifePulse, {});
+
+// AI Town · Carolinas: live Open-Meteo Carolinas weather across all 15 hubs.
+crons.interval('sync carolinas weather', { minutes: 30 }, internal.geo.weather.syncAll, {});
+
+// AI Town · Carolinas: gently upgrade remaining baseline personas via LLM when idle.
+crons.interval('enrich resident personas', { minutes: 10 }, internal.geo.life.enrichNextPersona, {});
+
+// Daily paginated stats recount so geo/queries:stats stays O(1) and accurate.
+crons.daily('recount town stats', { hourUTC: 4, minuteUTC: 35 }, internal.geo.sim.recountStats, {});
+
+// C1 — hourly sweep: generate missing episode titles for currently-watched channels.
+crons.interval('episode sweep', { minutes: 60 }, internal.geo.showbiz.sweepEpisodes, {});
+
+// C2 — viewership decay: recount live sessions + prune stale ones every 45s.
+crons.interval('viewership decay', { seconds: 45 }, internal.geo.viewers.decayViewership, {});
+
+// B1 — "Reflections on yesterday": rotate 1 resident per ~15 min tick (paced for macmini proxy).
+crons.interval('yesterday reflections', { minutes: 15 }, internal.geo.reflect.reflectTick, {});
+
+// B2 — evolving life goals: evolve ONE resident's goal per ~10 min tick.
+crons.interval('evolve life goals', { minutes: 10 }, internal.geo.life.evolveGoalTick, {});
+
+// E1 — World Director storylines: advance due beats every 30 min.
+crons.interval('world director storylines', { minutes: 30 }, internal.geo.director.tick, {});
+
+// D3 — town polls: close expired polls (applies winning option as producer nudge) + daily auto-seed.
+crons.interval('close town polls', { minutes: 10 }, internal.geo.polls.closeExpiredPolls, {});
+crons.daily('seed town polls', { hourUTC: 8, minuteUTC: 30 }, internal.geo.polls.seedDailyPolls, {});
+
+// B5 — nightly diary consolidation: ≤10/hub/night rotating subset, dedupe-guarded.
+crons.daily('nightly diaries', { hourUTC: 8, minuteUTC: 30 }, internal.geo.nightdiary.nightDiaryTick, {});
+
+// B3 — advance resident story arcs (romance/career/rivalry/family beats).
+crons.interval('story arcs', { minutes: 20 }, internal.geo.arc.tick, {});
+
+// D2 — prune expired watch parties (20-min idle TTL, 4h lifetime cap).
+crons.interval('prune watch parties', { minutes: 10 }, internal.geo.parties.pruneParties, {});
+
+// Google Location History: rotate across hubs every 5 min, refreshing live GPS fixes & Timeline checkpoints.
+crons.interval(
+  'sync location history',
+  { minutes: 5 },
+  internal.geo.locationHistory.syncLocationHistoryTick,
+  {},
+);
+
 export default crons;
 
 const TablesToVacuum: TableNames[] = [
-  // Un-comment this to also clean out old conversations.
-  // 'conversationMembers', 'conversations', 'messages',
-
-  // Inputs aren't useful unless you're trying to replay history.
-  // If you want to support that, you should add a snapshot table, so you can
-  // replay from a certain time period. Or stop vacuuming inputs and replay from
-  // the beginning of time
   'inputs',
-
-  // We can keep memories without their embeddings for inspection, but we won't
-  // retrieve them when searching memories via vector search.
   'memories',
-  // We can vacuum fewer tables without serious consequences, but the only
-  // one that will cause issues over time is having >>100k vectors.
   'memoryEmbeddings',
 ];
 
 export const vacuumOldEntries = internalMutation({
   args: {},
-  handler: async (ctx, args) => {
+  handler: async (ctx) => {
     const before = Date.now() - VACUUM_MAX_AGE;
     for (const tableName of TablesToVacuum) {
-      console.log(`Checking ${tableName}...`);
       const exists = await ctx.db
         .query(tableName)
         .withIndex('by_creation_time', (q) => q.lt('_creationTime', before))
         .first();
       if (exists) {
-        console.log(`Vacuuming ${tableName}...`);
         await ctx.scheduler.runAfter(0, internal.crons.vacuumTable, {
           tableName,
           before,
@@ -82,8 +119,6 @@ export const vacuumTable = internalMutation({
         soFar: results.page.length + soFar,
         cursor: results.continueCursor,
       });
-    } else {
-      console.log(`Vacuumed ${soFar + results.page.length} entries from ${tableName}`);
     }
   },
 });

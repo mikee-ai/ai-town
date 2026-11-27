@@ -1,6 +1,7 @@
 import { useMutation, useQuery } from 'convex/react';
 import { useEffect, useState } from 'react';
 import { api } from '../../convex/_generated/api';
+import { formatGpsPair, openStreetMapUrl } from '../../convex/geo/locationHistoryLogic';
 import type { HubDetail, Resident } from './MapCanvas';
 import { resolveSocialUrl } from './social';
 import { formatCh } from './types';
@@ -290,6 +291,27 @@ export default function AdminPanel({
               </button>
             </div>
           ) : null}
+        </div>
+
+        <div style={{ borderTop: '1px solid var(--line)', paddingTop: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <b>Google Location History</b>
+            <a
+              href={openStreetMapUrl(
+                resident.lastGpsLat ?? resident.homeLat,
+                resident.lastGpsLng ?? resident.homeLng,
+              )}
+              target="_blank"
+              rel="noreferrer"
+              className="mono"
+              style={{ color: 'var(--accent)', textDecoration: 'underline' }}
+            >
+              GPS {formatGpsPair(resident.lastGpsLat ?? resident.homeLat, resident.lastGpsLng ?? resident.homeLng, 5)} ↗
+            </a>
+          </div>
+          <div style={{ color: 'var(--muted)', fontSize: 11, marginTop: 2 }}>
+            {resident.lastGpsPlace ?? resident.homeName} · Open Full Vault for 7-day Timeline &amp; GPX
+          </div>
         </div>
 
         {vaultStatus ? (

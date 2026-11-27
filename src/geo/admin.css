@@ -576,6 +576,61 @@
   flex-wrap: wrap;
 }
 
+.adm-gps-card {
+  margin-top: 16px;
+}
+
+.adm-gps-live {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 11px 14px;
+  border-radius: 10px;
+  background: rgba(216, 255, 62, 0.06);
+  border: 1px solid rgba(216, 255, 62, 0.35);
+}
+
+.adm-gps-grid {
+  display: grid;
+  grid-template-columns: minmax(min(100%, 280px), 360px) 1fr;
+  gap: 14px;
+}
+
+.adm-gps-map-box {
+  background: #0a0d10;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.adm-gps-segments {
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px;
+  max-height: 330px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.adm-gps-seg {
+  border: 1px solid var(--line);
+  background: #0f1317;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
 @media (max-width: 960px) {
   .adm-workspace {
     grid-template-columns: 1fr;
@@ -589,7 +644,8 @@
   .adm-detail {
     overflow-y: visible;
   }
-  .adm-field-grid {
+  .adm-field-grid,
+  .adm-gps-grid {
     grid-template-columns: 1fr;
   }
   .adm-shell .geo-btn,
