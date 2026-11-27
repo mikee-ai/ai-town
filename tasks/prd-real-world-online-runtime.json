@@ -1,0 +1,31 @@
+{
+  "project": "ai-town-real-world-online-runtime",
+  "targetDomain": "https://aitown.tv",
+  "userStories": [
+    {
+      "id": "RWR-1",
+      "title": "Background Convex IMAPS inbox polling cron and fail-closed reply approval queue",
+      "passes": true
+    },
+    {
+      "id": "RWR-2",
+      "title": "Live RFC 5545 .ics calendar feeds (1,620 characters) and geotagged EXIF JPEG camera-roll pipeline",
+      "passes": true
+    },
+    {
+      "id": "RWR-3",
+      "title": "Phone-farm Carolinas city packs, pull-camera-roll CLI, gammu-smsd hook, and systemd production loops",
+      "passes": true
+    },
+    {
+      "id": "RWR-4",
+      "title": "AdminConsole pending reply approval queue, calendar + camera-roll card, and public .ics links",
+      "passes": true
+    },
+    {
+      "id": "RWR-5",
+      "title": "Two-axis code review, spark deploy, 1,620-character calendar backfill, systemd timer activation, and live browser verification",
+      "passes": true
+    }
+  ]
+}

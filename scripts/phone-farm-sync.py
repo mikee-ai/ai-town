@@ -327,13 +327,13 @@ class AitownAdminClient:
                 f"{method} {rel} network error: {redact_error_text(str(err.reason))}"
             ) from err
 
-    def request_text(
+    def request_bytes(
         self,
         method: str,
         path: str,
         *,
         params: Mapping[str, Any] | None = None,
-    ) -> str:
+    ) -> bytes:
         rel = path if path.startswith("/") else f"/{path}"
         url = f"{self.base_url}{rel}"
         if params:
@@ -343,18 +343,27 @@ class AitownAdminClient:
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Accept": "*/*",
-            "User-Agent": "phone-farm-aitown-sync/1.1",
+            "User-Agent": "phone-farm-aitown-sync/1.2",
         }
         req = urllib.request.Request(url, headers=headers, method=method.upper())
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                return resp.read().decode("utf-8")
+                return resp.read()
         except urllib.error.HTTPError as err:
             raise self._format_http_error(method, rel, err) from err
         except urllib.error.URLError as err:
             raise SyncBridgeError(
                 f"{method} {rel} network error: {redact_error_text(str(err.reason))}"
             ) from err
+
+    def request_text(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+    ) -> str:
+        return self.request_bytes(method, path, params=params).decode("utf-8")
 
 
 def _load_sim_ledger_object(path: Path) -> tuple[Any | None, list[Mapping[str, Any]]]:
@@ -614,6 +623,9 @@ def cmd_status(
             "fullyConnected": overview.get("fullyConnected", 0),
             "esimConnected": overview.get("esimConnected", 0),
             "gmailConnected": overview.get("gmailConnected", 0),
+            "locationHistoryConnected": overview.get("locationHistoryConnected", 0),
+            "calendarConnected": overview.get("calendarConnected", 0),
+            "pendingRepliesCount": overview.get("pendingRepliesCount", 0),
             "esimPoolUnassigned": overview.get("esimPoolUnassigned", 0),
             "gmailPoolUnassigned": overview.get("gmailPoolUnassigned", 0),
             "challengedGmails": overview.get("challengedGmails", 0),
@@ -903,11 +915,50 @@ def cmd_push_inbound(
     }
 
 
-def _validate_gps_pair(lat: float, lng: float) -> tuple[float, float]:
+# Law L6: Every Carolinas resident stays inside its assigned metro bounding box
+# (lat_min, lat_max, lon_min, lon_max). Pilot metro `charleston` aligns with `chs-01`.
+CAROLINAS_HUB_BBOXES: dict[str, tuple[float, float, float, float]] = {
+    "asheville": (35.40, 35.78, -82.75, -82.35),
+    "ballantyne": (34.90, 35.25, -81.05, -80.65),
+    "beaufort": (32.25, 32.62, -80.88, -80.45),
+    "bluffton": (32.08, 32.42, -81.06, -80.66),
+    "charleston": (32.60, 33.10, -80.35, -79.60),
+    "charlotte": (34.90, 35.42, -81.08, -80.62),
+    "dilworth": (35.05, 35.40, -81.05, -80.65),
+    "columbia": (33.82, 34.20, -81.25, -80.82),
+    "fort-mill": (34.85, 35.18, -81.12, -80.76),
+    "greenville": (34.68, 35.04, -82.60, -82.20),
+    "lake-norman": (35.30, 35.65, -81.08, -80.70),
+    "monroe": (34.80, 35.16, -80.75, -80.35),
+    "mount-pleasant": (32.60, 33.10, -80.35, -79.60),
+    "raleigh": (35.62, 35.98, -78.85, -78.45),
+    "spartanburg": (34.78, 35.14, -82.12, -81.74),
+    "summerville": (32.60, 33.15, -80.35, -79.60),
+    "weddington": (34.86, 35.20, -80.95, -80.58),
+}
+
+
+def validate_hub_metro_bbox(hub_slug: str | None, lat: float, lng: float) -> None:
+    if not hub_slug:
+        return
+    bounds = CAROLINAS_HUB_BBOXES.get(hub_slug.strip().lower())
+    if bounds is None:
+        return
+    lat_min, lat_max, lon_min, lon_max = bounds
+    if not (lat_min <= lat <= lat_max and lon_min <= lng <= lon_max):
+        raise SyncBridgeError(
+            f"OutsideMetro (L6): ({lat:.5f}, {lng:.5f}) leaves {hub_slug} bbox {bounds}"
+        )
+
+
+def _validate_gps_pair(
+    lat: float, lng: float, hub_slug: str | None = None
+) -> tuple[float, float]:
     if not (-90.0 <= lat <= 90.0 and -180.0 <= lng <= 180.0):
         raise SyncBridgeError(f"Out-of-range GPS coordinate ({lat}, {lng})")
     if abs(lat) < 1e-5 and abs(lng) < 1e-5:
         raise SyncBridgeError("Refusing (0, 0) Null Island coordinate")
+    validate_hub_metro_bbox(hub_slug, lat, lng)
     return round(lat, 6), round(lng, 6)
 
 
@@ -960,7 +1011,10 @@ def cmd_pull_gps_track(
         params={"ch": int(channel_number), "days": int(days)},
     )
     char_name = str(loc_data.get("characterName") or f"CH {channel_number}")
+    hub_slug = str(loc_data.get("hubSlug") or "") or None
     live_fix = loc_data.get("liveFix") or {}
+    if "lat" in live_fix and "lng" in live_fix:
+        _validate_gps_pair(float(live_fix["lat"]), float(live_fix["lng"]), hub_slug=hub_slug)
     all_fixes = sorted(
         [
             *[
@@ -1155,6 +1209,157 @@ def cmd_push_gps_fixes(
     }
 
 
+def _verify_jpeg_exif_bytes(raw: bytes) -> None:
+    if len(raw) < 32 or raw[:2] != b"\xff\xd8" or raw[-2:] != b"\xff\xd9":
+        raise SyncBridgeError("Invalid camera-roll JPEG framing (missing SOI/EOI)")
+    if b"Exif\x00\x00" not in raw[:128]:
+        raise SyncBridgeError("Camera-roll JPEG missing binary Exif APP1 header")
+
+
+def cmd_pull_camera_roll(
+    client: AitownAdminClient,
+    *,
+    channel_number: int,
+    count: int = 5,
+    out_dir: str,
+    serial_env: str = "PF_SERIAL_PHONE_1",
+) -> dict[str, Any]:
+    if not re.match(r"^[A-Z0-9_]{3,64}$", serial_env):
+        raise SyncBridgeError("serial_env must be an uppercase env var identifier")
+    manifest = client.request(
+        "GET",
+        "/admin-api/photos/manifest",
+        params={"ch": int(channel_number), "count": int(count)},
+    )
+    shots = manifest.get("shots") or []
+    hub_slug = str(manifest.get("hubSlug") or "") or None
+    target_dir = Path(out_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    saved_files: list[dict[str, Any]] = []
+    adb_lines = [
+        "#!/usr/bin/env bash",
+        f"# Push geotagged camera-roll stills for CH {int(channel_number):04d} to Android DCIM",
+        "set -euo pipefail",
+        f': "${{{serial_env}:?set {serial_env} to the target Android ADB serial}}"',
+        f'adb -s "${{{serial_env}}}" shell mkdir -p /sdcard/DCIM/Camera',
+    ]
+
+    for shot in shots:
+        idx = int(shot.get("index", len(saved_files)))
+        lat, lng = _validate_gps_pair(
+            float(shot["lat"]), float(shot["lng"]), hub_slug=hub_slug
+        )
+        fname = re.sub(r"[^A-Za-z0-9_.-]", "_", str(shot.get("filename") or f"IMG_{idx}.jpg"))
+        jpg_bytes = client.request_bytes(
+            "GET",
+            "/admin-api/photos/jpeg",
+            params={"ch": int(channel_number), "index": idx},
+        )
+        _verify_jpeg_exif_bytes(jpg_bytes)
+        out_path = target_dir / fname
+        out_path.write_bytes(jpg_bytes)
+        saved_files.append(
+            {
+                "filename": fname,
+                "bytes": len(jpg_bytes),
+                "lat": lat,
+                "lng": lng,
+                "placeName": shot.get("placeName"),
+                "make": shot.get("make"),
+                "model": shot.get("model"),
+            }
+        )
+        adb_lines.append(
+            f'adb -s "${{{serial_env}}}" push "{out_path.name}" "/sdcard/DCIM/Camera/{fname}"'
+        )
+        adb_lines.append(
+            f'adb -s "${{{serial_env}}}" shell am broadcast '
+            f'-a android.intent.action.MEDIA_SCANNER_SCAN_FILE '
+            f'-d "file:///sdcard/DCIM/Camera/{fname}" >/dev/null'
+        )
+
+    push_script = target_dir / "push-dcim.sh"
+    push_script.write_text("\n".join(adb_lines) + "\n", encoding="utf-8")
+    push_script.chmod(0o755)
+
+    return {
+        "ok": True,
+        "channelNumber": int(channel_number),
+        "characterName": manifest.get("characterName"),
+        "handset": manifest.get("handset"),
+        "photoCount": len(saved_files),
+        "outDir": str(target_dir),
+        "pushScript": str(push_script),
+        "photos": saved_files,
+    }
+
+
+def cmd_pull_calendar(
+    client: AitownAdminClient,
+    *,
+    channel_number: int,
+    days: int = 7,
+    out_file: str | None = None,
+) -> dict[str, Any]:
+    ics_text = client.request_text(
+        "GET",
+        "/admin-api/calendar/ics",
+        params={"ch": int(channel_number), "days": int(days)},
+    )
+    if "BEGIN:VCALENDAR" not in ics_text or "END:VCALENDAR" not in ics_text:
+        raise SyncBridgeError("Invalid RFC 5545 iCalendar payload")
+    if out_file:
+        target = Path(out_file)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(ics_text, encoding="utf-8")
+    event_count = ics_text.count("BEGIN:VEVENT")
+    return {
+        "ok": True,
+        "channelNumber": int(channel_number),
+        "days": int(days),
+        "eventCount": event_count,
+        "bytes": len(ics_text.encode("utf-8")),
+        "outFile": str(out_file) if out_file else None,
+    }
+
+
+def cmd_sync_gps_fleet(
+    client: AitownAdminClient,
+    *,
+    apply: bool = False,
+) -> dict[str, Any]:
+    live = apply or os.environ.get("PF_AITOWN_LIVE", "").strip() == "1"
+    if not live:
+        overview = client.request("GET", "/admin-api/overview")
+        return {
+            "ok": True,
+            "applied": False,
+            "totalCharacters": overview.get("totalCharacters", 0),
+            "locationHistoryConnected": overview.get("locationHistoryConnected", 0),
+            "calendarConnected": overview.get("calendarConnected", 0),
+            "pendingRepliesCount": overview.get("pendingRepliesCount", 0),
+        }
+    gps_res = client.request(
+        "POST",
+        "/admin-api/location-history/attach-all",
+        payload={"seedCheckpoints": True},
+    )
+    cal_res = client.request(
+        "POST",
+        "/admin-api/calendar/attach-all",
+        payload={"overwrite": False},
+    )
+    return {
+        "ok": True,
+        "applied": True,
+        "hubsProcessed": gps_res.get("hubsProcessed", 0),
+        "residentsAttached": gps_res.get("residentsAttached", 0),
+        "checkpointsSeeded": gps_res.get("checkpointsSeeded", 0),
+        "calendarsUpdated": cal_res.get("residentsUpdated", 0),
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Sync phone-farm real SIMs & Gmails with aitown.tv and bridge Gammu SMS."
@@ -1168,6 +1373,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--token-file",
         default=None,
         help="Path to file containing ADMIN_TOKEN (default: ~/.aitown-admin-token or AITOWN_ADMIN_TOKEN env)",
+    )
+    parser.add_argument(
+        "--if-configured",
+        "--graceful-unconfigured",
+        dest="if_configured",
+        action="store_true",
+        help="Exit 0 cleanly when admin credentials are not yet provisioned on this host",
     )
 
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1233,6 +1445,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_push_gps.add_argument("--limit", type=int, default=100)
     p_push_gps.add_argument("--apply", action="store_true")
 
+    p_cam = sub.add_parser(
+        "pull-camera-roll",
+        help="Download EXIF-geotagged camera-roll JPEGs and generate ADB DCIM media-scan script",
+    )
+    p_cam.add_argument("--channel", dest="channel_number", type=int, required=True)
+    p_cam.add_argument("--count", type=int, default=5)
+    p_cam.add_argument("--out-dir", required=True)
+    p_cam.add_argument("--serial-env", default="PF_SERIAL_PHONE_1")
+
+    p_cal = sub.add_parser(
+        "pull-calendar",
+        help="Pull RFC 5545 .ics character schedule feed for DAVx5 / Android calendar sync",
+    )
+    p_cal.add_argument("--channel", dest="channel_number", type=int, required=True)
+    p_cal.add_argument("--days", type=int, default=7)
+    p_cal.add_argument("--out-file", default=None)
+
+    p_fleet = sub.add_parser(
+        "sync-gps-fleet",
+        help="Verify or refresh fleet-wide Location History checkpoints and .ics calendar attachments",
+    )
+    p_fleet.add_argument("--apply", action="store_true")
+
     return parser
 
 
@@ -1256,7 +1491,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(raw_args)
 
     try:
-        token = load_admin_token(args.token_file)
+        try:
+            token = load_admin_token(args.token_file)
+        except SyncBridgeError:
+            if getattr(args, "if_configured", False):
+                print(json.dumps({"ok": True, "skipped": "unconfigured"}))
+                return 0
+            raise
         client = AitownAdminClient(args.base_url, token)
 
         if args.command == "status":
@@ -1320,6 +1561,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 dsn=load_dsn(args.dsn_file),
                 device_id=args.device_id,
                 limit=args.limit,
+                apply=bool(args.apply),
+            )
+        elif args.command == "pull-camera-roll":
+            out = cmd_pull_camera_roll(
+                client,
+                channel_number=args.channel_number,
+                count=args.count,
+                out_dir=args.out_dir,
+                serial_env=args.serial_env,
+            )
+        elif args.command == "pull-calendar":
+            out = cmd_pull_calendar(
+                client,
+                channel_number=args.channel_number,
+                days=args.days,
+                out_file=args.out_file,
+            )
+        elif args.command == "sync-gps-fleet":
+            out = cmd_sync_gps_fleet(
+                client,
                 apply=bool(args.apply),
             )
         else:

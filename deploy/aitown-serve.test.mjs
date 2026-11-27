@@ -38,6 +38,11 @@ test('aitown-serve proxies /admin-api/* with auth headers, body limit, no-store,
       res.end(JSON.stringify({ ok: true, service: 'aitown-admin-backend' }));
       return;
     }
+    if (req.url === '/calendar-ics?ch=110') {
+      res.writeHead(200, { 'Content-Type': 'text/calendar; charset=utf-8' });
+      res.end('BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n');
+      return;
+    }
     if (req.headers['authorization'] !== 'Bearer valid-op-token') {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: false, error: 'Admin token rejected' }));
@@ -105,4 +110,10 @@ test('aitown-serve proxies /admin-api/* with auth headers, body limit, no-store,
   assert.equal(adminPageRes.headers.get('cache-control'), 'no-store');
   const html = await adminPageRes.text();
   assert.match(html, /<div id="root"><\/div>/);
+
+  // 6. /calendar/ch0110.ics proxies public iCalendar feed to /calendar-ics?ch=110
+  const calRes = await fetch(`http://127.0.0.1:${appPort}/calendar/ch0110.ics`);
+  assert.equal(calRes.status, 200);
+  assert.match(calRes.headers.get('content-type') ?? '', /text\/calendar/);
+  assert.match(await calRes.text(), /BEGIN:VCALENDAR/);
 });

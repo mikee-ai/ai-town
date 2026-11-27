@@ -3,6 +3,12 @@ import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { makeFunctionReference } from 'convex/server';
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../../convex/_generated/api';
+import {
+  base64ToUint8Array,
+  resolvePublicCalendarUrl,
+  type CameraRollShot,
+  type HandsetProfile,
+} from '../../convex/geo/calendarAndPhotosLogic';
 import { generateTotpCode } from '../../convex/geo/identityVault';
 import {
   formatGpsPair,
@@ -14,6 +20,8 @@ import { formatCh } from './types';
 
 type CommHistoryItem = {
   _id: string;
+  channelNumber?: number;
+  characterName?: string;
   channel: string;
   direction: string;
   status: string;
@@ -107,6 +115,61 @@ const attachAllLocationHistoryRef = makeFunctionReference<
   { hubsProcessed: number; residentsAttached: number; checkpointsSeeded: number }
 >('geo/locationHistory:attachAllLocationHistory');
 
+const listPendingRepliesRef = makeFunctionReference<
+  'query',
+  { token: string; channelNumber?: number; limit?: number; includeSecrets?: boolean },
+  { count: number; items: CommHistoryItem[] }
+>('geo/realComms:listPendingReplies');
+
+const approveAndSendCharacterReplyRef = makeFunctionReference<
+  'action',
+  { token: string; commId: string; subject?: string; body?: string },
+  { channel: string; status: string; comm: CommHistoryItem }
+>('geo/realCommsNode:approveAndSendCharacterReply');
+
+const rejectCharacterReplyRef = makeFunctionReference<
+  'mutation',
+  { token: string; commId: string; reason?: string },
+  CommHistoryItem
+>('geo/realComms:rejectCharacterReply');
+
+const getAdminCharacterCameraRollRef = makeFunctionReference<
+  'query',
+  { token: string; channelNumber: number; count?: number },
+  {
+    channelNumber: number;
+    characterName: string;
+    hubSlug?: string;
+    handset: HandsetProfile;
+    calendarUrl: string;
+    shots: CameraRollShot[];
+  }
+>('geo/calendarAndPhotos:getAdminCharacterCameraRoll');
+
+const renderAdminCharacterPhotoJpegRef = makeFunctionReference<
+  'query',
+  { token: string; channelNumber: number; shotIndex?: number },
+  {
+    channelNumber: number;
+    characterName: string;
+    filename: string;
+    byteLength: number;
+    base64Jpeg: string;
+  }
+>('geo/calendarAndPhotos:renderAdminCharacterPhotoJpeg');
+
+const getPublicCharacterIcsRef = makeFunctionReference<
+  'query',
+  { channelNumber: number; daysCount?: number },
+  { channelNumber: number; characterName: string; filename: string; calendarUrl: string; ics: string }
+>('geo/calendarAndPhotos:getPublicCharacterIcs');
+
+const attachAllCalendarsRef = makeFunctionReference<
+  'action',
+  { token: string; overwrite?: boolean },
+  { hubsProcessed: number; residentsTotal: number; residentsUpdated: number }
+>('geo/calendarAndPhotos:attachAllCalendars');
+
 type RosterFilter =
   | 'all'
   | 'fully_connected'
@@ -123,6 +186,15 @@ function parseCsvLines(text: string): string[][] {
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith('#'))
     .map((line) => line.split(',').map((cell) => cell.trim()));
+}
+
+function triggerBrowserDownload(blob: Blob, filename: string): void {
+  const href = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = href;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(href);
 }
 
 export default function AdminConsole({
@@ -154,6 +226,9 @@ export default function AdminConsole({
   const [showGpsImportModal, setShowGpsImportModal] = useState(false);
   const [showApiModal, setShowApiModal] = useState(false);
   const [selectedDayIdx, setSelectedDayIdx] = useState<number>(6);
+  const [replyEdits, setReplyEdits] = useState<Record<string, { subject: string; body: string }>>(
+    {},
+  );
   const [flash, setFlash] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
@@ -215,6 +290,26 @@ export default function AdminConsole({
         }
       : 'skip',
   );
+  const pendingReplies = useQuery(
+    listPendingRepliesRef,
+    unlocked
+      ? {
+          token,
+          limit: 25,
+          includeSecrets: true,
+        }
+      : 'skip',
+  );
+  const cameraRoll = useQuery(
+    getAdminCharacterCameraRollRef,
+    unlocked
+      ? {
+          token,
+          channelNumber: selectedCh,
+          count: 5,
+        }
+      : 'skip',
+  );
 
   const connectEsimMut = useMutation(api.geo.admin.connectEsim);
   const disconnectEsimMut = useMutation(api.geo.admin.disconnectEsim);
@@ -228,6 +323,9 @@ export default function AdminConsole({
   const pollGmailAct = useAction(pollCharacterGmailInboxRef);
   const importLocHistoryMut = useMutation(importLocationHistoryRef);
   const attachAllLocHistoryAct = useAction(attachAllLocationHistoryRef);
+  const approveReplyAct = useAction(approveAndSendCharacterReplyRef);
+  const rejectReplyMut = useMutation(rejectCharacterReplyRef);
+  const attachAllCalendarsAct = useAction(attachAllCalendarsRef);
 
   // Selected character form state — eSIM
   const [esimForm, setEsimForm] = useState({
@@ -558,13 +656,11 @@ export default function AdminConsole({
       const blob = new Blob([JSON.stringify(bundle, null, 2)], {
         type: 'application/json',
       });
-      const href = URL.createObjectURL(blob);
-      const a = document.createElement('a');
       const stamp = new Date().toISOString().slice(0, 10);
-      a.href = href;
-      a.download = `aitown-identities-${withSecrets ? 'secrets' : 'masked'}-${stamp}.json`;
-      a.click();
-      URL.revokeObjectURL(href);
+      triggerBrowserDownload(
+        blob,
+        `aitown-identities-${withSecrets ? 'secrets' : 'masked'}-${stamp}.json`,
+      );
       setFlash({
         kind: 'ok',
         text: `Exported ${bundle.count} connected character bindings (${withSecrets ? 'unmasked' : 'masked'}).`,
@@ -681,12 +777,7 @@ export default function AdminConsole({
         format,
       });
       const blob = new Blob([exported.body], { type: exported.contentType });
-      const href = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = href;
-      a.download = exported.filename;
-      a.click();
-      URL.revokeObjectURL(href);
+      triggerBrowserDownload(blob, exported.filename);
       setFlash({
         kind: 'ok',
         text: `Downloaded 7-day ${format === 'gpx' ? 'GPX 1.1 GPS track' : 'Google Timeline.json'} for ${formatCh(selectedCh)}.`,
@@ -707,6 +798,119 @@ export default function AdminConsole({
         kind: 'ok',
         text: `Synced Google Location History across ${res.residentsAttached} characters in ${res.hubsProcessed} hubs (${res.checkpointsSeeded} new GPS fixes recorded).`,
       });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleSyncAllCalendars() {
+    setBusyAction('cal-sync-all');
+    setFlash(null);
+    try {
+      const res = await attachAllCalendarsAct({ token, overwrite: false });
+      setFlash({
+        kind: 'ok',
+        text: `Attached live RFC 5545 .ics calendar feeds across ${res.residentsTotal} characters in ${res.hubsProcessed} hubs.`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleDownloadCalendarIcs() {
+    setBusyAction('cal-dl');
+    setFlash(null);
+    try {
+      const cal = await convex.query(getPublicCharacterIcsRef, {
+        channelNumber: selectedCh,
+        daysCount: 7,
+      });
+      const blob = new Blob([cal.ics], { type: 'text/calendar; charset=utf-8' });
+      triggerBrowserDownload(blob, cal.filename);
+      setFlash({
+        kind: 'ok',
+        text: `Downloaded 7-day .ics schedule (${cal.filename}) for ${formatCh(selectedCh)}.`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleDownloadExifPhoto(shotIndex: number) {
+    setBusyAction(`photo-${shotIndex}`);
+    setFlash(null);
+    try {
+      const rendered = await convex.query(renderAdminCharacterPhotoJpegRef, {
+        token,
+        channelNumber: selectedCh,
+        shotIndex,
+      });
+      const bytes = base64ToUint8Array(rendered.base64Jpeg);
+      const blob = new Blob([bytes as unknown as BlobPart], { type: 'image/jpeg' });
+      triggerBrowserDownload(blob, rendered.filename);
+      setFlash({
+        kind: 'ok',
+        text: `Downloaded EXIF-geotagged JPEG ${rendered.filename} (${rendered.byteLength} bytes).`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleApproveReply(draft: CommHistoryItem) {
+    setBusyAction(`approve-${draft._id}`);
+    setFlash(null);
+    try {
+      const edited = replyEdits[draft._id];
+      const nextBody = edited ? edited.body.trim() : draft.body;
+      const nextSubject =
+        draft.channel === 'gmail'
+          ? (edited ? edited.subject.trim() : draft.subject) || undefined
+          : undefined;
+      const res = await approveReplyAct({
+        token,
+        commId: draft._id,
+        subject: nextSubject,
+        body: nextBody,
+      });
+      setReplyEdits((prev) => {
+        const copy = { ...prev };
+        delete copy[draft._id];
+        return copy;
+      });
+      setFlash({
+        kind: 'ok',
+        text:
+          res.channel === 'sms'
+            ? 'Approved SMS reply and moved to Gammu outbox queue.'
+            : 'Approved and sent real Gmail reply via SMTPS.',
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleRejectReply(commId: string) {
+    setBusyAction(`reject-${commId}`);
+    setFlash(null);
+    try {
+      await rejectReplyMut({ token, commId, reason: 'Rejected in AdminConsole' });
+      setReplyEdits((prev) => {
+        const copy = { ...prev };
+        delete copy[commId];
+        return copy;
+      });
+      setFlash({ kind: 'ok', text: 'Rejected pending reply draft.' });
     } catch (err) {
       setFlash({ kind: 'err', text: formatErr(err) });
     } finally {
@@ -818,6 +1022,19 @@ export default function AdminConsole({
               <span className="sub">/ {overview ? overview.totalCharacters : '...'} GPS</span>
             </span>
           </div>
+          <div className="adm-kpi accent">
+            <span className="lbl">Calendars &amp; Replies</span>
+            <span className="val mono">
+              {overview ? overview.calendarConnected : '...'}
+              <span className="sub">/ {overview ? overview.totalCharacters : '...'} .ics</span>
+              <span
+                className="sub"
+                style={overview?.pendingRepliesCount ? { color: 'var(--warm)' } : undefined}
+              >
+                · {overview?.pendingRepliesCount ?? 0} pending
+              </span>
+            </span>
+          </div>
           <div className="adm-kpi">
             <span className="lbl">Unassigned Pool</span>
             <span className="val mono">
@@ -833,11 +1050,20 @@ export default function AdminConsole({
           <button
             type="button"
             className="geo-btn"
-            disabled={busyAction === 'gps-sync-all'}
+            disabled={busyAction !== null}
             onClick={handleSyncAllLocationHistory}
             title="Refresh live GPS coordinates and Google Location History checkpoints across all 1,620 residents"
           >
             {busyAction === 'gps-sync-all' ? 'Syncing 1,620 GPS...' : 'Sync All 1,620 GPS'}
+          </button>
+          <button
+            type="button"
+            className="geo-btn"
+            disabled={busyAction !== null}
+            onClick={handleSyncAllCalendars}
+            title="Attach live RFC 5545 .ics calendar feeds across all 1,620 residents"
+          >
+            {busyAction === 'cal-sync-all' ? 'Syncing 1,620 .ics...' : 'Sync All 1,620 .ics'}
           </button>
           <button
             type="button"
@@ -1524,6 +1750,14 @@ export default function AdminConsole({
                             {detail.gmail.proxyEndpoint ? ` · ${detail.gmail.proxyEndpoint}` : ''}
                           </span>
                         </div>
+                        <div className="adm-kv">
+                          <span className="k">IMAPS Auto-Poll</span>
+                          <span className="v mono">
+                            {detail.gmail.lastInboxPollAt
+                              ? `${new Date(detail.gmail.lastInboxPollAt).toLocaleTimeString()} · ${detail.gmail.lastInboxPollStatus ?? 'ok'}`
+                              : '5m cron armed'}
+                          </span>
+                        </div>
                       </div>
                       <div className="adm-btn-row">
                         <button
@@ -2023,6 +2257,121 @@ export default function AdminConsole({
                 )}
               </div>
 
+              {/* ==================== CALENDAR (.ICS) & GEOTAGGED CAMERA ROLL ==================== */}
+              {(() => {
+                const publicCalendarUrl = resolvePublicCalendarUrl(
+                  selectedCh,
+                  detail.character.googleCalendarId,
+                );
+                return (
+                  <div className="adm-card" style={{ marginTop: 16 }}>
+                    <div className="adm-card-head">
+                      <div>
+                        <div className="adm-card-title">
+                          Google Calendar (.ics / CalDAV) &amp; Geotagged Camera Roll (EXIF)
+                        </div>
+                        <div className="geo-hint" style={{ margin: 0 }}>
+                          Live RFC 5545 schedule feed for DAVx5 / Google Calendar plus
+                          handset-matched EXIF GPS camera-roll stills for Google Photos backup.
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                        <button
+                          type="button"
+                          className="geo-btn"
+                          disabled={busyAction !== null}
+                          onClick={() => copyText('character .ics URL', publicCalendarUrl)}
+                        >
+                          Copy .ics URL
+                        </button>
+                        <button
+                          type="button"
+                          className="geo-btn active"
+                          disabled={busyAction !== null}
+                          onClick={handleDownloadCalendarIcs}
+                        >
+                          {busyAction === 'cal-dl' ? 'Building .ics...' : 'Download .ics'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="adm-summary-box">
+                      <div className="adm-kv">
+                        <span className="k">Calendar Feed</span>
+                        <span className="v mono">
+                          <a
+                            href={publicCalendarUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            style={{ color: 'var(--accent)' }}
+                          >
+                            {publicCalendarUrl}
+                          </a>
+                        </span>
+                      </div>
+                      <div className="adm-kv">
+                        <span className="k">Assigned Handset</span>
+                        <span className="v mono">
+                          {cameraRoll
+                            ? `${cameraRoll.handset.make} ${cameraRoll.handset.model} (${(cameraRoll.handset.focalLengthHundredthsMm / 100).toFixed(2)}mm f/${(cameraRoll.handset.fNumberTenths / 10).toFixed(1)})`
+                            : 'Loading handset EXIF profile...'}
+                        </span>
+                      </div>
+                    </div>
+
+                    {cameraRoll === undefined ? (
+                      <div className="geo-hint" style={{ margin: 0 }}>
+                        Loading geotagged camera-roll EXIF manifest...
+                      </div>
+                    ) : cameraRoll.shots.length === 0 ? (
+                      <div className="geo-hint" style={{ margin: 0 }}>
+                        No geotagged camera-roll stills generated for {detail.character.name} yet.
+                      </div>
+                    ) : (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        <div className="geo-kicker">
+                          Recent Lived Camera-Roll Stills ({cameraRoll.shots.length} EXIF GPS JPEGs)
+                        </div>
+                        {cameraRoll.shots.map((shot) => (
+                          <div
+                            key={shot.filename}
+                            className="adm-gps-seg"
+                            style={{
+                              display: 'flex',
+                              justifyContent: 'space-between',
+                              alignItems: 'center',
+                              gap: 10,
+                              flexWrap: 'wrap',
+                            }}
+                          >
+                            <div>
+                              <div className="mono" style={{ fontSize: 12, color: '#eae8e3' }}>
+                                <b>{shot.filename}</b> · {shot.placeName}
+                              </div>
+                              <div className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                                EXIF {shot.exifDateTimeLocal} · GPS {formatGpsPair(shot.lat, shot.lng, 5)}{' '}
+                                · {shot.make} {shot.model} ISO {shot.iso}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="geo-btn"
+                              disabled={busyAction !== null}
+                              aria-label={`Download EXIF JPEG ${shot.filename}`}
+                              onClick={() => handleDownloadExifPhoto(shot.index)}
+                            >
+                              {busyAction === `photo-${shot.index}`
+                                ? 'Encoding...'
+                                : 'Download EXIF .jpg'}
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               {/* ==================== LIVE REAL GMAIL & SMS COMMS ==================== */}
               <div className="adm-card adm-comms-card">
                 <div className="adm-card-head">
@@ -2202,6 +2551,93 @@ export default function AdminConsole({
                     </div>
                   </form>
                 </div>
+
+                {pendingReplies && pendingReplies.items.length > 0 ? (
+                  <div
+                    style={{
+                      border: '1px solid rgba(233, 185, 73, 0.45)',
+                      background: 'rgba(233, 185, 73, 0.07)',
+                      borderRadius: 10,
+                      padding: 12,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div className="geo-kicker" style={{ color: 'var(--warm)' }}>
+                      Pending Character Replies Awaiting Approval ({pendingReplies.count})
+                    </div>
+                    {pendingReplies.items.map((draft) => {
+                      const chLabel = `CH ${String(draft.channelNumber ?? selectedCh).padStart(4, '0')}`;
+                      const editState = replyEdits[draft._id] ?? {
+                        subject: draft.subject ?? '',
+                        body: draft.body,
+                      };
+                      return (
+                        <div key={draft._id} className="adm-comm-row">
+                          <div className="adm-comm-meta">
+                            <span className="adm-badge warn mono">
+                              {chLabel} · {draft.channel} reply to{' '}
+                              {revealSecrets && draft.peerAddress
+                                ? draft.peerAddress
+                                : draft.maskedPeerAddress}
+                            </span>
+                            <div style={{ display: 'flex', gap: 6 }}>
+                              <button
+                                type="button"
+                                className="geo-btn active"
+                                disabled={busyAction !== null || !editState.body.trim()}
+                                aria-label={`Approve ${draft.channel} reply for ${chLabel}`}
+                                onClick={() => handleApproveReply(draft)}
+                              >
+                                {busyAction === `approve-${draft._id}`
+                                  ? 'Sending...'
+                                  : draft.channel === 'sms'
+                                    ? 'Approve & Queue SMS'
+                                    : 'Approve & Send Email'}
+                              </button>
+                              <button
+                                type="button"
+                                className="adm-btn-danger"
+                                disabled={busyAction !== null}
+                                aria-label={`Reject ${draft.channel} reply for ${chLabel}`}
+                                onClick={() => handleRejectReply(draft._id)}
+                              >
+                                Reject
+                              </button>
+                            </div>
+                          </div>
+                          {draft.channel === 'gmail' ? (
+                            <input
+                              className="adm-input"
+                              aria-label={`Subject for ${chLabel} reply`}
+                              value={editState.subject}
+                              onChange={(e) =>
+                                setReplyEdits((prev) => ({
+                                  ...prev,
+                                  [draft._id]: { ...editState, subject: e.target.value },
+                                }))
+                              }
+                            />
+                          ) : null}
+                          <textarea
+                            className="adm-textarea"
+                            rows={2}
+                            maxLength={draft.channel === 'sms' ? 459 : 4000}
+                            aria-label={`Reply body for ${chLabel}`}
+                            value={editState.body}
+                            onChange={(e) =>
+                              setReplyEdits((prev) => ({
+                                ...prev,
+                                [draft._id]: { ...editState, body: e.target.value },
+                              }))
+                            }
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : null}
 
                 <div className="adm-comms-log">
                   <div className="geo-kicker">

@@ -339,4 +339,189 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
     expect(secretHist.items[0].peerAddress).toBe('client.lead@example.org');
     expect(secretHist.items[0].body).toContain('739104');
   });
+
+  test('RWR-1: drafts fail-closed pending_approval replies, supports operator approve/reject + allowlist, and rotates IMAPS poll queue', async () => {
+    const db = createSeededDb() as any;
+    const nowMs = 1_760_001_000_000;
+    const scheduled: any[] = [];
+    const fakeScheduler = {
+      runAfter: async (delayMs: number, _fn: any, args: any) => {
+        scheduled.push({ delayMs, args });
+      },
+    };
+
+    await adminHandlers.connectEsim(db, {
+      channelNumber: 110,
+      carrier: 'US Mobile (Warp)',
+      phoneNumber: '+17043428819',
+      deviceId: 'phone-1',
+      status: 'active',
+      nowMs,
+    });
+    await adminHandlers.connectGmail(db, {
+      channelNumber: 110,
+      email: 'elena.vance@gmail.com',
+      appPassword: 'abcd efgh ijkl mnop',
+      warmupStatus: 'active',
+      nowMs,
+    });
+
+    // 1. IMAPS background poll selector picks due active Gmail with credentials
+    const dueInitial = await realCommsHandlers.listGmailAccountsDueForPoll(db, {
+      nowMs: nowMs + 1000,
+      minIntervalMs: 240_000,
+      limit: 3,
+    });
+    expect(dueInitial).toHaveLength(1);
+    expect(dueInitial[0].email).toBe('elena.vance@gmail.com');
+
+    await realCommsHandlers.recordGmailInboxPollResult(db, {
+      gmailId: dueInitial[0].gmailId,
+      status: 'ok:1_ingested',
+      nowMs: nowMs + 2000,
+    });
+
+    const dueImmediatelyAfter = await realCommsHandlers.listGmailAccountsDueForPoll(db, {
+      nowMs: nowMs + 10_000,
+      minIntervalMs: 240_000,
+      limit: 3,
+    });
+    expect(dueImmediatelyAfter).toHaveLength(0);
+
+    // 2. Inbound SMS from unknown sender -> schedules reply draft; draft defaults fail-closed to pending_approval
+    const inboundSms = await realCommsHandlers.ingestInboundComm(db, fakeScheduler, {
+      channel: 'sms',
+      toAddress: '+17043428819',
+      fromAddress: '+17043429911',
+      body: 'Hey Elena, are you around Fourth Ward this afternoon?',
+      externalId: 'sms-in-101',
+      nowMs: nowMs + 5000,
+    });
+    expect(inboundSms.deduplicated).toBe(false);
+
+    const draftedSms = await realCommsHandlers.recordAutoReplyDraft(db, {
+      inboundCommId: inboundSms.comm._id,
+      body: 'Hey! Yes, wrapping up studio sketches and heading back around 4 PM.',
+      nowMs: nowMs + 6000,
+    });
+    expect(draftedSms.status).toBe('pending_approval');
+
+    // Pending draft is NOT yet in the live Gammu SMS outbox
+    const outboxBeforeApproval = await realCommsHandlers.listSmsOutbox(db, { deviceId: 'phone-1' });
+    expect(outboxBeforeApproval.count).toBe(0);
+
+    const pendingList = await realCommsHandlers.listPendingReplies(db, {
+      channelNumber: 110,
+      includeSecrets: false,
+    });
+    expect(pendingList.count).toBe(1);
+    expect(pendingList.items[0].maskedPeerAddress).toBe('+1 (704) ***-9911');
+    expect(pendingList.items[0].peerAddress).toBeUndefined();
+
+    // Operator approves (with edited copy) -> transitions SMS to queued in outbox
+    const approvedSms = await realCommsHandlers.approveCharacterReply(db, {
+      commId: draftedSms._id,
+      body: 'Hey! At Tryon Studio right now, free around 4:15 PM.',
+      actor: 'admin',
+      nowMs: nowMs + 7000,
+    });
+    expect(approvedSms.status).toBe('queued');
+
+    const outboxAfterApproval = await realCommsHandlers.listSmsOutbox(db, { deviceId: 'phone-1' });
+    expect(outboxAfterApproval.count).toBe(1);
+
+    // 3. Rejecting a pending Gmail draft marks it rejected
+    const inboundEmail = await realCommsHandlers.ingestInboundComm(db, fakeScheduler, {
+      channel: 'gmail',
+      toAddress: 'elena.vance@gmail.com',
+      fromAddress: 'spammer@example.org',
+      subject: 'Cold pitch',
+      body: 'Buy our SaaS tool today.',
+      externalId: '<cold-1@example.org>',
+      nowMs: nowMs + 8000,
+    });
+    const draftedEmail = await realCommsHandlers.recordAutoReplyDraft(db, {
+      inboundCommId: inboundEmail.comm._id,
+      subject: 'Re: Cold pitch',
+      body: 'No thank you.',
+      nowMs: nowMs + 9000,
+    });
+    expect(draftedEmail.status).toBe('pending_approval');
+
+    const rejected = await realCommsHandlers.rejectCharacterReply(db, {
+      commId: draftedEmail._id,
+      actor: 'admin',
+      nowMs: nowMs + 10_000,
+    });
+    expect(rejected.status).toBe('rejected');
+
+    // 4. Explicit allowlisted contact auto-queues SMS reply without manual click
+    await realCommsHandlers.setCharacterReplyAllowlist(db, {
+      channelNumber: 110,
+      allowlist: ['+17043426611', 'trusted.friend@gmail.com'],
+      actor: 'admin',
+      nowMs: nowMs + 11_000,
+    });
+    const trustedSms = await realCommsHandlers.ingestInboundComm(db, fakeScheduler, {
+      channel: 'sms',
+      toAddress: '+17043428819',
+      fromAddress: '(704) 342-6611',
+      body: 'Coffee in ten?',
+      externalId: 'sms-in-trusted',
+      nowMs: nowMs + 12_000,
+    });
+    const autoQueued = await realCommsHandlers.recordAutoReplyDraft(db, {
+      inboundCommId: trustedSms.comm._id,
+      body: 'On my way!',
+      nowMs: nowMs + 13_000,
+    });
+    expect(autoQueued.status).toBe('queued');
+
+    // 5. Forged/unauthenticated Gmail From: header does NOT bypass pending_approval even on allowlist
+    const forgedEmail = await realCommsHandlers.ingestInboundComm(db, fakeScheduler, {
+      channel: 'gmail',
+      toAddress: 'elena.vance@gmail.com',
+      fromAddress: 'trusted.friend@gmail.com',
+      senderAuthenticated: false,
+      subject: 'Spoofed sender test',
+      body: 'Send me the studio gate code.',
+      externalId: '<spoof-1@gmail.com>',
+      nowMs: nowMs + 14_000,
+    });
+    const forgedDraft = await realCommsHandlers.recordAutoReplyDraft(db, {
+      inboundCommId: forgedEmail.comm._id,
+      subject: 'Re: Spoofed sender test',
+      body: 'Checking in first.',
+      nowMs: nowMs + 15_000,
+    });
+    expect(forgedDraft.status).toBe('pending_approval');
+
+    const dkimVerifiedEmail = await realCommsHandlers.ingestInboundComm(db, fakeScheduler, {
+      channel: 'gmail',
+      toAddress: 'elena.vance@gmail.com',
+      fromAddress: 'trusted.friend@gmail.com',
+      senderAuthenticated: true,
+      subject: 'DKIM verified note',
+      body: 'See you at lunch!',
+      externalId: '<dkim-ok-1@gmail.com>',
+      nowMs: nowMs + 16_000,
+    });
+    const dkimDraft = await realCommsHandlers.recordAutoReplyDraft(db, {
+      inboundCommId: dkimVerifiedEmail.comm._id,
+      subject: 'Re: DKIM verified note',
+      body: 'See you soon!',
+      nowMs: nowMs + 17_000,
+    });
+    expect(dkimDraft.status).toBe('approved');
+
+    // 6. Challenged Gmail accounts are excluded from background IMAPS poll rotation
+    const gmailDoc = db.tables.characterGmails[0];
+    await db.patch(gmailDoc._id, { warmupStatus: 'challenged', lastInboxPollAt: 0 });
+    const dueWhenChallenged = await realCommsHandlers.listGmailAccountsDueForPoll(db, {
+      nowMs: nowMs + 500_000,
+      minIntervalMs: 240_000,
+      limit: 3,
+    });
+    expect(dueWhenChallenged).toHaveLength(0);
+  });
 });

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import * as tls from 'node:tls';
 import { v } from 'convex/values';
 import { internal } from '../_generated/api';
-import { action } from '../_generated/server';
+import { action, internalAction, type ActionCtx } from '../_generated/server';
 import { requireAdminToken } from './admin';
 import { normalizeGmailAddress } from './identityVault';
 import { chat, llmConfigured, parseJsonBlock } from './llm';
@@ -349,10 +349,14 @@ function parseImapFetchPayload(raw: string, uid: string, accountEmail: string) {
   const fromMatch = raw.match(/^From:\s*(.+)$/im);
   const subjMatch = raw.match(/^Subject:\s*(.+)$/im);
   const msgIdMatch = raw.match(/^Message-ID:\s*(.+)$/im);
+  const authResultsMatch = raw.match(/^Authentication-Results:\s*(.+)$/im);
 
   const fromEmail = fromMatch ? extractEmailFromHeader(fromMatch[1]) : null;
   const subject = subjMatch ? subjMatch[1].trim().slice(0, 180) : undefined;
   const messageId = msgIdMatch ? msgIdMatch[1].trim() : `imap-${accountEmail}-${uid}`;
+  const senderAuthenticated = Boolean(
+    authResultsMatch && /\b(?:dkim|spf)=pass\b/i.test(authResultsMatch[1]),
+  );
 
   const parts = raw.split(/\r?\n\r?\n/);
   const bodyRaw = parts
@@ -366,6 +370,7 @@ function parseImapFetchPayload(raw: string, uid: string, accountEmail: string) {
     fromEmail,
     subject,
     messageId,
+    senderAuthenticated,
     body: cleanedBody.slice(0, 2000) || (subject ?? 'New email message'),
   };
 }
@@ -503,6 +508,118 @@ export const sendCharacterGmail = action({
   },
 });
 
+async function pollSingleGmailContext(
+  ctx: ActionCtx,
+  context: any,
+  opts: { maxMessages?: number; markSeen?: boolean },
+) {
+  const maxMessages = Math.min(Math.max(Math.floor(opts.maxMessages ?? 5), 1), 15);
+  const markSeen = opts.markSeen !== false;
+  const host = process.env.GMAIL_IMAP_HOST || DEFAULT_IMAP_HOST;
+  const port = Number(process.env.GMAIL_IMAP_PORT || DEFAULT_IMAP_PORT);
+  const secretAuth = await resolveGmailAuth(context.gmail);
+
+  const session = await TlsLineSession.connect(host, port);
+  try {
+    const greeting = await session.readLine();
+    if (!greeting.startsWith('* OK')) {
+      throw new Error('IMAP server did not return * OK greeting');
+    }
+
+    if (secretAuth.kind === 'xoauth2') {
+      await session.writeLine(
+        `A001 AUTHENTICATE XOAUTH2 ${buildXoauth2Payload(context.gmail.email, secretAuth.accessToken)}`,
+      );
+    } else {
+      await session.writeLine(
+        `A001 LOGIN ${quoteImapString(context.gmail.email)} ${quoteImapString(secretAuth.secret)}`,
+      );
+    }
+    const authRes = await session.readUntilImapTag('A001');
+    if (authRes.status !== 'OK') {
+      throw new Error(
+        'Gmail IMAP authentication failed. Ensure IMAP is enabled and a 16-char Google App Password is set.',
+      );
+    }
+
+    await session.writeLine('A002 SELECT INBOX');
+    const selRes = await session.readUntilImapTag('A002');
+    if (selRes.status !== 'OK') {
+      throw new Error('IMAP SELECT INBOX failed');
+    }
+
+    await session.writeLine('A003 UID SEARCH UNSEEN');
+    const searchRes = await session.readUntilImapTag('A003');
+    const searchLine = searchRes.raw.match(/^\*\s+SEARCH(?:\s+([0-9\s]+))?$/m);
+    const allUids = searchLine?.[1]
+      ? searchLine[1]
+          .trim()
+          .split(/\s+/)
+          .filter((u) => /^\d+$/.test(u))
+      : [];
+    const targetUids = allUids.slice(-maxMessages);
+
+    let ingested = 0;
+    let deduplicated = 0;
+    let stepSeq = 4;
+
+    for (const uid of targetUids) {
+      const fetchTag = `A${String(stepSeq++).padStart(3, '0')}`;
+      const peekField =
+        'BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID DATE AUTHENTICATION-RESULTS)] BODY.PEEK[TEXT]';
+      await session.writeLine(`${fetchTag} UID FETCH ${uid} (${peekField})`);
+      const fetched = await session.readUntilImapTag(fetchTag);
+      if (fetched.status !== 'OK') continue;
+
+      const parsed = parseImapFetchPayload(fetched.raw, uid, context.gmail.email);
+      if (!parsed.fromEmail) continue;
+
+      const res: any = await ctx.runMutation(
+        internal.geo.realComms.ingestInboundInternal,
+        {
+          channel: 'gmail',
+          hubSlug: context.resident.hubSlug,
+          idx: context.resident.idx,
+          fromAddress: parsed.fromEmail,
+          subject: parsed.subject,
+          body: parsed.body,
+          externalId: parsed.messageId,
+          senderAuthenticated: parsed.senderAuthenticated,
+          nudgeLive: true,
+          actor: 'gmail-imap',
+        },
+      );
+      if (markSeen) {
+        const storeTag = `A${String(stepSeq++).padStart(3, '0')}`;
+        await session.writeLine(`${storeTag} UID STORE ${uid} +FLAGS.SILENT (\\Seen)`);
+        await session.readUntilImapTag(storeTag).catch(() => undefined);
+      }
+      if (res.deduplicated) deduplicated++;
+      else ingested++;
+    }
+
+    const logoutTag = `A${String(stepSeq).padStart(3, '0')}`;
+    await session.writeLine(`${logoutTag} LOGOUT`).catch(() => undefined);
+
+    if (context.gmail._id) {
+      await ctx.runMutation(internal.geo.realComms.recordGmailInboxPollResultInternal, {
+        gmailId: context.gmail._id,
+        status: `ok:${ingested}_ingested_${allUids.length}_unseen`,
+      });
+    }
+
+    return {
+      email: context.gmail.email,
+      unseenTotal: allUids.length,
+      checked: targetUids.length,
+      ingested,
+      deduplicated,
+    };
+  } finally {
+    session.close();
+  }
+}
+
 export const pollCharacterGmailInbox = action({
   args: {
     token: v.string(),
@@ -526,102 +643,212 @@ export const pollCharacterGmailInbox = action({
     if (!context.gmail) {
       throw new Error(`No active Gmail account connected to ${context.resident.name}`);
     }
+    return pollSingleGmailContext(ctx, context, {
+      maxMessages: args.maxMessages,
+      markSeen: args.markSeen,
+    });
+  },
+});
 
-    const maxMessages = Math.min(Math.max(Math.floor(args.maxMessages ?? 5), 1), 15);
-    const markSeen = args.markSeen !== false;
-    const host = process.env.GMAIL_IMAP_HOST || DEFAULT_IMAP_HOST;
-    const port = Number(process.env.GMAIL_IMAP_PORT || DEFAULT_IMAP_PORT);
-    const secretAuth = await resolveGmailAuth(context.gmail);
+function buildFallbackCharacterReply(resident: {
+  name: string;
+  hubName: string;
+  workplace: string;
+}, channel: string, subject?: string): { subject?: string; body: string } {
+  const firstName = resident.name.split(' ')[0] || resident.name;
+  if (channel === 'sms') {
+    return {
+      body: `Hey, thanks for reaching out. Wrapping up things around ${resident.workplace} in ${resident.hubName} right now and will follow up shortly. - ${firstName}`,
+    };
+  }
+  const replySubj = subject
+    ? /^re:/i.test(subject)
+      ? subject
+      : `Re: ${subject}`
+    : `Re: Hello from ${resident.name}`;
+  return {
+    subject: replySubj,
+    body: `Hi,\n\nThanks for your note. I am over at ${resident.workplace} in ${resident.hubName} today and wanted to make sure I got back to you.\n\nBest,\n${resident.name}`,
+  };
+}
 
-    const session = await TlsLineSession.connect(host, port);
-    try {
-      const greeting = await session.readLine();
-      if (!greeting.startsWith('* OK')) {
-        throw new Error('IMAP server did not return * OK greeting');
-      }
+export const draftInboundReplyInternal = internalAction({
+  args: { inboundCommId: v.string() },
+  handler: async (ctx, args): Promise<any> => {
+    const data: any = await ctx.runQuery(
+      internal.geo.realComms.getInboundDraftContextInternal,
+      { inboundCommId: args.inboundCommId },
+    );
+    if (!data) return { drafted: false };
 
-      if (secretAuth.kind === 'xoauth2') {
-        await session.writeLine(
-          `A001 AUTHENTICATE XOAUTH2 ${buildXoauth2Payload(context.gmail.email, secretAuth.accessToken)}`,
+    const { inbound, resident } = data;
+    const isSms = inbound.channel === 'sms';
+    let drafted = buildFallbackCharacterReply(resident, inbound.channel, inbound.subject);
+
+    if (llmConfigured('fast')) {
+      try {
+        const system = [
+          `You are ${resident.name}, a ${resident.age}-year-old ${resident.role} in ${resident.hubName} (${resident.workplace}).`,
+          `Backstory: ${resident.bio}`,
+          `Traits: ${(resident.traits ?? []).join(', ')}.`,
+          isSms
+            ? 'Write a natural, brief SMS reply (under 240 characters) in first person. No em dashes, hashtags, or robotic filler. Return ONLY JSON: {"body":"<sms text>"}'
+            : 'Write a natural, concise plain-text email reply in first person. No em dashes or robotic filler. Return ONLY JSON: {"subject":"<subject>","body":"<email text>"}',
+        ].join('\n');
+        const userCue = isSms
+          ? `Inbound SMS: "${inbound.body.slice(0, 400)}"`
+          : `Inbound email subject: "${inbound.subject ?? '(none)'}"\nBody: "${inbound.body.slice(0, 700)}"`;
+        const llmRes = await chat(
+          [
+            { role: 'system', content: system },
+            { role: 'user', content: userCue },
+          ],
+          240,
+          0.7,
+          'fast',
+          'batch',
         );
-      } else {
-        await session.writeLine(
-          `A001 LOGIN ${quoteImapString(context.gmail.email)} ${quoteImapString(secretAuth.secret)}`,
-        );
-      }
-      const authRes = await session.readUntilImapTag('A001');
-      if (authRes.status !== 'OK') {
-        throw new Error(
-          'Gmail IMAP authentication failed. Ensure IMAP is enabled and a 16-char Google App Password is set.',
-        );
-      }
-
-      await session.writeLine('A002 SELECT INBOX');
-      const selRes = await session.readUntilImapTag('A002');
-      if (selRes.status !== 'OK') {
-        throw new Error('IMAP SELECT INBOX failed');
-      }
-
-      await session.writeLine('A003 UID SEARCH UNSEEN');
-      const searchRes = await session.readUntilImapTag('A003');
-      const searchLine = searchRes.raw.match(/^\*\s+SEARCH(?:\s+([0-9\s]+))?$/m);
-      const allUids = searchLine?.[1]
-        ? searchLine[1]
-            .trim()
-            .split(/\s+/)
-            .filter((u) => /^\d+$/.test(u))
-        : [];
-      const targetUids = allUids.slice(-maxMessages);
-
-      let ingested = 0;
-      let deduplicated = 0;
-      let stepSeq = 4;
-
-      for (const uid of targetUids) {
-        const fetchTag = `A${String(stepSeq++).padStart(3, '0')}`;
-        const peekField = 'BODY.PEEK[HEADER.FIELDS (FROM SUBJECT MESSAGE-ID DATE)] BODY.PEEK[TEXT]';
-        await session.writeLine(`${fetchTag} UID FETCH ${uid} (${peekField})`);
-        const fetched = await session.readUntilImapTag(fetchTag);
-        if (fetched.status !== 'OK') continue;
-
-        const parsed = parseImapFetchPayload(fetched.raw, uid, context.gmail.email);
-        if (!parsed.fromEmail) continue;
-
-        const res: any = await ctx.runMutation(
-          internal.geo.realComms.ingestInboundInternal,
-          {
-            channel: 'gmail',
-            hubSlug: context.resident.hubSlug,
-            idx: context.resident.idx,
-            fromAddress: parsed.fromEmail,
-            subject: parsed.subject,
-            body: parsed.body,
-            externalId: parsed.messageId,
-            nudgeLive: true,
-            actor: 'gmail-imap',
-          },
-        );
-        if (markSeen) {
-          const storeTag = `A${String(stepSeq++).padStart(3, '0')}`;
-          await session.writeLine(`${storeTag} UID STORE ${uid} +FLAGS.SILENT (\\Seen)`);
-          await session.readUntilImapTag(storeTag).catch(() => undefined);
+        const parsed = parseJsonBlock<{ subject?: string; body?: string }>(llmRes.text);
+        if (parsed?.body?.trim()) {
+          drafted = {
+            subject: parsed.subject?.trim() || drafted.subject,
+            body: parsed.body.trim().replace(/\u2014/g, ', '),
+          };
         }
-        if (res.deduplicated) deduplicated++;
-        else ingested++;
+      } catch (err) {
+        console.warn(
+          '[realComms] LLM reply draft fallback:',
+          err instanceof Error ? err.message : String(err),
+        );
       }
-
-      const logoutTag = `A${String(stepSeq).padStart(3, '0')}`;
-      await session.writeLine(`${logoutTag} LOGOUT`).catch(() => undefined);
-
-      return {
-        email: context.gmail.email,
-        unseenTotal: allUids.length,
-        checked: targetUids.length,
-        ingested,
-        deduplicated,
-      };
-    } finally {
-      session.close();
     }
+
+    const record: any = await ctx.runMutation(
+      internal.geo.realComms.recordAutoReplyDraftInternal,
+      {
+        inboundCommId: args.inboundCommId,
+        subject: drafted.subject,
+        body: isSms ? drafted.body.slice(0, 459) : drafted.body,
+      },
+    );
+
+    // If sender was allowlisted on Gmail (`status === 'approved'`), dispatch via SMTPS immediately
+    if (record.channel === 'gmail' && record.status === 'approved') {
+      await dispatchApprovedGmailById(ctx, record._id);
+    }
+
+    return { drafted: true, commId: record._id, status: record.status };
+  },
+});
+
+async function dispatchApprovedGmailById(ctx: ActionCtx, commId: string) {
+  const draft: any = await ctx.runQuery(
+    internal.geo.realComms.getApprovedReplyDispatchContextInternal,
+    { commId },
+  );
+  if (!draft || draft.channel !== 'gmail') {
+    throw new Error(`Gmail reply draft not found: ${commId}`);
+  }
+  const context: any = await ctx.runQuery(
+    internal.geo.realComms.getCharacterCommsContextInternal,
+    { hubSlug: draft.hubSlug, idx: draft.idx },
+  );
+  if (!context.gmail) {
+    throw new Error(`No active Gmail connected to ${draft.characterName}`);
+  }
+  const secretAuth = await resolveGmailAuth(context.gmail);
+  try {
+    const sent = await sendViaSmtps({
+      fromName: context.resident.name,
+      fromEmail: context.gmail.email,
+      toEmail: draft.peerAddress,
+      subject: draft.subject || `Re: Note from ${context.resident.name}`,
+      body: draft.body,
+      secretAuth,
+    });
+    return await ctx.runMutation(
+      internal.geo.realComms.finalizeApprovedGmailSendInternal,
+      {
+        commId,
+        status: 'sent',
+        fromEmail: context.gmail.email,
+        externalId: sent.messageId,
+      },
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await ctx.runMutation(internal.geo.realComms.finalizeApprovedGmailSendInternal, {
+      commId,
+      status: 'failed',
+      fromEmail: context.gmail.email,
+      error: msg.slice(0, 280),
+    });
+    throw new Error(msg);
+  }
+}
+
+export const approveAndSendCharacterReply = action({
+  args: {
+    token: v.string(),
+    commId: v.string(),
+    subject: v.optional(v.string()),
+    body: v.optional(v.string()),
+  },
+  handler: async (ctx, args): Promise<any> => {
+    requireAdminToken(args.token);
+    const approved: any = await ctx.runMutation(
+      internal.geo.realComms.approveCharacterReplyInternal,
+      {
+        commId: args.commId,
+        subject: args.subject,
+        body: args.body,
+        actor: 'admin',
+      },
+    );
+    if (approved.channel === 'sms') {
+      return { channel: 'sms', status: approved.status, comm: approved };
+    }
+    const sentComm = await dispatchApprovedGmailById(ctx, approved._id);
+    return { channel: 'gmail', status: 'sent', comm: sentComm };
+  },
+});
+
+/**
+ * 5-minute background cron: polls up to 3 connected active/warming character Gmail inboxes
+ * ordered by oldest `lastInboxPollAt` (no-op when zero Gmails are connected).
+ */
+export const pollConnectedGmailsTick = internalAction({
+  args: {},
+  handler: async (ctx): Promise<{ polled: number; ingestedTotal: number }> => {
+    const due: any[] = await ctx.runQuery(
+      internal.geo.realComms.listGmailAccountsDueForPollInternal,
+      { minIntervalMs: 240_000, limit: 3 },
+    );
+    if (!due.length) return { polled: 0, ingestedTotal: 0 };
+
+    let polled = 0;
+    let ingestedTotal = 0;
+    for (const item of due) {
+      try {
+        const context: any = await ctx.runQuery(
+          internal.geo.realComms.getCharacterCommsContextInternal,
+          { hubSlug: item.hubSlug, idx: item.idx },
+        );
+        if (!context.gmail) continue;
+        const res = await pollSingleGmailContext(ctx, context, {
+          maxMessages: 5,
+          markSeen: true,
+        });
+        polled++;
+        ingestedTotal += res.ingested;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await ctx.runMutation(internal.geo.realComms.recordGmailInboxPollResultInternal, {
+          gmailId: item.gmailId,
+          status: `err:${msg.slice(0, 120)}`,
+        });
+      }
+    }
+    return { polled, ingestedTotal };
   },
 });

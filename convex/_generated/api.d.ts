@@ -20,6 +20,7 @@ import type * as engine_abstractGame from "../engine/abstractGame.js";
 import type * as engine_queries from "../engine/queries.js";
 import type * as geo_admin from "../geo/admin.js";
 import type * as geo_arc from "../geo/arc.js";
+import type * as geo_calendarAndPhotos from "../geo/calendarAndPhotos.js";
 import type * as geo_chat from "../geo/chat.js";
 import type * as geo_director from "../geo/director.js";
 import type * as geo_eventsLedger from "../geo/eventsLedger.js";
@@ -67,6 +68,7 @@ declare const fullApi: ApiFromModules<{
   "engine/queries": typeof engine_queries;
   "geo/admin": typeof geo_admin;
   "geo/arc": typeof geo_arc;
+  "geo/calendarAndPhotos": typeof geo_calendarAndPhotos;
   "geo/chat": typeof geo_chat;
   "geo/director": typeof geo_director;
   "geo/eventsLedger": typeof geo_eventsLedger;

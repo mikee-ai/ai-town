@@ -419,6 +419,40 @@ export function createAitownServer(options = {}) {
         return;
       }
 
+      const calMatch = url.pathname.match(/^\/calendar\/(?:ch)?(\d{1,4})\.ics$/i);
+      if (calMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+        const ch = Number(calMatch[1]);
+        if (ch < 1 || ch > 1620) {
+          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Invalid channel number');
+          return;
+        }
+        const days = url.searchParams.get('days');
+        const qs = days ? `?ch=${ch}&days=${encodeURIComponent(days)}` : `?ch=${ch}`;
+        try {
+          const upstreamRes = await fetch(`${convexHttpUrl}/calendar-ics${qs}`, {
+            method: req.method ?? 'GET',
+            signal: AbortSignal.timeout(10_000),
+          });
+          const outBuf = Buffer.from(await upstreamRes.arrayBuffer());
+          res.writeHead(upstreamRes.status, {
+            'Content-Type':
+              upstreamRes.headers.get('content-type') ?? 'text/calendar; charset=utf-8',
+            'Content-Disposition':
+              upstreamRes.headers.get('content-disposition') ??
+              `inline; filename="aitown-ch${String(ch).padStart(4, '0')}.ics"`,
+            'Cache-Control': 'public, max-age=300',
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Length': outBuf.length,
+          });
+          res.end(req.method === 'HEAD' ? undefined : outBuf);
+        } catch {
+          res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.end('Calendar backend unavailable');
+        }
+        return;
+      }
+
       const proto = req.headers['x-forwarded-proto'] || 'http';
       const host = req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1';
       const origin = `${proto}://${host}`;

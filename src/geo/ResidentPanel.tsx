@@ -2,6 +2,7 @@ import { useAction, useQuery } from 'convex/react';
 import { useState } from 'react';
 import { api } from '../../convex/_generated/api';
 import { dayOf, formatTownTime, minuteOfDay, statusAt } from '../../convex/geo/geometry';
+import { resolvePublicCalendarUrl } from '../../convex/geo/calendarAndPhotosLogic';
 import {
   buildCharacterDayLocationHistory,
   computeLiveGpsFix,
@@ -223,6 +224,23 @@ export default function ResidentPanel({
             </span>
             <span className="geo-kind" style={{ color: 'var(--accent)' }}>
               {resident.locationHistoryAttached ? 'Google Location History attached' : 'Live GPS active'}
+            </span>
+          </span>
+        </div>
+        <div className="geo-link-row">
+          <span className="geo-kind">calendar</span>
+          <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            <a
+              href={resolvePublicCalendarUrl(ch, resident.googleCalendarId)}
+              target="_blank"
+              rel="noreferrer"
+              className="mono"
+              title="Subscribe to live RFC 5545 .ics schedule in Google Calendar, Apple Calendar, or DAVx5"
+            >
+              ch{String(ch).padStart(4, '0')}.ics
+            </a>
+            <span style={{ fontSize: 11, color: 'var(--muted)' }}>
+              live RFC 5545 schedule feed
             </span>
           </span>
         </div>

@@ -260,6 +260,8 @@ export interface GmailView {
   deviceId: string | undefined;
   lastVerifiedAt: number | undefined;
   verificationState: string | undefined;
+  lastInboxPollAt: number | undefined;
+  lastInboxPollStatus: string | undefined;
   notes: string | undefined;
   updatedAt: number;
   password?: string;
@@ -294,6 +296,8 @@ export function formatGmailView(doc: any, includeSecrets = false): GmailView | n
     deviceId: doc.deviceId as string | undefined,
     lastVerifiedAt: doc.lastVerifiedAt as number | undefined,
     verificationState: doc.verificationState as string | undefined,
+    lastInboxPollAt: doc.lastInboxPollAt as number | undefined,
+    lastInboxPollStatus: doc.lastInboxPollStatus as string | undefined,
     notes: doc.notes as string | undefined,
     updatedAt: doc.updatedAt as number,
   };
@@ -441,10 +445,14 @@ function computeGmailVerificationState(doc: {
 
 export const adminHandlers = {
   async overview(db: DatabaseReader, nowMs: number = Date.now()) {
-    const [hubs, esims, gmails] = await Promise.all([
+    const [hubs, esims, gmails, pendingReplies] = await Promise.all([
       db.query('hubs').collect(),
       db.query('characterEsims').collect(),
       db.query('characterGmails').collect(),
+      db
+        .query('characterComms')
+        .withIndex('statusTime', (q) => q.eq('status', 'pending_approval'))
+        .collect(),
     ]);
 
     const sortedHubs = [...hubs].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
@@ -506,6 +514,7 @@ export const adminHandlers = {
         if (hGmails.has(k)) hFull++;
       }
       const hLocHist = h.locationHistoryCount ?? 0;
+      const hCal = h.calendarCount ?? 0;
       return {
         slug: h.slug,
         name: h.name,
@@ -516,6 +525,7 @@ export const adminHandlers = {
         gmailConnected: hGmails.size,
         fullyConnected: hFull,
         locationHistoryConnected: hLocHist,
+        calendarConnected: hCal,
       };
     });
 
@@ -523,6 +533,7 @@ export const adminHandlers = {
       (sum, h) => sum + h.locationHistoryConnected,
       0,
     );
+    const calendarConnected = byHub.reduce((sum, h) => sum + h.calendarConnected, 0);
 
     return {
       totalCharacters,
@@ -530,6 +541,8 @@ export const adminHandlers = {
       gmailConnected: gmailSet.size,
       fullyConnected,
       locationHistoryConnected,
+      calendarConnected,
+      pendingRepliesCount: pendingReplies.length,
       esimPoolUnassigned,
       gmailPoolUnassigned,
       challengedGmails,

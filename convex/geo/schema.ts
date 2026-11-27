@@ -64,6 +64,7 @@ export const geoTables = {
     legs: v.array(geoLeg),
     agentCount: v.number(),
     locationHistoryCount: v.optional(v.number()),
+    calendarCount: v.optional(v.number()),
     /** Total metres of the canonical walking loop. */
     loopMeters: v.number(),
   }).index('slug', ['slug']),
@@ -495,6 +496,8 @@ export const geoTables = {
     deviceId: v.optional(v.string()),
     lastVerifiedAt: v.optional(v.number()),
     verificationState: v.optional(v.string()),
+    lastInboxPollAt: v.optional(v.number()),
+    lastInboxPollStatus: v.optional(v.string()),
     notes: v.optional(v.string()),
     createdAt: v.number(),
     updatedAt: v.number(),
@@ -536,10 +539,15 @@ export const geoTables = {
     peerAddress: v.string(),
     subject: v.optional(v.string()),
     body: v.string(),
-    status: v.string(), // 'queued' | 'sending' | 'sent' | 'received' | 'failed'
+    status: v.string(), // 'pending_approval' | 'approved' | 'rejected' | 'queued' | 'sending' | 'sent' | 'received' | 'failed'
     deviceId: v.optional(v.string()),
     fromAddress: v.optional(v.string()),
     externalId: v.optional(v.string()),
+    senderAuthenticated: v.optional(v.boolean()),
+    replyToCommId: v.optional(v.string()),
+    autoDrafted: v.optional(v.boolean()),
+    approvedBy: v.optional(v.string()),
+    approvedAt: v.optional(v.number()),
     error: v.optional(v.string()),
     createdAt: v.number(),
     updatedAt: v.number(),
@@ -548,7 +556,25 @@ export const geoTables = {
     .index('channelNum', ['channelNumber', 'createdAt'])
     .index('outbox', ['channel', 'status', 'createdAt'])
     .index('outboxDevice', ['channel', 'status', 'deviceId', 'createdAt'])
+    .index('statusTime', ['status', 'createdAt'])
+    .index('replyTo', ['replyToCommId'])
     .index('externalId', ['externalId']),
+
+  /**
+   * Admin-only per-character outbound reply allowlist (`US-007` fail-closed policy).
+   * Inbound messages default to `pending_approval` unless the normalized sender address
+   * matches an entry in this allowlist.
+   */
+  characterReplyPolicies: defineTable({
+    hubSlug: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    allowlist: v.array(v.string()),
+    updatedAt: v.number(),
+    updatedBy: v.string(),
+  })
+    .index('character', ['hubSlug', 'idx'])
+    .index('channel', ['channelNumber']),
 
   /**
    * Real-GPS Google Location History (Google Maps Timeline) checkpoints per character.

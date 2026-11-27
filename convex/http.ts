@@ -40,4 +40,39 @@ http.route({
   }),
 });
 
+http.route({
+  path: '/calendar-ics',
+  method: 'GET',
+  handler: httpAction(async (ctx, request) => {
+    try {
+      const url = new URL(request.url);
+      const ch = Number(url.searchParams.get('ch') ?? '1');
+      const days = Number(url.searchParams.get('days') ?? '7');
+      if (!Number.isFinite(ch) || ch < 1 || ch > 1620) {
+        return new Response('Invalid channel number', { status: 400 });
+      }
+      const res = await ctx.runQuery(api.geo.calendarAndPhotos.getPublicCharacterIcs, {
+        channelNumber: Math.floor(ch),
+        daysCount: Number.isFinite(days) ? Math.floor(days) : 7,
+      });
+      return new Response(res.ics, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/calendar; charset=utf-8',
+          'Content-Disposition': `inline; filename="${res.filename}"`,
+          'Cache-Control': 'public, max-age=300',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/not found/i.test(msg)) {
+        return new Response('Calendar feed not found', { status: 404 });
+      }
+      console.error('[calendar-ics] unexpected error:', msg);
+      return new Response('Internal calendar error', { status: 500 });
+    }
+  }),
+});
+
 export default http;

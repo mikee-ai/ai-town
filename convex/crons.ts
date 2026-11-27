@@ -68,6 +68,14 @@ crons.interval(
   {},
 );
 
+// Real Gmail IMAPS Inbox Poller: rotate up to 3 connected active/warming Gmails every 5 min (no-op when 0 connected).
+crons.interval(
+  'poll connected character gmails',
+  { minutes: 5 },
+  internal.geo.realCommsNode.pollConnectedGmailsTick,
+  {},
+);
+
 export default crons;
 
 const TablesToVacuum: TableNames[] = [

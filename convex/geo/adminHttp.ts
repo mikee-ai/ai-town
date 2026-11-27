@@ -1,6 +1,8 @@
 import type { HttpRouter } from 'convex/server';
 import { api } from '../_generated/api';
 import { httpAction } from '../_generated/server';
+import { requireAdminToken } from './admin';
+import { base64ToUint8Array } from './calendarAndPhotosLogic';
 
 /**
  * Authenticated HTTP REST API (`/admin-api/*`) for connecting AI Town characters
@@ -129,6 +131,25 @@ function withAdminAuth(
       const url = new URL(request.url);
       const result = await fn(ctx, request, auth.token, url);
       return jsonAdminResponse(200, result);
+    } catch (err) {
+      const mapped = classifyAdminHttpError(err);
+      return jsonAdminResponse(mapped.status, { ok: false, error: mapped.error });
+    }
+  });
+}
+
+function withAdminRawHttp(
+  fn: (ctx: any, request: Request, token: string, url: URL) => Promise<Response>,
+) {
+  return httpAction(async (ctx, request) => {
+    const auth = extractAdminTokenFromRequest(request);
+    if (!auth.ok) {
+      return jsonAdminResponse(auth.status, { ok: false, error: auth.error });
+    }
+    try {
+      requireAdminToken(auth.token);
+      const url = new URL(request.url);
+      return await fn(ctx, request, auth.token, url);
     } catch (err) {
       const mapped = classifyAdminHttpError(err);
       return jsonAdminResponse(mapped.status, { ok: false, error: mapped.error });
@@ -455,8 +476,75 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
       const body = await parseJsonBody(req);
       return ctx.runAction(api.geo.realCommsNode.pollCharacterGmailInbox, {
         token,
+        channelNumber:
+          typeof body.channelNumber === 'number' ? body.channelNumber : loc.channelNumber,
+        hubSlug: typeof body.hubSlug === 'string' ? body.hubSlug : loc.hubSlug,
+        idx: typeof body.idx === 'number' ? body.idx : loc.idx,
+        maxMessages: body.maxMessages !== undefined ? Number(body.maxMessages) : undefined,
+        markSeen: typeof body.markSeen === 'boolean' ? body.markSeen : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/pending-replies',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const limitRaw = url.searchParams.get('limit');
+      const secretsParam = url.searchParams.get('secrets') ?? url.searchParams.get('includeSecrets');
+      return ctx.runQuery(api.geo.realComms.listPendingReplies, {
+        token,
         ...loc,
-        ...(body as any),
+        limit: limitRaw ? Number(limitRaw) : undefined,
+        includeSecrets: secretsParam === '1' || secretsParam === 'true',
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/approve-reply',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runAction(api.geo.realCommsNode.approveAndSendCharacterReply, {
+        token,
+        commId: String(body.commId ?? ''),
+        subject: typeof body.subject === 'string' ? body.subject : undefined,
+        body: typeof body.body === 'string' ? body.body : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/reject-reply',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.realComms.rejectCharacterReply, {
+        token,
+        commId: String(body.commId ?? ''),
+        reason: typeof body.reason === 'string' ? body.reason : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/reply-allowlist',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const body = await parseJsonBody(req);
+      const allowlist = Array.isArray(body.allowlist)
+        ? body.allowlist.map((v: unknown) => String(v))
+        : [];
+      return ctx.runMutation(api.geo.realComms.setCharacterReplyAllowlist, {
+        token,
+        channelNumber:
+          typeof body.channelNumber === 'number' ? body.channelNumber : loc.channelNumber,
+        hubSlug: typeof body.hubSlug === 'string' ? body.hubSlug : loc.hubSlug,
+        idx: typeof body.idx === 'number' ? body.idx : loc.idx,
+        allowlist,
       });
     }),
   });
@@ -480,38 +568,28 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
   http.route({
     path: '/admin-api/location-history/export',
     method: 'GET',
-    handler: httpAction(async (ctx, request) => {
-      const auth = extractAdminTokenFromRequest(request);
-      if (!auth.ok) {
-        return jsonAdminResponse(auth.status, { ok: false, error: auth.error });
-      }
-      try {
-        const url = new URL(request.url);
-        const loc = parseLocatorFromUrl(url);
-        const daysRaw = url.searchParams.get('days') ?? url.searchParams.get('daysCount');
-        const format = url.searchParams.get('format') ?? 'timeline';
-        const exported = await ctx.runQuery(
-          api.geo.locationHistory.exportCharacterLocationHistory,
-          {
-            token: auth.token,
-            ...loc,
-            daysCount: daysRaw ? Number(daysRaw) : undefined,
-            format,
-          },
-        );
-        return new Response(exported.body, {
-          status: 200,
-          headers: {
-            'Content-Type': exported.contentType,
-            'Content-Disposition': `attachment; filename="${exported.filename}"`,
-            'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff',
-          },
-        });
-      } catch (err) {
-        const mapped = classifyAdminHttpError(err);
-        return jsonAdminResponse(mapped.status, { ok: false, error: mapped.error });
-      }
+    handler: withAdminRawHttp(async (ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const daysRaw = url.searchParams.get('days') ?? url.searchParams.get('daysCount');
+      const format = url.searchParams.get('format') ?? 'timeline';
+      const exported = await ctx.runQuery(
+        api.geo.locationHistory.exportCharacterLocationHistory,
+        {
+          token,
+          ...loc,
+          daysCount: daysRaw ? Number(daysRaw) : undefined,
+          format,
+        },
+      );
+      return new Response(exported.body, {
+        status: 200,
+        headers: {
+          'Content-Type': exported.contentType,
+          'Content-Disposition': `attachment; filename="${exported.filename}"`,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
     }),
   });
 
@@ -578,6 +656,90 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
       return ctx.runAction(api.geo.locationHistory.attachAllLocationHistory, {
         token,
         seedCheckpoints: body.seedCheckpoints !== false,
+      });
+    }),
+  });
+
+  /* ==================== CALENDAR (.ICS) & GEOTAGGED CAMERA-ROLL ROUTES ==================== */
+
+  http.route({
+    path: '/admin-api/calendar/ics',
+    method: 'GET',
+    handler: withAdminRawHttp(async (ctx, _req, _token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const daysRaw = url.searchParams.get('days');
+      const res = await ctx.runQuery(api.geo.calendarAndPhotos.getPublicCharacterIcs, {
+        ...loc,
+        daysCount: daysRaw ? Number(daysRaw) : 7,
+      });
+      return new Response(res.ics, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/calendar; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${res.filename}"`,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/calendar/attach-all',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      if (typeof body.hubSlug === 'string' && body.hubSlug.trim()) {
+        return ctx.runMutation(api.geo.calendarAndPhotos.attachHubCalendars, {
+          token,
+          hubSlug: body.hubSlug.trim(),
+          overwrite: Boolean(body.overwrite),
+        });
+      }
+      return ctx.runAction(api.geo.calendarAndPhotos.attachAllCalendars, {
+        token,
+        overwrite: Boolean(body.overwrite),
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/photos/manifest',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const countRaw = url.searchParams.get('count');
+      return ctx.runQuery(api.geo.calendarAndPhotos.getAdminCharacterCameraRoll, {
+        token,
+        ...loc,
+        count: countRaw ? Number(countRaw) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/photos/jpeg',
+    method: 'GET',
+    handler: withAdminRawHttp(async (ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const shotIdxRaw = url.searchParams.get('index') ?? url.searchParams.get('shotIndex');
+      const rendered = await ctx.runQuery(
+        api.geo.calendarAndPhotos.renderAdminCharacterPhotoJpeg,
+        {
+          token,
+          ...loc,
+          shotIndex: shotIdxRaw ? Number(shotIdxRaw) : 0,
+        },
+      );
+      const bytes = base64ToUint8Array(rendered.base64Jpeg);
+      return new Response(bytes as unknown as BodyInit, {
+        status: 200,
+        headers: {
+          'Content-Type': 'image/jpeg',
+          'Content-Disposition': `attachment; filename="${rendered.filename}"`,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        },
       });
     }),
   });
