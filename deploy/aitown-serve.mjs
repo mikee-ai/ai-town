@@ -1,0 +1,527 @@
+#!/usr/bin/env node
+/**
+ * Static file server + `/admin-api/*` reverse proxy for the built AI Town frontend.
+ * Serves `dist/` with SPA fallback, dynamic OG cards, `/admin` no-store SPA entry,
+ * and authenticated `/admin-api/*` forwarding to the local Convex HTTP actions server.
+ */
+import { createServer } from 'node:http';
+import { realpathSync } from 'node:fs';
+import { readFile, stat } from 'node:fs/promises';
+import { extname, join, normalize, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { brotliCompress, gzip } from 'node:zlib';
+import { promisify } from 'node:util';
+
+const brotliAsync = promisify(brotliCompress);
+const gzipAsync = promisify(gzip);
+
+const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg']);
+const META_TTL_MS = 60_000;
+const MAX_ADMIN_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
+
+let Resvg = null;
+try {
+  ({ Resvg } = await import('@resvg/resvg-js'));
+} catch {
+  console.warn('[og] @resvg/resvg-js not installed; PNG cards disabled');
+}
+
+const MIME = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.map': 'application/json; charset=utf-8',
+  '.mp3': 'audio/mpeg',
+  '.wasm': 'application/wasm',
+};
+
+function escHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function parseChannelFromUrl(url) {
+  if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) {
+    return null;
+  }
+  const qCh = Number(url.searchParams.get('ch'));
+  if (Number.isFinite(qCh) && qCh >= 1 && qCh <= 1620) return Math.floor(qCh);
+  const m = url.pathname.match(/^\/(?:ch|channel)\/(\d+)(?:\/)?$/i);
+  if (m) {
+    const pCh = Number(m[1]);
+    if (Number.isFinite(pCh) && pCh >= 1 && pCh <= 1620) return Math.floor(pCh);
+  }
+  return null;
+}
+
+function buildMetaTags(ch, meta, origin) {
+  const chPad = String(ch).padStart(4, '0');
+  const title = meta
+    ? `${meta.name} (CH ${chPad}) — ${meta.activity} in ${meta.townName} | AI Town TV`
+    : `CH ${chPad} Live | AI Town TV · Carolinas`;
+  const desc = meta
+    ? `${meta.name} (${meta.age}, ${meta.role}) is currently ${meta.activity} at ${meta.location} in ${meta.townName}${meta.weather ? ` (${meta.weather})` : ''}. Watch live on AI Town TV.`
+    : `Watch Channel ${chPad} live on AI Town TV · Carolinas — 1,620 autonomous AI residents.`;
+  const pageUrl = `${origin}/?ch=${ch}`;
+  const ogImage = `${origin}/og-card/${ch}.png?v=${Math.floor(Date.now() / 300000)}`;
+
+  return [
+    `<title>${escHtml(title)}</title>`,
+    `<meta name="description" content="${escHtml(desc)}" />`,
+    `<meta property="og:type" content="profile" />`,
+    `<meta property="og:site_name" content="AI Town TV · Carolinas" />`,
+    `<meta property="og:title" content="${escHtml(title)}" />`,
+    `<meta property="og:description" content="${escHtml(desc)}" />`,
+    `<meta property="og:url" content="${escHtml(pageUrl)}" />`,
+    `<meta property="og:image" content="${escHtml(ogImage)}" />`,
+    `<meta property="og:image:width" content="1200" />`,
+    `<meta property="og:image:height" content="630" />`,
+    `<meta property="og:image:alt" content="${escHtml(title)}" />`,
+    `<meta name="twitter:card" content="summary_large_image" />`,
+    `<meta name="twitter:title" content="${escHtml(title)}" />`,
+    `<meta name="twitter:description" content="${escHtml(desc)}" />`,
+    `<meta name="twitter:image" content="${escHtml(ogImage)}" />`,
+  ].join('\n    ');
+}
+
+function renderOgCardSvg(ch, meta, origin, faceHref) {
+  const chPad = String(ch).padStart(4, '0');
+  const accent = meta?.color || '#d8ff3e';
+  const name = escHtml(meta?.name || `Channel ${chPad}`);
+  const role = escHtml(meta ? `${meta.role} · Age ${meta.age}` : 'Carolinas Resident');
+  const archetype = escHtml((meta?.archetype || 'live').replace(/_/g, ' ').toUpperCase());
+  const activity = escHtml(meta?.activity || 'Live on AI Town TV');
+  const location = escHtml(meta ? `${meta.location} · ${meta.townName}` : 'Carolinas Network');
+  const weather = escHtml(meta?.weather || '');
+  const traits = (meta?.traits ?? []).slice(0, 4);
+  const faceUrl = escHtml(faceHref || `${origin}/faces/${ch}.jpg`);
+  const initials = escHtml(
+    (meta?.name || `CH${ch}`)
+      .split(/\s+/)
+      .map((w) => w[0])
+      .join('')
+      .slice(0, 2)
+      .toUpperCase(),
+  );
+
+  const traitPills = traits
+    .map((t, i) => {
+      const x = 420 + i * 175;
+      return `<g transform="translate(${x}, 470)">
+        <rect width="160" height="38" rx="19" fill="#171d2b" stroke="${accent}" stroke-opacity="0.45" stroke-width="1.5"/>
+        <text x="80" y="24" text-anchor="middle" fill="#e6edf7" font-family="system-ui, -apple-system, sans-serif" font-size="16" font-weight="600">${escHtml(t)}</text>
+      </g>`;
+    })
+    .join('');
+
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090c12"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <clipPath id="avatarClip">
+      <rect x="72" y="135" width="290" height="360" rx="24"/>
+    </clipPath>
+  </defs>
+  <rect width="1200" height="630" fill="url(#bg)"/>
+  <rect x="28" y="28" width="1144" height="574" rx="28" fill="#0d121c" stroke="#242e42" stroke-width="2"/>
+  <rect x="72" y="64" width="170" height="40" rx="20" fill="${accent}"/>
+  <circle cx="98" cy="84" r="6" fill="#090c12"/>
+  <text x="114" y="90" fill="#090c12" font-family="monospace" font-size="18" font-weight="800">CH ${chPad} · LIVE</text>
+  <rect x="256" y="64" width="210" height="40" rx="20" fill="#161e2e" stroke="#2c3852" stroke-width="1.5"/>
+  <text x="361" y="90" text-anchor="middle" fill="#9fb0cc" font-family="monospace" font-size="15" font-weight="700">${archetype}</text>
+  <text x="1128" y="90" text-anchor="end" fill="#6f82a3" font-family="system-ui, -apple-system, sans-serif" font-size="18" font-weight="700">AI TOWN TV · CAROLINAS</text>
+
+  <rect x="72" y="135" width="290" height="360" rx="24" fill="#182032" stroke="${accent}" stroke-width="3"/>
+  <text x="217" y="335" text-anchor="middle" fill="${accent}" font-family="system-ui, -apple-system, sans-serif" font-size="88" font-weight="800">${initials}</text>
+  <image href="${faceUrl}" x="72" y="135" width="290" height="360" preserveAspectRatio="xMidYMid slice" clip-path="url(#avatarClip)"/>
+
+  <text x="420" y="195" fill="#f8fafc" font-family="system-ui, -apple-system, sans-serif" font-size="56" font-weight="800">${name}</text>
+  <text x="420" y="238" fill="${accent}" font-family="system-ui, -apple-system, sans-serif" font-size="24" font-weight="600">${role}</text>
+
+  <rect x="420" y="274" width="708" height="162" rx="18" fill="#131a29" stroke="#253047" stroke-width="1.5"/>
+  <text x="448" y="314" fill="#7c8ea8" font-family="monospace" font-size="15" font-weight="700">CURRENTLY DOING</text>
+  <text x="448" y="352" fill="#f1f5f9" font-family="system-ui, -apple-system, sans-serif" font-size="28" font-weight="700">${activity}</text>
+  <text x="448" y="404" fill="#94a3b8" font-family="system-ui, -apple-system, sans-serif" font-size="22" font-weight="500">${location}${meta?.localTime ? `  ·  ${escHtml(meta.localTime)}` : ''}${weather ? `  ·  ${weather}` : ''}</text>
+
+  ${traitPills}
+</svg>`;
+}
+
+function cacheControlFor(file, ext) {
+  if (file.includes('/assets/')) return 'public, max-age=31536000, immutable';
+  if (file.includes('/faces/') || file.includes('/realview/')) {
+    if (ext === '.json') return 'public, max-age=3600, stale-while-revalidate=86400';
+    return 'public, max-age=604800, stale-while-revalidate=2592000';
+  }
+  if (ext === '.ico' || ext === '.png' || ext === '.jpg' || ext === '.webp' || ext === '.svg') {
+    return 'public, max-age=604800, stale-while-revalidate=2592000';
+  }
+  return 'no-cache';
+}
+
+class PayloadTooLargeError extends Error {
+  constructor() {
+    super('Request body exceeds 2 MiB limit');
+  }
+}
+
+async function readBoundedBody(req, maxBytes) {
+  const chunks = [];
+  let total = 0;
+  for await (const chunk of req) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      throw new PayloadTooLargeError();
+    }
+    chunks.push(chunk);
+  }
+  return chunks.length ? Buffer.concat(chunks) : undefined;
+}
+
+export function createAitownServer(options = {}) {
+  const root = resolve(options.root ?? process.argv[2] ?? 'dist');
+  const convexHttpUrl = String(
+    options.convexHttpUrl ?? process.env.CONVEX_HTTP_URL ?? 'http://127.0.0.1:3211',
+  ).replace(/\/$/, '');
+  const convexSiteUrl = String(
+    options.convexSiteUrl ??
+      process.env.CONVEX_SITE_URL ??
+      (process.env.VITE_CONVEX_URL?.includes('.convex.cloud')
+        ? process.env.VITE_CONVEX_URL.replace('.convex.cloud', '.convex.site')
+        : convexHttpUrl),
+  ).replace(/\/$/, '');
+
+  const metaCache = new Map();
+  const fileCache = new Map();
+  const pngCache = new Map();
+  let cachedIndexHtml = null;
+
+  async function faceDataUri(ch) {
+    try {
+      const buf = await readFile(join(root, 'faces', `${ch}.jpg`));
+      return `data:image/jpeg;base64,${buf.toString('base64')}`;
+    } catch {
+      return null;
+    }
+  }
+
+  async function fetchChannelMeta(ch) {
+    if (!convexSiteUrl || !ch) return null;
+    const hit = metaCache.get(ch);
+    if (hit && Date.now() - hit.at < META_TTL_MS) return hit.data;
+    try {
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 450);
+      const res = await fetch(`${convexSiteUrl}/channel-meta?ch=${ch}`, { signal: ctrl.signal });
+      clearTimeout(timer);
+      if (!res.ok) return hit?.data ?? null;
+      const data = await res.json();
+      metaCache.set(ch, { at: Date.now(), data });
+      if (metaCache.size > 500) metaCache.delete(metaCache.keys().next().value);
+      return data;
+    } catch {
+      return hit?.data ?? null;
+    }
+  }
+
+  async function sendPayload(req, res, buf, ext, cacheControl, status = 200) {
+    const headers = {
+      'Content-Type': MIME[ext] ?? 'application/octet-stream',
+      'Cache-Control': cacheControl,
+      'X-Content-Type-Options': 'nosniff',
+    };
+    let out = buf;
+    if (COMPRESSIBLE.has(ext) && buf.length >= 1024) {
+      const ae = String(req.headers['accept-encoding'] ?? '');
+      headers['Vary'] = 'Accept-Encoding';
+      if (ae.includes('br')) {
+        out = await brotliAsync(buf);
+        headers['Content-Encoding'] = 'br';
+      } else if (ae.includes('gzip')) {
+        out = await gzipAsync(buf);
+        headers['Content-Encoding'] = 'gzip';
+      }
+    }
+    headers['Content-Length'] = out.length;
+    res.writeHead(status, headers);
+    res.end(out);
+  }
+
+  async function send(req, res, file, status = 200, cacheControlOverride = null) {
+    const ext = extname(file).toLowerCase();
+    const cacheControl = cacheControlOverride ?? cacheControlFor(file, ext);
+    const ae = String(req.headers['accept-encoding'] ?? '');
+    const enc = COMPRESSIBLE.has(ext)
+      ? ae.includes('br')
+        ? 'br'
+        : ae.includes('gzip')
+          ? 'gzip'
+          : 'raw'
+      : 'raw';
+    const cacheable = !cacheControlOverride && (file.includes('/assets/') || ext === '.json');
+    const cacheKey = `${file}:${enc}`;
+
+    if (cacheable) {
+      const hit = fileCache.get(cacheKey);
+      if (hit) {
+        const headers = {
+          'Content-Type': MIME[ext] ?? 'application/octet-stream',
+          'Cache-Control': hit.cacheControl,
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Length': hit.buf.length,
+        };
+        if (hit.encoding) {
+          headers['Content-Encoding'] = hit.encoding;
+          headers['Vary'] = 'Accept-Encoding';
+        }
+        res.writeHead(status, headers);
+        res.end(hit.buf);
+        return;
+      }
+    }
+
+    const body = await readFile(file);
+    if (cacheable && COMPRESSIBLE.has(ext) && body.length >= 1024) {
+      let out = body;
+      let encoding = null;
+      if (enc === 'br') {
+        out = await brotliAsync(body);
+        encoding = 'br';
+      } else if (enc === 'gzip') {
+        out = await gzipAsync(body);
+        encoding = 'gzip';
+      }
+      if (fileCache.size < 120) {
+        fileCache.set(cacheKey, { buf: out, ext, cacheControl, encoding });
+      }
+      const headers = {
+        'Content-Type': MIME[ext] ?? 'application/octet-stream',
+        'Cache-Control': cacheControl,
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Length': out.length,
+      };
+      if (encoding) {
+        headers['Content-Encoding'] = encoding;
+        headers['Vary'] = 'Accept-Encoding';
+      }
+      res.writeHead(status, headers);
+      res.end(out);
+      return;
+    }
+
+    await sendPayload(req, res, body, ext, cacheControl, status);
+  }
+
+  async function proxyAdminApi(req, res, url) {
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Cache-Control': 'no-store',
+        Allow: 'GET, POST, DELETE, OPTIONS',
+      });
+      res.end();
+      return;
+    }
+
+    let bodyBuf;
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      try {
+        bodyBuf = await readBoundedBody(req, MAX_ADMIN_BODY_BYTES);
+      } catch (err) {
+        if (err instanceof PayloadTooLargeError) {
+          const msg = Buffer.from(
+            JSON.stringify({ ok: false, error: 'Request payload exceeds 2 MiB limit' }),
+          );
+          res.writeHead(413, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Length': msg.length,
+          });
+          res.end(msg);
+          return;
+        }
+        throw err;
+      }
+    }
+
+    const forwardHeaders = { Accept: 'application/json' };
+    if (req.headers['authorization']) {
+      forwardHeaders['Authorization'] = String(req.headers['authorization']);
+    }
+    if (req.headers['x-admin-token']) {
+      forwardHeaders['X-Admin-Token'] = String(req.headers['x-admin-token']);
+    }
+    if (req.headers['content-type']) {
+      forwardHeaders['Content-Type'] = String(req.headers['content-type']);
+    }
+
+    try {
+      const upstreamUrl = `${convexHttpUrl}${url.pathname}${url.search}`;
+      const upstreamRes = await fetch(upstreamUrl, {
+        method: req.method ?? 'GET',
+        headers: forwardHeaders,
+        body: bodyBuf && bodyBuf.length > 0 ? bodyBuf : undefined,
+        signal: AbortSignal.timeout(15_000),
+      });
+      const outBuf = Buffer.from(await upstreamRes.arrayBuffer());
+      res.writeHead(upstreamRes.status, {
+        'Content-Type':
+          upstreamRes.headers.get('content-type') ?? 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Length': outBuf.length,
+      });
+      res.end(outBuf);
+    } catch {
+      const msg = Buffer.from(
+        JSON.stringify({ ok: false, error: 'Admin backend upstream unavailable' }),
+      );
+      res.writeHead(502, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Length': msg.length,
+      });
+      res.end(msg);
+    }
+  }
+
+  return createServer(async (req, res) => {
+    try {
+      if (req.url === '/healthz') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('ok');
+        return;
+      }
+      const url = new URL(req.url ?? '/', 'http://localhost');
+
+      if (url.pathname === '/admin-api' || url.pathname.startsWith('/admin-api/')) {
+        await proxyAdminApi(req, res, url);
+        return;
+      }
+
+      const proto = req.headers['x-forwarded-proto'] || 'http';
+      const host = req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1';
+      const origin = `${proto}://${host}`;
+
+      const ogMatch = url.pathname.match(/^\/og-card\/(\d+)\.(svg|png)$/i);
+      if (ogMatch) {
+        const ch = Math.max(1, Math.min(1620, Number(ogMatch[1]) || 1));
+        const wantPng = ogMatch[2].toLowerCase() === 'png' && Resvg;
+        if (wantPng) {
+          const hit = pngCache.get(ch);
+          let buf = hit && Date.now() - hit.at < 60_000 ? hit.buf : null;
+          if (!buf) {
+            const meta = await fetchChannelMeta(ch);
+            const svg = renderOgCardSvg(ch, meta, origin, await faceDataUri(ch));
+            buf = new Resvg(svg, {
+              fitTo: { mode: 'width', value: 1200 },
+              font: { loadSystemFonts: true, defaultFontFamily: 'DejaVu Sans' },
+            })
+              .render()
+              .asPng();
+            pngCache.set(ch, { at: Date.now(), buf });
+            if (pngCache.size > 400) pngCache.delete(pngCache.keys().next().value);
+          }
+          res.writeHead(200, {
+            'Content-Type': 'image/png',
+            'Content-Length': buf.length,
+            'Cache-Control': 'public, max-age=60',
+          });
+          res.end(buf);
+          return;
+        }
+        const meta = await fetchChannelMeta(ch);
+        const svg = renderOgCardSvg(ch, meta, origin);
+        res.writeHead(200, {
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+          'Content-Length': Buffer.byteLength(svg),
+          'Cache-Control': 'public, max-age=30',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(svg);
+        return;
+      }
+
+      const indexPath = join(root, 'index.html');
+      if (url.pathname === '/admin' || url.pathname.startsWith('/admin/')) {
+        await send(req, res, indexPath, 200, 'no-store');
+        return;
+      }
+
+      let path = normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.(\/|\\|$))+/, '');
+      if (path === '/' || path === '') path = '/index.html';
+      const file = join(root, path);
+      if (!file.startsWith(root)) {
+        res.writeHead(403).end('forbidden');
+        return;
+      }
+      try {
+        const s = await stat(file);
+        if (s.isFile() && path !== '/index.html') {
+          await send(req, res, file);
+          return;
+        }
+      } catch {
+        /* fall through to SPA fallback */
+      }
+
+      const ch = parseChannelFromUrl(url);
+      if (ch) {
+        if (!cachedIndexHtml) cachedIndexHtml = await readFile(indexPath, 'utf-8');
+        let html = cachedIndexHtml;
+        const meta = await fetchChannelMeta(ch);
+        const tags = buildMetaTags(ch, meta, origin);
+        html = html
+          .replace(/<title>[\s\S]*?<\/title>/i, '')
+          .replace(/<meta\s+name="description"[\s\S]*?\/>/i, '')
+          .replace(/<meta\s+property="og:[^"]*"[\s\S]*?\/>/gi, '')
+          .replace(/<meta\s+name="twitter:[^"]*"[\s\S]*?\/>/gi, '')
+          .replace('</head>', `    ${tags}\n  </head>`);
+        await sendPayload(req, res, Buffer.from(html, 'utf-8'), '.html', 'no-cache', 200);
+        return;
+      }
+
+      await send(req, res, indexPath);
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'text/plain' });
+      res.end(`server error: ${e}`);
+    }
+  });
+}
+
+const isDirectEntry = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(fileURLToPath(import.meta.url)) === realpathSync(resolve(process.argv[1]));
+  } catch {
+    return fileURLToPath(import.meta.url) === resolve(process.argv[1]);
+  }
+})();
+
+if (isDirectEntry) {
+  const root = resolve(process.argv[2] ?? 'dist');
+  const port = Number(process.env.PORT ?? 8808);
+  createAitownServer({ root }).listen(port, '127.0.0.1', () => {
+    console.log(`ai-town static server on http://127.0.0.1:${port} (root ${root})`);
+  });
+}

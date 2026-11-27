@@ -1,0 +1,517 @@
+import { defineTable } from 'convex/server';
+import { v } from 'convex/values';
+
+/**
+ * AI Town · Carolinas — Living Simulation & Truman-Show TV Schema.
+ */
+
+export const geoPlace = v.object({
+  id: v.string(),
+  name: v.string(),
+  kind: v.string(),
+  label: v.optional(v.string()),
+  address: v.string(),
+  lat: v.number(),
+  lng: v.number(),
+  osm: v.optional(v.string()),
+  distanceFromOffice: v.optional(v.number()),
+});
+
+export const geoLeg = v.object({
+  from: v.number(),
+  to: v.number(),
+  distanceM: v.number(),
+  durationS: v.number(),
+  shape: v.array(v.array(v.number())),
+});
+
+export const geoStop = v.object({
+  name: v.string(),
+  lat: v.number(),
+  lng: v.number(),
+});
+
+/** One entry in a resident's day: where they are and when (minutes after town midnight). */
+export const geoDayStop = v.object({
+  placeId: v.string(),
+  placeName: v.string(),
+  kind: v.string(),
+  arrive: v.number(),
+  depart: v.number(),
+  leg: v.number(),
+  reverse: v.optional(v.boolean()),
+  activity: v.optional(v.string()),
+});
+
+export const geoTables = {
+  hubs: defineTable({
+    slug: v.string(),
+    order: v.number(),
+    name: v.string(),
+    city: v.string(),
+    state: v.string(),
+    region: v.string(),
+    street: v.string(),
+    postal: v.string(),
+    address: v.string(),
+    lat: v.number(),
+    lng: v.number(),
+    blurb: v.string(),
+    displayName: v.string(),
+    home: v.object({ lat: v.number(), lng: v.number(), name: v.string() }),
+    places: v.array(geoPlace),
+    stops: v.array(geoStop),
+    legs: v.array(geoLeg),
+    agentCount: v.number(),
+    /** Total metres of the canonical walking loop. */
+    loopMeters: v.number(),
+  }).index('slug', ['slug']),
+
+  townsfolk: defineTable({
+    hubSlug: v.string(),
+    hubName: v.string(),
+    idx: v.number(),
+    channelNumber: v.optional(v.number()),
+    name: v.string(),
+    age: v.number(),
+    role: v.string(),
+    workplace: v.string(),
+    bio: v.string(),
+    traits: v.array(v.string()),
+    color: v.string(),
+    avatar: v.string(),
+    day: v.array(geoDayStop),
+    weekendDay: v.optional(v.array(geoDayStop)),
+    /** The place/address they live and sleep. */
+    homeName: v.string(),
+    homeLat: v.number(),
+    homeLng: v.number(),
+    archetype: v.optional(v.string()),
+    showTitle: v.optional(v.string()),
+    currentGoal: v.optional(v.string()),
+    /** Real ms timestamp of the last goal change (B2 churn cap: ≤1/day). */
+    currentGoalSince: v.optional(v.number()),
+    favoritePlaceId: v.optional(v.string()),
+    favoritePlaceName: v.optional(v.string()),
+    householdNote: v.optional(v.string()),
+    createdAt: v.number(),
+
+    /* ---- admin-managed real-world identity ---------------------------------- */
+    contactEmail: v.optional(v.string()),
+    phone: v.optional(v.string()),
+    googleEmail: v.optional(v.string()),
+    googleAttached: v.optional(v.boolean()),
+    esimAttached: v.optional(v.boolean()),
+    esimCarrier: v.optional(v.string()),
+    esimMaskedPhone: v.optional(v.string()),
+    googleCalendarId: v.optional(v.string()),
+    website: v.optional(v.string()),
+    socials: v.optional(
+      v.array(
+        v.object({
+          network: v.string(),
+          handle: v.string(),
+          url: v.optional(v.string()),
+        }),
+      ),
+    ),
+    adminNotes: v.optional(v.string()),
+    profileUpdatedAt: v.optional(v.number()),
+    profileUpdatedBy: v.optional(v.string()),
+
+    /** Structured characterfile + Big Five / BFAS personality. */
+    persona: v.optional(
+      v.object({
+        characterfile: v.object({
+          bio: v.array(v.string()),
+          lore: v.array(v.string()),
+          knowledge: v.array(v.string()),
+          style: v.object({ all: v.array(v.string()), chat: v.array(v.string()) }),
+          secrets: v.array(v.string()),
+        }),
+        protocolMarkdown: v.string(),
+        bigFive: v.object({
+          openness: v.number(),
+          conscientiousness: v.number(),
+          extraversion: v.number(),
+          agreeableness: v.number(),
+          neuroticism: v.number(),
+        }),
+        aspects: v.array(v.object({ name: v.string(), score: v.number() })),
+        revisions: v.array(v.object({ at: v.number(), note: v.string() })),
+        generatedAt: v.number(),
+        generatedBy: v.string(),
+      }),
+    ),
+  })
+    .index('hub', ['hubSlug'])
+    .index('hubIdx', ['hubSlug', 'idx'])
+    .index('channel', ['channelNumber']),
+
+  geoChats: defineTable({
+    hubSlug: v.string(),
+    hubName: v.string(),
+    placeId: v.string(),
+    placeName: v.string(),
+    kind: v.string(), // 'pair' | 'human'
+    names: v.array(v.string()),
+    agentKeys: v.array(v.string()),
+    transcript: v.array(v.object({ speaker: v.string(), text: v.string() })),
+    status: v.string(), // 'pending' | 'done' | 'error'
+    attempts: v.optional(v.number()),
+    simMinute: v.number(),
+    createdAt: v.number(),
+    error: v.optional(v.string()),
+  })
+    .index('recent', ['createdAt'])
+    .index('statusRecent', ['status', 'createdAt'])
+    .index('hub', ['hubSlug', 'createdAt'])
+    .index('place', ['hubSlug', 'placeId', 'createdAt']),
+
+  sim: defineTable({
+    key: v.string(),
+    mode: v.optional(v.string()),
+    anchorReal: v.number(),
+    anchorMinute: v.number(),
+    speed: v.number(),
+    paused: v.boolean(),
+    statsChats: v.optional(v.number()),
+    statsPosts: v.optional(v.number()),
+    statsMemories: v.optional(v.number()),
+    statsUpdatedAt: v.optional(v.number()),
+  }).index('key', ['key']),
+
+  /** Real-time weather synced from Open-Meteo for each of the 15 Carolinas hubs. */
+  hubWeather: defineTable({
+    hubSlug: v.string(),
+    tempF: v.number(),
+    feelsLikeF: v.number(),
+    condition: v.string(),
+    weatherCode: v.number(),
+    isRaining: v.boolean(),
+    windMph: v.number(),
+    humidity: v.number(),
+    isDaylight: v.boolean(),
+    updatedAt: v.number(),
+  }).index('hub', ['hubSlug']),
+
+  /** Live physiological/emotional state, current action & inner monologue per resident. */
+  residentState: defineTable({
+    hubSlug: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    energy: v.number(),
+    hunger: v.number(),
+    social: v.number(),
+    focus: v.number(),
+    mood: v.string(),
+    moodScore: v.number(),
+    currentActivity: v.string(),
+    currentThought: v.string(),
+    lastPlaceName: v.string(),
+    lastThoughtAt: v.number(),
+    watchedUntil: v.number(),
+    nudgePrompt: v.optional(v.string()),
+    /** Town day number whose prior-day memories were last reflected on (B1). */
+    lastReflectDay: v.optional(v.number()),
+    updatedAt: v.number(),
+  })
+    .index('channel', ['channelNumber'])
+    .index('hubIdx', ['hubSlug', 'idx'])
+    .index('watched', ['watchedUntil'])
+    .index('updated', ['updatedAt']),
+
+  /** Episodic memory stream per resident (observations, chats, reflections, diary, visitor talks). */
+  geoMemories: defineTable({
+    hubSlug: v.string(),
+    idx: v.number(),
+    kind: v.string(), // 'chat' | 'observation' | 'reflection' | 'event' | 'human' | 'diary'
+    text: v.string(),
+    importance: v.number(),
+    withIdx: v.optional(v.number()),
+    withName: v.optional(v.string()),
+    placeName: v.optional(v.string()),
+    simMinute: v.number(),
+    createdAt: v.number(),
+  })
+    .index('resident', ['hubSlug', 'idx', 'createdAt'])
+    .index('dayMin', ['hubSlug', 'idx', 'simMinute'])
+    .index('recent', ['createdAt']),
+
+  /** Pairwise social graph within a town. */
+  relationships: defineTable({
+    hubSlug: v.string(),
+    aIdx: v.number(),
+    bIdx: v.number(),
+    aName: v.string(),
+    bName: v.string(),
+    label: v.string(),
+    affinity: v.number(),
+    familiarity: v.number(),
+    summary: v.string(),
+    lastChatAt: v.number(),
+  })
+    .index('hub', ['hubSlug', 'lastChatAt'])
+    .index('pair', ['hubSlug', 'aIdx', 'bIdx']),
+
+  /** Living artifacts: Town Pulse posts, neighbor SMS messages, private diary entries, local news. */
+  feedPosts: defineTable({
+    hubSlug: v.string(),
+    hubName: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    authorName: v.string(),
+    kind: v.string(), // 'post' | 'sms' | 'diary' | 'news'
+    targetIdx: v.optional(v.number()),
+    targetName: v.optional(v.string()),
+    placeName: v.string(),
+    text: v.string(),
+    mood: v.optional(v.string()),
+    simMinute: v.number(),
+    createdAt: v.number(),
+  })
+    .index('recent', ['createdAt'])
+    .index('hub', ['hubSlug', 'createdAt'])
+    .index('resident', ['hubSlug', 'idx', 'createdAt']),
+
+  /** World Director events (weather shifts, local happenings, producer interventions). */
+  townEvents: defineTable({
+    hubSlug: v.string(),
+    hubName: v.string(),
+    title: v.string(),
+    description: v.string(),
+    kind: v.string(),
+    placeName: v.optional(v.string()),
+    activeUntil: v.number(),
+    createdAt: v.number(),
+  })
+    .index('hub', ['hubSlug', 'activeUntil'])
+    .index('recent', ['createdAt']),
+
+  /** C1 — One TV episode title per channel-day (season S1, episode = town day). */
+  geoEpisodes: defineTable({
+    hubSlug: v.string(),
+    idx: v.number(),
+    day: v.number(),
+    title: v.string(),
+    subtitle: v.optional(v.string()),
+    createdAt: v.number(),
+  })
+    .index('episode', ['hubSlug', 'idx', 'day'])
+    .index('recent', ['createdAt']),
+
+  /** C2 — Individual live viewer tab sessions (one per browser tab). */
+  geoViewSessions: defineTable({
+    sessionId: v.string(),
+    channelNumber: v.number(),
+    hubSlug: v.string(),
+    idx: v.number(),
+    lastSeenAt: v.number(),
+  })
+    .index('session', ['sessionId'])
+    .index('channel', ['channelNumber', 'lastSeenAt'])
+    .index('stale', ['lastSeenAt']),
+
+  /** C2 — Aggregate + peak viewership per channel (decayed/updated by tick). */
+  geoViewership: defineTable({
+    hubSlug: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    viewers: v.number(),
+    peakViewers: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('channel', ['channelNumber'])
+    .index('viewers', ['viewers']),
+
+  /** D1 — Public viewer comments & reactions on channels (no auth, rate-limited). */
+  geoViewerChat: defineTable({
+    channelNumber: v.number(),
+    hubSlug: v.string(),
+    sessionId: v.string(),
+    handle: v.string(),
+    text: v.string(),
+    reaction: v.optional(v.string()),
+    partyCode: v.optional(v.string()),
+    createdAt: v.number(),
+  })
+    .index('channel', ['channelNumber', 'createdAt'])
+    .index('session', ['sessionId', 'createdAt']),
+
+  /** E1 — World Director storylines: multi-day, multi-resident scripted arcs. */
+  geoStorylines: defineTable({
+    hubSlug: v.union(v.string(), v.null()), // null = town-wide network storyline
+    hubName: v.string(),
+    title: v.string(),
+    kind: v.string(), // 'festival' | 'mystery'
+    phase: v.string(), // 'active' | 'complete'
+    beatIndex: v.number(),
+    beats: v.array(
+      v.object({
+        title: v.string(),
+        body: v.string(),
+        placeKinds: v.array(v.string()),
+        places: v.array(v.string()),
+        simMinuteDue: v.number(),
+        status: v.string(), // 'due' | 'done' | 'skipped'
+        eventId: v.optional(v.id('townEvents')),
+        doneAtSimMinute: v.optional(v.number()),
+      }),
+    ),
+    participants: v.array(v.object({ hubSlug: v.string(), idx: v.number(), name: v.string() })),
+    startSimMinute: v.number(),
+    endSimMinute: v.number(),
+    activeUntil: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('active', ['phase', 'activeUntil'])
+    .index('hub', ['hubSlug', 'phase']),
+
+  /** D3 — Town polls: audience votes steer the show (producer nudge on close). */
+  geoPolls: defineTable({
+    hubSlug: v.string(),
+    question: v.string(),
+    options: v.array(v.object({ text: v.string(), votes: v.number() })),
+    voters: v.array(v.string()),
+    nudgeIdx: v.optional(v.number()),
+    nudgePrompt: v.optional(v.string()),
+    nudgeApplied: v.boolean(),
+    activeUntil: v.number(),
+    winningIdx: v.union(v.number(), v.null()),
+    createdAt: v.number(),
+  })
+    .index('hub', ['hubSlug', 'activeUntil'])
+    .index('open', ['activeUntil']),
+
+  /** B3 — Personal storylines: romance/career/rivalry/family arcs with staged beats. */
+  geoArcs: defineTable({
+    hubSlug: v.string(),
+    hubName: v.string(),
+    aIdx: v.number(),
+    bIdx: v.optional(v.number()),
+    aName: v.string(),
+    bName: v.optional(v.string()),
+    kind: v.string(), // 'romance' | 'career' | 'rivalry' | 'family'
+    title: v.string(),
+    stage: v.number(),
+    stageName: v.string(),
+    beat: v.string(),
+    beatReady: v.boolean(),
+    progress: v.number(),
+    status: v.string(), // 'active' | 'complete'
+    lastAdvancedAt: v.number(),
+    createdAt: v.number(),
+  })
+    .index('ready', ['beatReady', 'status'])
+    .index('pair', ['hubSlug', 'aIdx', 'bIdx'])
+    .index('resident', ['hubSlug', 'aIdx', 'status'])
+    .index('residentB', ['hubSlug', 'bIdx', 'status'])
+    .index('due', ['status', 'lastAdvancedAt']),
+
+  /** D2 — Watch parties: shareable co-viewing rooms (host channel propagates to guests). */
+  geoWatchParties: defineTable({
+    code: v.string(),
+    hostSessionId: v.string(),
+    hostHandle: v.string(),
+    channelNumber: v.number(),
+    hubSlug: v.string(),
+    members: v.array(
+      v.object({
+        sessionId: v.string(),
+        handle: v.string(),
+        channelNumber: v.number(),
+        lastSeenAt: v.number(),
+        joinedAt: v.number(),
+      }),
+    ),
+    createdAt: v.number(),
+    activeUntil: v.number(),
+  })
+    .index('code', ['code'])
+    .index('expiry', ['activeUntil']),
+
+  /**
+   * Admin-only real eSIM vault: connects each character (or unassigned pool slot)
+   * to a physical/eUICC mobile line without exposing PII or LPA codes to public viewers.
+   */
+  characterEsims: defineTable({
+    hubSlug: v.optional(v.string()),
+    idx: v.optional(v.number()),
+    channelNumber: v.optional(v.number()),
+    carrier: v.string(),
+    phoneNumber: v.string(),
+    iccid: v.optional(v.string()),
+    smdpAddress: v.optional(v.string()),
+    matchingId: v.optional(v.string()),
+    lpaUri: v.optional(v.string()),
+    confirmationCode: v.optional(v.string()),
+    eid: v.optional(v.string()),
+    deviceId: v.optional(v.string()),
+    planName: v.optional(v.string()),
+    status: v.string(), // 'unassigned' | 'provisioned' | 'active' | 'suspended' | 'recycled' | 'retired'
+    refillIntervalDays: v.optional(v.number()),
+    nextRefillAt: v.optional(v.number()),
+    lastActivityAt: v.optional(v.number()),
+    activatedAt: v.optional(v.number()),
+    notes: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+    updatedBy: v.string(),
+  })
+    .index('character', ['hubSlug', 'idx'])
+    .index('channel', ['channelNumber'])
+    .index('phone', ['phoneNumber'])
+    .index('iccid', ['iccid'])
+    .index('status', ['status', 'updatedAt']),
+
+  /**
+   * Admin-only real Gmail / Google account vault: connects each character (or unassigned
+   * pool slot) to a real Google account, 2FA TOTP seed, app password, and recovery bindings.
+   */
+  characterGmails: defineTable({
+    hubSlug: v.optional(v.string()),
+    idx: v.optional(v.number()),
+    channelNumber: v.optional(v.number()),
+    email: v.string(),
+    inboxKey: v.string(),
+    password: v.optional(v.string()),
+    appPassword: v.optional(v.string()),
+    totpSecret: v.optional(v.string()),
+    recoveryEmail: v.optional(v.string()),
+    recoveryPhone: v.optional(v.string()),
+    oauthRefreshToken: v.optional(v.string()),
+    oauthScopes: v.optional(v.array(v.string())),
+    localGuideLevel: v.optional(v.number()),
+    warmupStatus: v.string(), // 'unassigned' | 'warming' | 'active' | 'challenged' | 'suspended' | 'retired'
+    challengeCount: v.number(),
+    proxyEndpoint: v.optional(v.string()),
+    deviceId: v.optional(v.string()),
+    lastVerifiedAt: v.optional(v.number()),
+    verificationState: v.optional(v.string()),
+    notes: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+    updatedBy: v.string(),
+  })
+    .index('character', ['hubSlug', 'idx'])
+    .index('channel', ['channelNumber'])
+    .index('email', ['email'])
+    .index('inboxKey', ['inboxKey'])
+    .index('status', ['warmupStatus', 'updatedAt']),
+
+  /** Append-only audit trail of admin identity operations (all secrets redacted). */
+  adminAuditLog: defineTable({
+    action: v.string(),
+    actor: v.string(),
+    hubSlug: v.optional(v.string()),
+    idx: v.optional(v.number()),
+    channelNumber: v.optional(v.number()),
+    characterName: v.optional(v.string()),
+    details: v.any(),
+    createdAt: v.number(),
+  })
+    .index('recent', ['createdAt'])
+    .index('character', ['hubSlug', 'idx', 'createdAt'])
+    .index('channel', ['channelNumber', 'createdAt']),
+};

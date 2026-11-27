@@ -1,28 +1,40 @@
-import 'leaflet/dist/leaflet.css';
 import './geo.css';
 import './juice.css';
-import { Component, type ReactNode, useEffect, useMemo, useState } from 'react';
+import { Component, lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import { formatTownTime, minuteOfDay, statusAt, dayOf, townDate, MINUTES_PER_DAY } from '../../convex/geo/geometry';
-import ChannelGuide from './ChannelGuide';
-import MapCanvas from './MapCanvas';
-import MultiCamView from './MultiCamView';
-import ResidentPanel from './ResidentPanel';
-import RecapsPanel from './RecapsPanel';
-import TownPanel from './TownPanel';
 import TvChannelView from './TvChannelView';
 import { formatCh, type HubSummary, type ViewMode } from './types';
 
-function readInitialUrl(): { mode: ViewMode; ch: number; town: string | null } {
-  if (typeof window === 'undefined') return { mode: 'tv', ch: 1, town: null };
+const AdminConsole = lazy(() => import('./AdminConsole'));
+const ChannelGuide = lazy(() => import('./ChannelGuide'));
+const MapCanvas = lazy(() => import('./MapCanvas'));
+const MultiCamView = lazy(() => import('./MultiCamView'));
+const ResidentPanel = lazy(() => import('./ResidentPanel'));
+const RecapsPanel = lazy(() => import('./RecapsPanel'));
+const TownPanel = lazy(() => import('./TownPanel'));
+
+function readInitialUrl(): { mode: ViewMode; ch: number; town: string | null; cam: string | null } {
+  if (typeof window === 'undefined') return { mode: 'tv', ch: 1, town: null, cam: null };
   const sp = new URLSearchParams(window.location.search);
+  const pathIsAdmin =
+    window.location.pathname === '/admin' || window.location.pathname.startsWith('/admin/');
   const rawMode = sp.get('mode');
-  const mode: ViewMode =
-    rawMode === 'multicam' || rawMode === 'guide' || rawMode === 'map' || rawMode === 'tv' ? rawMode : 'tv';
+  const mode: ViewMode = pathIsAdmin
+    ? 'admin'
+    : rawMode === 'admin' ||
+        rawMode === 'multicam' ||
+        rawMode === 'guide' ||
+        rawMode === 'map' ||
+        rawMode === 'tv'
+      ? rawMode
+      : 'tv';
   const ch = Math.max(1, Math.min(1620, Number(sp.get('ch')) || 1));
   const town = sp.get('town') || null;
-  return { mode, ch, town };
+  // H6 reaction cut: `?cam=close` tunes straight into the Close (reaction) camera.
+  const cam = sp.get('cam') === 'close' ? 'close' : null;
+  return { mode, ch, town, cam };
 }
 
 type PreviewClock = { minuteOfDay: number | null; day: number | null };
@@ -87,16 +99,39 @@ export default function GeoApp() {
 function GeoAppInner() {
   const initial = useMemo(() => readInitialUrl(), []);
   const [mode, setMode] = useState<ViewMode>(initial.mode);
-  const hubsQ = useQuery(api.geo.queries.hubs);
-  const stats = useQuery(api.geo.queries.stats);
+  const [showRecaps, setShowRecaps] = useState(false);
+  const [channel, setChannel] = useState<number>(initial.ch);
+  const [slug, setSlug] = useState<string | null>(initial.town);
+  const [selected, setSelected] = useState<number | null>(null);
+  const [autoPickedInitial, setAutoPickedInitial] = useState(
+    typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('ch'),
+  );
+  const [tvNowPlaying, setTvNowPlaying] = useState<{
+    channelNumber: number;
+    name: string;
+    showTitle?: string;
+    role: string;
+    hubName: string;
+    weather: { tempF: number; condition: string; isRaining: boolean; isDaylight: boolean } | null;
+  } | null>(null);
+
+  const needDirectory =
+    mode === 'guide' || mode === 'multicam' || (!autoPickedInitial && mode !== 'admin');
+  const needHubs = (mode !== 'tv' && mode !== 'admin') || showRecaps;
+
+  const hubsQ = useQuery(api.geo.queries.hubs, needHubs ? {} : 'skip');
+  const stats = useQuery(api.geo.queries.stats, mode === 'map' ? {} : 'skip');
   const clock = useQuery(api.geo.sim.clock);
   // Split 1,620-channel directory into 4 indexed parallel chunks (~90ms each, never hits Convex 1s cap)
-  // and separate live states/weather so tuneIn heartbeats never invalidate the static 1,620-resident list!
-  const chunk1 = useQuery(api.geo.queries.channelsChunk, { start: 1, end: 405 });
-  const chunk2 = useQuery(api.geo.queries.channelsChunk, { start: 406, end: 810 });
-  const chunk3 = useQuery(api.geo.queries.channelsChunk, { start: 811, end: 1215 });
-  const chunk4 = useQuery(api.geo.queries.channelsChunk, { start: 1216, end: 1620 });
-  const chMeta = useQuery(api.geo.queries.channelMeta, { includeStates: mode === 'guide' });
+  // and only subscribe when Guide/Multi-Cam or initial auto-pick actually needs the full directory.
+  const chunk1 = useQuery(api.geo.queries.channelsChunk, needDirectory ? { start: 1, end: 405 } : 'skip');
+  const chunk2 = useQuery(api.geo.queries.channelsChunk, needDirectory ? { start: 406, end: 810 } : 'skip');
+  const chunk3 = useQuery(api.geo.queries.channelsChunk, needDirectory ? { start: 811, end: 1215 } : 'skip');
+  const chunk4 = useQuery(api.geo.queries.channelsChunk, needDirectory ? { start: 1216, end: 1620 } : 'skip');
+  const chMeta = useQuery(
+    api.geo.queries.channelMeta,
+    needDirectory ? { includeStates: mode === 'guide' } : 'skip',
+  );
   const directory = useMemo(() => {
     if (!chunk1 && !chunk2 && !chunk3 && !chunk4 && !chMeta) return undefined;
     return {
@@ -111,15 +146,7 @@ function GeoAppInner() {
       activeKeys: chMeta?.activeKeys ?? [],
     };
   }, [chunk1, chunk2, chunk3, chunk4, chMeta]);
-  const netFeed = useQuery(api.geo.queries.networkFeed);
-
-  const [showRecaps, setShowRecaps] = useState(false);
-  const [channel, setChannel] = useState<number>(initial.ch);
-  const [slug, setSlug] = useState<string | null>(initial.town);
-  const [selected, setSelected] = useState<number | null>(null);
-  const [autoPickedInitial, setAutoPickedInitial] = useState(
-    typeof window !== 'undefined' && new URLSearchParams(window.location.search).has('ch'),
-  );
+  const netFeed = useQuery(api.geo.queries.networkFeed, mode === 'map' ? {} : 'skip');
 
   const [pinnedChannels, setPinnedChannels] = useState<number[]>(() => {
     try {
@@ -135,12 +162,39 @@ function GeoAppInner() {
   const chatsQ = useQuery(api.geo.queries.recentChats, mode === 'map' && slug ? { slug, limit: 8 } : 'skip');
   // ONE-nav consolidation: header carries the per-channel identity + live chips.
   const headerViewers = useQuery(api.geo.viewers.channelViewers, mode === 'tv' ? { channelNumber: channel } : 'skip');
-  const currentEntry = useMemo(
-    () => directory?.channels?.find((c) => c.channelNumber === channel) ?? null,
-    [directory, channel],
+  const currentEntry = useMemo(() => {
+    const fromDir = directory?.channels?.find((c) => c.channelNumber === channel);
+    if (fromDir) return fromDir;
+    if (tvNowPlaying && tvNowPlaying.channelNumber === channel) return tvNowPlaying;
+    return null;
+  }, [directory, channel, tvNowPlaying]);
+  const headerWeather = useMemo(() => {
+    if (tvNowPlaying && tvNowPlaying.channelNumber === channel && tvNowPlaying.weather) {
+      return tvNowPlaying.weather;
+    }
+    const fromDir = directory?.channels?.find((c) => c.channelNumber === channel);
+    return fromDir ? directory?.weatherBySlug?.[fromDir.hubSlug] ?? null : null;
+  }, [tvNowPlaying, channel, directory]);
+  const handleNowPlaying = useCallback(
+    (info: {
+      channelNumber: number;
+      name: string;
+      showTitle?: string;
+      role: string;
+      hubName: string;
+      weather: { tempF: number; condition: string; isRaining: boolean; isDaylight: boolean } | null;
+    }) => {
+      setTvNowPlaying((prev) =>
+        prev && prev.channelNumber === info.channelNumber && prev.name === info.name && prev.weather?.tempF === info.weather?.tempF
+          ? prev
+          : info,
+      );
+    },
+    [],
   );
-  const headerWeather = currentEntry ? directory?.weatherBySlug?.[currentEntry.hubSlug] ?? null : null;
   const [navChDraft, setNavChDraft] = useState(String(initial.ch));
+  // H6 reaction cut: when set to 'close', the next/TV view mounts in Close camera.
+  const [camHint, setCamHint] = useState<string | null>(initial.cam);
   useEffect(() => setNavChDraft(String(channel)), [channel]);
 
   // `minute` is always REAL town time; the ?minute/?day preview below only overrides
@@ -202,17 +256,27 @@ function GeoAppInner() {
   // Keep URL cleanly shareable for any channel or view mode.
   useEffect(() => {
     if (typeof window === 'undefined') return;
+    const onAdminPath =
+      window.location.pathname === '/admin' || window.location.pathname.startsWith('/admin/');
     const sp = new URLSearchParams();
+    if (mode === 'admin') {
+      if (!onAdminPath) sp.set('mode', 'admin');
+      sp.set('ch', String(channel));
+      const qs = sp.toString();
+      window.history.replaceState(null, '', `${onAdminPath ? '/admin' : ''}${qs ? `?${qs}` : ''}`);
+      return;
+    }
     sp.set('mode', mode);
     if (mode === 'tv') sp.set('ch', String(channel));
     if (mode === 'map' && slug) sp.set('town', slug);
     // I3: keep the visual override shareable/reloadable on every nav.
     if (previewClock.minuteOfDay != null) sp.set('minute', String(previewClock.minuteOfDay));
     if (previewClock.day != null) sp.set('day', String(previewClock.day));
-    // I1: keep the QA perf overlay (?perf=1) shareable across nav rewrites.
+    // H6: keep the reaction-cut camera hint shareable/reloadable across nav rewrites.
+    if (camHint === 'close') sp.set('cam', 'close');
     if (new URLSearchParams(window.location.search).get('perf') === '1') sp.set('perf', '1');
-    window.history.replaceState(null, '', `?${sp.toString()}`);
-  }, [mode, channel, slug, previewClock]);
+    window.history.replaceState(null, '', `/?${sp.toString()}`);
+  }, [mode, channel, slug, previewClock, camHint]);
 
   function togglePin(ch: number) {
     setPinnedChannels((prev) => {
@@ -226,9 +290,10 @@ function GeoAppInner() {
     });
   }
 
-  function tuneToChannel(ch: number) {
+  function tuneToChannel(ch: number, opts?: { cam?: 'close' }) {
     setChannel(ch);
     setMode('tv');
+    setCamHint(opts?.cam ?? null);
   }
 
   const hubs: HubSummary[] = useMemo(() => (hubsQ ?? []) as unknown as HubSummary[], [hubsQ]);
@@ -320,6 +385,16 @@ function GeoAppInner() {
           >
             🎞️ Recaps
           </button>
+          {mode === 'admin' ||
+          (typeof window !== 'undefined' && Boolean(localStorage.getItem('aitown_admin_token'))) ? (
+            <button
+              className={`geo-btn${mode === 'admin' ? ' active' : ''}`}
+              onClick={() => setMode('admin')}
+              title="Operator eSIM & Gmail Vault"
+            >
+              Vault
+            </button>
+          ) : null}
         </nav>
 
         <div className="geo-right">
@@ -363,142 +438,157 @@ function GeoAppInner() {
             hubs={hubs}
             minute={shownMinute}
             previewLabel={previewLabel}
+            camHint={camHint}
             pinnedChannels={pinnedChannels}
             activeKeys={activeKeys}
             onTuneChannel={tuneToChannel}
             onTogglePin={togglePin}
+            onNowPlaying={handleNowPlaying}
             onOpenTownMap={(s, idx) => {
               setSlug(s);
               setSelected(idx);
               setMode('map');
             }}
           />
-        ) : mode === 'multicam' ? (
-          <MultiCamView
-            channels={directory?.channels ?? []}
-            hubs={hubs}
-            minute={shownMinute}
-            pinnedChannels={pinnedChannels}
-            activeKeys={activeKeys}
-            onTuneChannel={tuneToChannel}
-            onTogglePin={togglePin}
-          />
-        ) : mode === 'guide' ? (
-          <ChannelGuide
-            directory={directory}
-            hubs={hubs}
-            minute={shownMinute}
-            pinnedChannels={pinnedChannels}
-            onTuneChannel={tuneToChannel}
-            onTogglePin={togglePin}
-          />
         ) : (
-          <div className="geo-main">
-            <aside className="geo-rail">
-              <div className="geo-rail-head">
-                <span>{hubs.length || 15} towns · the Carolinas</span>
-                {slug ? (
-                  <button
-                    className="geo-btn"
-                    style={{ padding: '2px 7px' }}
-                    onClick={() => {
-                      setSlug(null);
-                      setSelected(null);
-                    }}
-                  >
-                    map
-                  </button>
-                ) : null}
-              </div>
-              <div className="geo-hub-list">
-                {hubs.map((h) => (
-                  <button
-                    key={h.slug}
-                    className={`geo-hub${slug === h.slug ? ' selected' : ''}`}
-                    onClick={() => {
-                      setSlug(h.slug);
-                      setSelected(null);
-                    }}
-                  >
-                    <div className="n">
-                      {h.name}
-                      <span className="count">{h.agentCount}</span>
-                    </div>
-                    <div className="s">
-                      {h.city}, {h.state} · {h.placeCount} places
-                      {h.weather ? ` · ${Math.round(h.weather.tempF)}°F` : ''}
-                    </div>
-                  </button>
-                ))}
-                {!hubs.length ? (
-                  <div className="geo-empty" style={{ margin: 8 }}>
-                    Connecting to the town…
+          <Suspense fallback={<div className="tv-loading"><div className="tv-loading-card">Loading view…</div></div>}>
+            {mode === 'multicam' ? (
+              <MultiCamView
+                channels={directory?.channels ?? []}
+                hubs={hubs}
+                minute={shownMinute}
+                pinnedChannels={pinnedChannels}
+                activeKeys={activeKeys}
+                onTuneChannel={tuneToChannel}
+                onTogglePin={togglePin}
+              />
+            ) : mode === 'guide' ? (
+              <ChannelGuide
+                directory={directory}
+                hubs={hubs}
+                minute={shownMinute}
+                pinnedChannels={pinnedChannels}
+                onTuneChannel={tuneToChannel}
+                onTogglePin={togglePin}
+              />
+            ) : mode === 'admin' ? (
+              <AdminConsole
+                initialChannel={channel}
+                onSelectChannel={(ch) => setChannel(ch)}
+                onTuneChannel={tuneToChannel}
+                onExit={() => setMode('tv')}
+              />
+            ) : (
+              <div className="geo-main">
+                <aside className="geo-rail">
+                  <div className="geo-rail-head">
+                    <span>{hubs.length || 15} towns · the Carolinas</span>
+                    {slug ? (
+                      <button
+                        className="geo-btn"
+                        style={{ padding: '2px 7px' }}
+                        onClick={() => {
+                          setSlug(null);
+                          setSelected(null);
+                        }}
+                      >
+                        map
+                      </button>
+                    ) : null}
                   </div>
-                ) : null}
-              </div>
-            </aside>
+                  <div className="geo-hub-list">
+                    {hubs.map((h) => (
+                      <button
+                        key={h.slug}
+                        className={`geo-hub${slug === h.slug ? ' selected' : ''}`}
+                        onClick={() => {
+                          setSlug(h.slug);
+                          setSelected(null);
+                        }}
+                      >
+                        <div className="n">
+                          {h.name}
+                          <span className="count">{h.agentCount}</span>
+                        </div>
+                        <div className="s">
+                          {h.city}, {h.state} · {h.placeCount} places
+                          {h.weather ? ` · ${Math.round(h.weather.tempF)}°F` : ''}
+                        </div>
+                      </button>
+                    ))}
+                    {!hubs.length ? (
+                      <div className="geo-empty" style={{ margin: 8 }}>
+                        Connecting to the town…
+                      </div>
+                    ) : null}
+                  </div>
+                </aside>
 
-            <MapCanvas
-              hubs={hubs}
-              hub={hub}
-              residents={residents}
-              minute={shownMinute}
-              selectedIdx={selected}
-              weather={hubQ?.weather ?? null}
-              activeKeys={activeKeys}
-              onSelectHub={(s) => {
-                setSlug(s);
-                setSelected(null);
-              }}
-              onSelectAgent={(idx) => setSelected(idx)}
-            />
+                <MapCanvas
+                  hubs={hubs}
+                  hub={hub}
+                  residents={residents}
+                  minute={shownMinute}
+                  selectedIdx={selected}
+                  weather={hubQ?.weather ?? null}
+                  activeKeys={activeKeys}
+                  onSelectHub={(s) => {
+                    setSlug(s);
+                    setSelected(null);
+                  }}
+                  onSelectAgent={(idx) => setSelected(idx)}
+                />
 
-            <aside className="geo-panel">
-              <div className="geo-panel-scroll">
-                {resident && hub ? (
-                  <ResidentPanel
-                    resident={resident}
-                    hub={hub}
-                    minute={shownMinute}
-                    onClose={() => setSelected(null)}
-                    onWatchChannel={tuneToChannel}
-                  />
-                ) : hub ? (
-                  <TownPanel
-                    hub={hub}
-                    residents={residents}
-                    minute={shownMinute}
-                    chats={(chatsQ ?? []) as never}
-                    weather={hubQ?.weather ?? null}
-                    events={hubQ?.events ?? []}
-                    onPick={(idx) => setSelected(idx)}
-                    onWatchChannel={tuneToChannel}
-                    loadingChats={chatsQ === undefined}
-                  />
-                ) : (
-                  <Overview
-                    stats={stats}
-                    live={netFeed?.chats ?? []}
-                    posts={netFeed?.posts ?? []}
-                    onPick={(s) => setSlug(s)}
-                    onTuneChannel={tuneToChannel}
-                  />
-                )}
+                <aside className="geo-panel">
+                  <div className="geo-panel-scroll">
+                    {resident && hub ? (
+                      <ResidentPanel
+                        resident={resident}
+                        hub={hub}
+                        minute={shownMinute}
+                        onClose={() => setSelected(null)}
+                        onWatchChannel={tuneToChannel}
+                      />
+                    ) : hub ? (
+                      <TownPanel
+                        hub={hub}
+                        residents={residents}
+                        minute={shownMinute}
+                        chats={(chatsQ ?? []) as never}
+                        weather={hubQ?.weather ?? null}
+                        events={hubQ?.events ?? []}
+                        onPick={(idx) => setSelected(idx)}
+                        onWatchChannel={tuneToChannel}
+                        loadingChats={chatsQ === undefined}
+                      />
+                    ) : (
+                      <Overview
+                        stats={stats}
+                        live={netFeed?.chats ?? []}
+                        posts={netFeed?.posts ?? []}
+                        onPick={(s) => setSlug(s)}
+                        onTuneChannel={tuneToChannel}
+                      />
+                    )}
+                  </div>
+                </aside>
               </div>
-            </aside>
-          </div>
+            )}
+          </Suspense>
         )}
       </div>
 
       {showRecaps ? (
-        <RecapsPanel
-          hubs={hubs}
-          onClose={() => setShowRecaps(false)}
-          onTuneChannel={(ch) => {
-            setShowRecaps(false);
-            tuneToChannel(ch);
-          }}
-        />
+        <Suspense fallback={null}>
+          <RecapsPanel
+            hubs={hubs}
+            onClose={() => setShowRecaps(false)}
+            onTuneChannel={(ch) => {
+              setShowRecaps(false);
+              tuneToChannel(ch);
+            }}
+          />
+        </Suspense>
       ) : null}
 
       <footer className="geo-footer" />

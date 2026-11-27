@@ -1,0 +1,346 @@
+import type { HttpRouter } from 'convex/server';
+import { api } from '../_generated/api';
+import { httpAction } from '../_generated/server';
+
+/**
+ * Authenticated HTTP REST API (`/admin-api/*`) for connecting AI Town characters
+ * to real eSIMs and Gmail accounts from CLI scripts, phone-farm automation, or curl.
+ *
+ * Security invariants:
+ *   - Admin token MUST arrive in `Authorization: Bearer <token>` or `X-Admin-Token` header.
+ *   - Tokens in URL query strings (`?token=...`) are rejected with HTTP 400 so credentials
+ *     never leak into access logs, proxy traces, or browser history.
+ *   - Every response sets `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`.
+ */
+
+const JSON_HEADERS: Record<string, string> = {
+  'Content-Type': 'application/json; charset=utf-8',
+  'Cache-Control': 'no-store',
+  'X-Content-Type-Options': 'nosniff',
+};
+
+export function jsonAdminResponse(status: number, body: unknown): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: JSON_HEADERS,
+  });
+}
+
+export function extractAdminTokenFromRequest(
+  request: Request,
+): { ok: true; token: string } | { ok: false; status: number; error: string } {
+  const url = new URL(request.url);
+  if (url.searchParams.has('token') || url.searchParams.has('admin_token')) {
+    return {
+      ok: false,
+      status: 400,
+      error:
+        'Do not pass admin token in URL query parameters; use Authorization: Bearer <token> or X-Admin-Token header.',
+    };
+  }
+  const authHeader = request.headers.get('authorization') ?? '';
+  if (/^bearer\s+/i.test(authHeader)) {
+    const bearer = authHeader.replace(/^bearer\s+/i, '').trim();
+    if (bearer) return { ok: true, token: bearer };
+  }
+  const headerToken = (request.headers.get('x-admin-token') ?? '').trim();
+  if (headerToken) {
+    return { ok: true, token: headerToken };
+  }
+  return {
+    ok: false,
+    status: 401,
+    error: 'Missing admin token. Pass Authorization: Bearer <token> or X-Admin-Token header.',
+  };
+}
+
+export function classifyAdminHttpError(err: unknown): { status: number; error: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  const cleaned = raw
+    .replace(/^\[CONVEX [^\]]+\]\s*/i, '')
+    .replace(/^Uncaught Error:\s*/i, '')
+    .split('\n')[0]
+    .trim();
+
+  if (/No ADMIN_TOKEN set/i.test(cleaned)) {
+    return { status: 503, error: cleaned };
+  }
+  if (/Admin token rejected/i.test(cleaned)) {
+    return { status: 401, error: 'Admin token rejected' };
+  }
+  if (/not found/i.test(cleaned)) {
+    return { status: 404, error: cleaned };
+  }
+  if (/already (connected|bound|assigned)/i.test(cleaned)) {
+    return { status: 409, error: cleaned };
+  }
+  return { status: 400, error: cleaned || 'Invalid admin request' };
+}
+
+function parseLocatorFromUrl(url: URL): {
+  channelNumber?: number;
+  hubSlug?: string;
+  idx?: number;
+} {
+  const chRaw = url.searchParams.get('ch') ?? url.searchParams.get('channelNumber');
+  const hubSlug = url.searchParams.get('hub') ?? url.searchParams.get('hubSlug') ?? undefined;
+  const idxRaw = url.searchParams.get('idx');
+  const out: { channelNumber?: number; hubSlug?: string; idx?: number } = {};
+  if (chRaw !== null && chRaw.trim() !== '') {
+    const ch = Number(chRaw);
+    if (!Number.isFinite(ch)) throw new Error(`Invalid channel number "${chRaw}"`);
+    out.channelNumber = Math.floor(ch);
+  }
+  if (hubSlug) out.hubSlug = hubSlug.trim();
+  if (idxRaw !== null && idxRaw.trim() !== '') {
+    const idx = Number(idxRaw);
+    if (!Number.isFinite(idx)) throw new Error(`Invalid resident idx "${idxRaw}"`);
+    out.idx = Math.floor(idx);
+  }
+  return out;
+}
+
+async function parseJsonBody(request: Request): Promise<Record<string, any>> {
+  const text = await request.text();
+  if (!text.trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('Request body must be valid JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Request JSON body must be an object');
+  }
+  const obj = { ...(parsed as Record<string, any>) };
+  delete obj.token;
+  return obj;
+}
+
+function withAdminAuth(
+  fn: (ctx: any, request: Request, token: string, url: URL) => Promise<unknown>,
+) {
+  return httpAction(async (ctx, request) => {
+    const auth = extractAdminTokenFromRequest(request);
+    if (!auth.ok) {
+      return jsonAdminResponse(auth.status, { ok: false, error: auth.error });
+    }
+    try {
+      const url = new URL(request.url);
+      const result = await fn(ctx, request, auth.token, url);
+      return jsonAdminResponse(200, result);
+    } catch (err) {
+      const mapped = classifyAdminHttpError(err);
+      return jsonAdminResponse(mapped.status, { ok: false, error: mapped.error });
+    }
+  });
+}
+
+export function registerAdminHttpRoutes(http: HttpRouter): void {
+  http.route({
+    path: '/admin-api/health',
+    method: 'GET',
+    handler: httpAction(async (_ctx, request) => {
+      const url = new URL(request.url);
+      if (url.searchParams.has('token') || url.searchParams.has('admin_token')) {
+        return jsonAdminResponse(400, {
+          ok: false,
+          error: 'Do not pass admin token in URL query parameters.',
+        });
+      }
+      return jsonAdminResponse(200, {
+        ok: true,
+        service: 'aitown-admin-backend',
+        authRequired: true,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/overview',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token) =>
+      ctx.runQuery(api.geo.admin.overview, { token }),
+    ),
+  });
+
+  http.route({
+    path: '/admin-api/characters',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const hubSlug = url.searchParams.get('hub') ?? url.searchParams.get('hubSlug') ?? undefined;
+      const search = url.searchParams.get('q') ?? url.searchParams.get('search') ?? undefined;
+      const filter = url.searchParams.get('filter') ?? undefined;
+      const limitRaw = url.searchParams.get('limit');
+      const offsetRaw = url.searchParams.get('offset');
+      return ctx.runQuery(api.geo.admin.listCharacters, {
+        token,
+        hubSlug: hubSlug || undefined,
+        search: search || undefined,
+        filter: filter || undefined,
+        limit: limitRaw ? Number(limitRaw) : undefined,
+        offset: offsetRaw ? Number(offsetRaw) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/characters/detail',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const secretsParam = url.searchParams.get('secrets') ?? url.searchParams.get('includeSecrets');
+      const includeSecrets = secretsParam === '1' || secretsParam === 'true';
+      return ctx.runQuery(api.geo.admin.getCharacterConnection, {
+        token,
+        ...loc,
+        includeSecrets,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/characters/totp',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      return ctx.runQuery(api.geo.admin.generateTotp, {
+        token,
+        ...loc,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/characters/esim',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.admin.connectEsim, {
+        token,
+        ...(body as any),
+      });
+    }),
+  });
+
+  const disconnectEsimAction = withAdminAuth(async (ctx, req, token, url) => {
+    const loc = parseLocatorFromUrl(url);
+    const body = await parseJsonBody(req);
+    return ctx.runMutation(api.geo.admin.disconnectEsim, {
+      token,
+      ...loc,
+      ...(body as any),
+    });
+  });
+
+  http.route({
+    path: '/admin-api/characters/esim/disconnect',
+    method: 'POST',
+    handler: disconnectEsimAction,
+  });
+
+  http.route({
+    path: '/admin-api/characters/esim',
+    method: 'DELETE',
+    handler: disconnectEsimAction,
+  });
+
+  http.route({
+    path: '/admin-api/characters/gmail',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.admin.connectGmail, {
+        token,
+        ...(body as any),
+      });
+    }),
+  });
+
+  const disconnectGmailAction = withAdminAuth(async (ctx, req, token, url) => {
+    const loc = parseLocatorFromUrl(url);
+    const body = await parseJsonBody(req);
+    return ctx.runMutation(api.geo.admin.disconnectGmail, {
+      token,
+      ...loc,
+      ...(body as any),
+    });
+  });
+
+  http.route({
+    path: '/admin-api/characters/gmail/disconnect',
+    method: 'POST',
+    handler: disconnectGmailAction,
+  });
+
+  http.route({
+    path: '/admin-api/characters/gmail',
+    method: 'DELETE',
+    handler: disconnectGmailAction,
+  });
+
+  http.route({
+    path: '/admin-api/characters/gmail/verify',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.admin.verifyGmailConnection, {
+        token,
+        ...loc,
+        ...(body as any),
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/pool',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token) =>
+      ctx.runQuery(api.geo.admin.listPool, { token }),
+    ),
+  });
+
+  http.route({
+    path: '/admin-api/pool/import',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.admin.importPool, {
+        token,
+        ...(body as any),
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/pool/assign',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.admin.assignFromPool, {
+        token,
+        ...(body as any),
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/export',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const hubSlug = url.searchParams.get('hub') ?? url.searchParams.get('hubSlug') ?? undefined;
+      const onlyConnectedParam = url.searchParams.get('onlyConnected');
+      const secretsParam = url.searchParams.get('secrets') ?? url.searchParams.get('includeSecrets');
+      return ctx.runQuery(api.geo.admin.exportBindings, {
+        token,
+        hubSlug: hubSlug || undefined,
+        onlyConnected:
+          onlyConnectedParam === null
+            ? true
+            : onlyConnectedParam !== '0' && onlyConnectedParam !== 'false',
+        includeSecrets: secretsParam === '1' || secretsParam === 'true',
+      });
+    }),
+  });
+}

@@ -1,0 +1,31 @@
+{
+  "project": "ai-town-admin-esim-gmail",
+  "targetDomain": "https://aitown.tv",
+  "userStories": [
+    {
+      "id": "ADM-1",
+      "title": "Domain validators, RFC 6238 TOTP, masking, and Convex eSIM/Gmail/audit schema",
+      "passes": true
+    },
+    {
+      "id": "ADM-2",
+      "title": "Admin-gated Convex queries, mutations, pool allocation, and uniqueness invariants",
+      "passes": true
+    },
+    {
+      "id": "ADM-3",
+      "title": "REST HTTP /admin-api/* routes and aitown-serve.mjs reverse proxy",
+      "passes": true
+    },
+    {
+      "id": "ADM-4",
+      "title": "aitown.tv /admin Console UI and upgraded per-resident AdminPanel",
+      "passes": true
+    },
+    {
+      "id": "ADM-5",
+      "title": "Two-axis code review, local full suite, spark deploy, and live aitown.tv verification",
+      "passes": true
+    }
+  ]
+}
