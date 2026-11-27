@@ -514,4 +514,33 @@ export const geoTables = {
     .index('recent', ['createdAt'])
     .index('character', ['hubSlug', 'idx', 'createdAt'])
     .index('channel', ['channelNumber', 'createdAt']),
+
+  /**
+   * Admin-only real-world communications ledger (outbound/inbound Gmail & SMS).
+   * Public simulation tables (`geoMemories`, `residentState`) receive only PII-scrubbed
+   * summaries; unmasked addresses and message bodies stay strictly inside `characterComms`.
+   */
+  characterComms: defineTable({
+    hubSlug: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    characterName: v.string(),
+    direction: v.string(), // 'outbound' | 'inbound'
+    channel: v.string(), // 'gmail' | 'sms'
+    peerAddress: v.string(),
+    subject: v.optional(v.string()),
+    body: v.string(),
+    status: v.string(), // 'queued' | 'sending' | 'sent' | 'received' | 'failed'
+    deviceId: v.optional(v.string()),
+    fromAddress: v.optional(v.string()),
+    externalId: v.optional(v.string()),
+    error: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('character', ['hubSlug', 'idx', 'createdAt'])
+    .index('channelNum', ['channelNumber', 'createdAt'])
+    .index('outbox', ['channel', 'status', 'createdAt'])
+    .index('outboxDevice', ['channel', 'status', 'deviceId', 'createdAt'])
+    .index('externalId', ['externalId']),
 };

@@ -1,10 +1,58 @@
 import './admin.css';
-import { useConvex, useMutation, useQuery } from 'convex/react';
+import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
+import { makeFunctionReference } from 'convex/server';
 import { useEffect, useMemo, useState } from 'react';
 import { api } from '../../convex/_generated/api';
 import { generateTotpCode } from '../../convex/geo/identityVault';
 import FaceImage from './FaceImage';
 import { formatCh } from './types';
+
+type CommHistoryItem = {
+  _id: string;
+  channel: string;
+  direction: string;
+  status: string;
+  peerAddress?: string;
+  maskedPeerAddress: string;
+  deviceId?: string;
+  createdAt: number;
+  subject?: string;
+  body: string;
+  error?: string;
+};
+
+const listCharacterCommsRef = makeFunctionReference<
+  'query',
+  { token: string; channelNumber: number; limit?: number; includeSecrets?: boolean },
+  { items: CommHistoryItem[] }
+>('geo/realComms:listCharacterComms');
+
+const queueCharacterSmsRef = makeFunctionReference<
+  'mutation',
+  { token: string; channelNumber: number; toPhone: string; body: string },
+  { maskedPeerAddress: string }
+>('geo/realComms:queueCharacterSms');
+
+const sendCharacterGmailRef = makeFunctionReference<
+  'action',
+  {
+    token: string;
+    channelNumber: number;
+    toEmail: string;
+    subject?: string;
+    body?: string;
+    draftWithLlm?: boolean;
+    prompt?: string;
+    dryRun?: boolean;
+  },
+  { dryRun?: boolean; subject?: string; body?: string; email?: string; messageId?: string }
+>('geo/realCommsNode:sendCharacterGmail');
+
+const pollCharacterGmailInboxRef = makeFunctionReference<
+  'action',
+  { token: string; channelNumber: number; maxMessages?: number },
+  { email: string; ingested: number; unseenTotal: number }
+>('geo/realCommsNode:pollCharacterGmailInbox');
 
 type RosterFilter =
   | 'all'
@@ -91,6 +139,17 @@ export default function AdminConsole({
         }
       : 'skip',
   );
+  const commsHistory = useQuery(
+    listCharacterCommsRef,
+    unlocked
+      ? {
+          token,
+          channelNumber: selectedCh,
+          limit: 20,
+          includeSecrets: revealSecrets,
+        }
+      : 'skip',
+  );
 
   const connectEsimMut = useMutation(api.geo.admin.connectEsim);
   const disconnectEsimMut = useMutation(api.geo.admin.disconnectEsim);
@@ -99,6 +158,9 @@ export default function AdminConsole({
   const verifyGmailMut = useMutation(api.geo.admin.verifyGmailConnection);
   const importPoolMut = useMutation(api.geo.admin.importPool);
   const assignFromPoolMut = useMutation(api.geo.admin.assignFromPool);
+  const queueSmsMut = useMutation(queueCharacterSmsRef);
+  const sendGmailAct = useAction(sendCharacterGmailRef);
+  const pollGmailAct = useAction(pollCharacterGmailInboxRef);
 
   // Selected character form state — eSIM
   const [esimForm, setEsimForm] = useState({
@@ -136,10 +198,23 @@ export default function AdminConsole({
     reassign: false,
   });
 
+  const [emailDraft, setEmailDraft] = useState({
+    toEmail: '',
+    subject: '',
+    body: '',
+    prompt: '',
+  });
+  const [smsDraft, setSmsDraft] = useState({
+    toPhone: '',
+    body: '',
+  });
+
   // Reset secret reveal & clear flash when switching characters
   useEffect(() => {
     setRevealSecrets(false);
     setFlash(null);
+    setEmailDraft({ toEmail: '', subject: '', body: '', prompt: '' });
+    setSmsDraft({ toPhone: '', body: '' });
   }, [selectedCh]);
 
   // Populate forms when detail changes
@@ -439,6 +514,91 @@ export default function AdminConsole({
       setFlash({ kind: 'ok', text: `Copied ${label} to clipboard.` });
     } catch {
       setFlash({ kind: 'err', text: `Clipboard write blocked by browser.` });
+    }
+  }
+
+  async function handleSendGmail(mode: 'send' | 'llm-send' | 'dry-run') {
+    if (!emailDraft.toEmail.trim()) {
+      setFlash({ kind: 'err', text: 'Enter a recipient email address first.' });
+      return;
+    }
+    setBusyAction(`email-${mode}`);
+    setFlash(null);
+    try {
+      const res: any = await sendGmailAct({
+        token,
+        channelNumber: selectedCh,
+        toEmail: emailDraft.toEmail.trim(),
+        subject: emailDraft.subject.trim() || undefined,
+        body: emailDraft.body.trim() || undefined,
+        draftWithLlm: mode === 'llm-send' || mode === 'dry-run',
+        prompt: emailDraft.prompt.trim() || undefined,
+        dryRun: mode === 'dry-run',
+      });
+      if (res.dryRun) {
+        setEmailDraft((prev) => ({
+          ...prev,
+          subject: res.subject ?? prev.subject,
+          body: res.body ?? prev.body,
+        }));
+        setFlash({
+          kind: 'ok',
+          text: `Drafted email in ${detail?.character.name ?? formatCh(selectedCh)}'s voice. Review and click Send Real Email.`,
+        });
+      } else {
+        setEmailDraft((prev) => ({ ...prev, body: '', prompt: '' }));
+        setFlash({
+          kind: 'ok',
+          text: `Sent real Gmail from ${detail?.gmail?.email ?? formatCh(selectedCh)}.`,
+        });
+      }
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handlePollGmail() {
+    setBusyAction('email-poll');
+    setFlash(null);
+    try {
+      const res: any = await pollGmailAct({
+        token,
+        channelNumber: selectedCh,
+        maxMessages: 5,
+      });
+      setFlash({
+        kind: 'ok',
+        text: `Polled ${res.email}: ${res.ingested} new unseen emails ingested (${res.unseenTotal} unseen in inbox).`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleQueueSms(e: React.FormEvent) {
+    e.preventDefault();
+    setBusyAction('sms-send');
+    setFlash(null);
+    try {
+      const res = await queueSmsMut({
+        token,
+        channelNumber: selectedCh,
+        toPhone: smsDraft.toPhone,
+        body: smsDraft.body,
+      });
+      setSmsDraft((prev) => ({ ...prev, body: '' }));
+      setFlash({
+        kind: 'ok',
+        text: `Queued real SMS to ${res.maskedPeerAddress} for phone-farm Gammu dispatch.`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
     }
   }
 
@@ -1486,6 +1646,246 @@ export default function AdminConsole({
                 </div>
               </div>
 
+              {/* ==================== LIVE REAL GMAIL & SMS COMMS ==================== */}
+              <div className="adm-card adm-comms-card">
+                <div className="adm-card-head">
+                  <div>
+                    <div className="adm-card-title">
+                      Live Character Comms (Real Gmail SMTPS/IMAPS &amp; Phone-Farm SMS)
+                    </div>
+                    <div className="geo-hint" style={{ margin: 0 }}>
+                      Outbound and inbound messages update character memories with automatic PII/OTP
+                      scrubbing on public TV fields.
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                    {detail.gmail ? (
+                      <button
+                        type="button"
+                        className="geo-btn"
+                        disabled={busyAction === 'email-poll'}
+                        onClick={handlePollGmail}
+                      >
+                        {busyAction === 'email-poll' ? 'Polling IMAPS...' : 'Poll Gmail Inbox'}
+                      </button>
+                    ) : null}
+                    <span className="adm-badge mono">
+                      {(commsHistory?.items.length ?? 0)} messages
+                    </span>
+                  </div>
+                </div>
+
+                <div className="adm-comms-split">
+                  {/* Gmail composer */}
+                  <div className="adm-comms-pane">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                      <b style={{ fontSize: 12.5 }}>Send Real Gmail</b>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                        {detail.gmail ? detail.gmail.email : 'Connect Gmail first'}
+                      </span>
+                    </div>
+                    <div className="adm-field">
+                      <label htmlFor="adm-email-to">To Email</label>
+                      <input
+                        id="adm-email-to"
+                        className="adm-input mono"
+                        type="email"
+                        disabled={!detail.gmail}
+                        value={emailDraft.toEmail}
+                        onChange={(e) => setEmailDraft({ ...emailDraft, toEmail: e.target.value })}
+                        placeholder="recipient@domain.com"
+                      />
+                    </div>
+                    <div className="adm-field">
+                      <label htmlFor="adm-email-subject">Subject</label>
+                      <input
+                        id="adm-email-subject"
+                        className="adm-input"
+                        disabled={!detail.gmail}
+                        value={emailDraft.subject}
+                        onChange={(e) => setEmailDraft({ ...emailDraft, subject: e.target.value })}
+                        placeholder={`Note from ${detail.character.name}`}
+                      />
+                    </div>
+                    <div className="adm-field">
+                      <label htmlFor="adm-email-prompt">
+                        Optional Character Prompt (for AI voice draft)
+                      </label>
+                      <input
+                        id="adm-email-prompt"
+                        className="adm-input"
+                        disabled={!detail.gmail}
+                        value={emailDraft.prompt}
+                        onChange={(e) => setEmailDraft({ ...emailDraft, prompt: e.target.value })}
+                        placeholder="Confirm Tuesday coffee meetup in Charlotte..."
+                      />
+                    </div>
+                    <div className="adm-field">
+                      <label htmlFor="adm-email-body">Body</label>
+                      <textarea
+                        id="adm-email-body"
+                        className="adm-textarea"
+                        rows={3}
+                        disabled={!detail.gmail}
+                        value={emailDraft.body}
+                        onChange={(e) => setEmailDraft({ ...emailDraft, body: e.target.value })}
+                        placeholder="Plain-text message sent via smtp.gmail.com:465..."
+                      />
+                    </div>
+                    <div className="adm-btn-row">
+                      <button
+                        type="button"
+                        className="geo-btn active"
+                        disabled={
+                          !detail.gmail ||
+                          !emailDraft.toEmail.trim() ||
+                          !emailDraft.body.trim() ||
+                          busyAction !== null
+                        }
+                        onClick={() => handleSendGmail('send')}
+                      >
+                        {busyAction === 'email-send' ? 'Sending SMTPS...' : 'Send Real Email'}
+                      </button>
+                      <button
+                        type="button"
+                        className="geo-btn"
+                        disabled={!detail.gmail || !emailDraft.toEmail.trim() || busyAction !== null}
+                        onClick={() => handleSendGmail('dry-run')}
+                      >
+                        {busyAction === 'email-dry-run' ? 'Drafting...' : 'Draft in Voice'}
+                      </button>
+                      <button
+                        type="button"
+                        className="geo-btn"
+                        disabled={
+                          !detail.gmail ||
+                          !emailDraft.toEmail.trim() ||
+                          !emailDraft.prompt.trim() ||
+                          busyAction !== null
+                        }
+                        onClick={() => handleSendGmail('llm-send')}
+                      >
+                        {busyAction === 'email-llm-send' ? 'Drafting & Sending...' : 'Draft & Send'}
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Real SMS composer */}
+                  <form onSubmit={handleQueueSms} className="adm-comms-pane">
+                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                      <b style={{ fontSize: 12.5 }}>Queue Real eSIM SMS</b>
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--muted)' }}>
+                        {detail.esim ? detail.esim.maskedPhone : 'Connect eSIM first'}
+                      </span>
+                    </div>
+                    <div className="adm-field">
+                      <label htmlFor="adm-sms-to">Recipient Mobile (+1 NANP, non-VOIP)</label>
+                      <input
+                        id="adm-sms-to"
+                        className="adm-input mono"
+                        required
+                        disabled={!detail.esim}
+                        value={smsDraft.toPhone}
+                        onChange={(e) => setSmsDraft({ ...smsDraft, toPhone: e.target.value })}
+                        placeholder="+17043429911"
+                      />
+                    </div>
+                    <div className="adm-field">
+                      <label htmlFor="adm-sms-body">
+                        SMS Text (max 459 chars / 3 GSM-7 segments)
+                      </label>
+                      <textarea
+                        id="adm-sms-body"
+                        className="adm-textarea"
+                        rows={5}
+                        required
+                        maxLength={459}
+                        disabled={!detail.esim}
+                        value={smsDraft.body}
+                        onChange={(e) => setSmsDraft({ ...smsDraft, body: e.target.value })}
+                        placeholder="Queued to /admin-api/comms/sms-outbox for phone-farm Gammu modem..."
+                      />
+                    </div>
+                    <div className="adm-btn-row">
+                      <button
+                        type="submit"
+                        className="geo-btn active"
+                        disabled={
+                          !detail.esim ||
+                          !smsDraft.toPhone.trim() ||
+                          !smsDraft.body.trim() ||
+                          busyAction !== null
+                        }
+                      >
+                        {busyAction === 'sms-send' ? 'Queueing...' : 'Queue Real SMS'}
+                      </button>
+                      <span className="geo-hint mono" style={{ margin: 0 }}>
+                        {smsDraft.body.length}/459
+                      </span>
+                    </div>
+                  </form>
+                </div>
+
+                <div className="adm-comms-log">
+                  <div className="geo-kicker">
+                    Recent Real-World Messages ({revealSecrets ? 'Unmasked' : 'PII Masked'})
+                  </div>
+                  {commsHistory === undefined ? (
+                    <div className="geo-hint" style={{ margin: 0 }}>
+                      Loading real-world message history...
+                    </div>
+                  ) : commsHistory.items.length === 0 ? (
+                    <div className="geo-hint" style={{ margin: 0 }}>
+                      No real emails or SMS messages recorded for {detail.character.name} yet.
+                    </div>
+                  ) : (
+                    commsHistory.items.map((msg) => (
+                      <div key={msg._id} className="adm-comm-row">
+                        <div className="adm-comm-meta">
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                            <span
+                              className={`adm-badge ${
+                                msg.status === 'sent' || msg.status === 'received'
+                                  ? 'ok'
+                                  : msg.status === 'failed'
+                                    ? 'err'
+                                    : 'warn'
+                              }`}
+                            >
+                              {msg.channel} · {msg.direction} · {msg.status}
+                            </span>
+                            <span className="mono">
+                              {revealSecrets && msg.peerAddress
+                                ? msg.peerAddress
+                                : msg.maskedPeerAddress}
+                            </span>
+                            {msg.deviceId ? (
+                              <span className="mono" style={{ color: 'var(--muted)', fontSize: 11 }}>
+                                ({msg.deviceId})
+                              </span>
+                            ) : null}
+                          </div>
+                          <span className="mono" style={{ color: 'var(--muted)', fontSize: 11 }}>
+                            {new Date(msg.createdAt).toLocaleString()}
+                          </span>
+                        </div>
+                        {msg.subject ? (
+                          <div style={{ fontWeight: 600 }}>{msg.subject}</div>
+                        ) : null}
+                        <div style={{ color: 'var(--muted)', whiteSpace: 'pre-wrap' }}>
+                          {msg.body}
+                        </div>
+                        {msg.error ? (
+                          <div className="mono" style={{ color: '#f08c7a', fontSize: 11 }}>
+                            Error: {msg.error}
+                          </div>
+                        ) : null}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+
               {/* Redacted Character Audit Trail */}
               <div className="adm-audit-list">
                 <div className="geo-kicker" style={{ marginBottom: 8 }}>
@@ -1704,7 +2104,19 @@ curl -sS -X POST "${origin}/admin-api/characters/gmail" \\
   -d '{"channelNumber":${selectedCh},"email":"resident@gmail.com","totpSecret":"JBSWY3DPEHPK3PXP"}'
 
 # 4. Generate live 6-digit RFC 6238 2FA code for CH ${selectedCh}
-curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/characters/totp?ch=${selectedCh}"`;
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/characters/totp?ch=${selectedCh}"
+
+# 5. Send real Gmail (SMTPS) or poll inbox (IMAPS) for CH ${selectedCh}
+curl -sS -X POST "${origin}/admin-api/comms/email/send" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
+  -d '{"channelNumber":${selectedCh},"toEmail":"peer@domain.com","subject":"Hello","body":"Hi from AI Town"}'
+curl -sS -X POST "${origin}/admin-api/comms/email/poll?ch=${selectedCh}" -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# 6. Queue real SMS & claim outbox from phone-farm Gammu bridge
+curl -sS -X POST "${origin}/admin-api/comms/sms/send" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
+  -d '{"channelNumber":${selectedCh},"toPhone":"+17043429911","body":"On my way"}'
+curl -sS -X POST "${origin}/admin-api/comms/sms-claim" -H "Authorization: Bearer $ADMIN_TOKEN"`;
 
   return (
     <div className="adm-modal-scrim" onClick={onClose}>

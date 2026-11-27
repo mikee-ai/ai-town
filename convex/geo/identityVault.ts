@@ -37,6 +37,26 @@ const TOLL_FREE_AREA_CODES = new Set([
   '888',
 ]);
 
+const NON_GEOGRAPHIC_OR_PREMIUM_NPAS = new Set([
+  '500',
+  '521',
+  '522',
+  '523',
+  '524',
+  '525',
+  '526',
+  '527',
+  '528',
+  '529',
+  '533',
+  '544',
+  '566',
+  '577',
+  '588',
+  '710',
+  '900',
+]);
+
 const BANNED_VOIP_CARRIER_PATTERNS = [
   /\bgoogle\s*voice\b/i,
   /\btwilio\b/i,
@@ -85,8 +105,10 @@ export function normalizeNanpPhone(raw: string): string {
   if (exchange.slice(1) === '11') {
     throw new Error(`Exchange ${exchange} is an N11 service code, not a mobile line`);
   }
-  if (TOLL_FREE_AREA_CODES.has(area)) {
-    throw new Error(`Area code ${area} is toll-free; real eSIMs require a geographic mobile number`);
+  if (TOLL_FREE_AREA_CODES.has(area) || NON_GEOGRAPHIC_OR_PREMIUM_NPAS.has(area)) {
+    throw new Error(
+      `Area code ${area} is toll-free, non-geographic VOIP, or premium-rate; real eSIMs require a geographic mobile number`,
+    );
   }
   const lineNum = Number(line);
   if (exchange === '555' && lineNum >= 100 && lineNum <= 199) {
@@ -489,12 +511,18 @@ export function redactAuditDetails(details: Record<string, unknown>): Record<str
       out[`has_${key}`] = Boolean(value);
       continue;
     }
-    if (key === 'phoneNumber' && typeof value === 'string') {
+    if (
+      (key === 'phoneNumber' || key === 'recoveryPhone' || key === 'toPhone' || key === 'fromPhone') &&
+      typeof value === 'string'
+    ) {
       out[key] = maskPhone(value);
       continue;
     }
-    if (key === 'recoveryPhone' && typeof value === 'string') {
-      out[key] = maskPhone(value);
+    if (
+      (key === 'peerAddress' || key === 'fromAddress' || key === 'toAddress') &&
+      typeof value === 'string'
+    ) {
+      out[key] = value.includes('@') ? maskEmail(value) : maskPhone(value);
       continue;
     }
     if (key === 'iccid' && typeof value === 'string') {
@@ -505,8 +533,18 @@ export function redactAuditDetails(details: Record<string, unknown>): Record<str
       out[key] = maskLpaUri(value);
       continue;
     }
-    if ((key === 'email' || key === 'recoveryEmail') && typeof value === 'string') {
+    if (
+      (key === 'email' || key === 'recoveryEmail' || key === 'toEmail' || key === 'fromEmail') &&
+      typeof value === 'string'
+    ) {
       out[key] = maskEmail(value);
+      continue;
+    }
+    if (key === 'error' && typeof value === 'string') {
+      out[key] = value
+        .replace(/[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@([a-z0-9-]+\.)+[a-z]{2,63}/gi, '[email]')
+        .replace(/(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b/g, '[phone]')
+        .replace(/\b\d{4,22}\b/g, '[redacted]');
       continue;
     }
     out[key] = value;

@@ -343,4 +343,121 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
       });
     }),
   });
+
+  /* ==================== REAL GMAIL & SMS COMMS ROUTES ==================== */
+
+  http.route({
+    path: '/admin-api/comms/history',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const limitRaw = url.searchParams.get('limit');
+      const secretsParam = url.searchParams.get('secrets') ?? url.searchParams.get('includeSecrets');
+      return ctx.runQuery(api.geo.realComms.listCharacterComms, {
+        token,
+        ...loc,
+        limit: limitRaw ? Number(limitRaw) : undefined,
+        includeSecrets: secretsParam === '1' || secretsParam === 'true',
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/sms/send',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.realComms.queueCharacterSms, {
+        token,
+        ...loc,
+        ...(body as any),
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/sms-outbox',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const deviceId = url.searchParams.get('deviceId') ?? undefined;
+      const limitRaw = url.searchParams.get('limit');
+      const secretsParam = url.searchParams.get('secrets') ?? url.searchParams.get('includeSecrets');
+      return ctx.runQuery(api.geo.realComms.listSmsOutbox, {
+        token,
+        deviceId: deviceId || undefined,
+        limit: limitRaw ? Number(limitRaw) : undefined,
+        includeSecrets: secretsParam === '1' || secretsParam === 'true',
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/sms-claim',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const body = await parseJsonBody(req);
+      const deviceId = (body.deviceId as string | undefined) ?? url.searchParams.get('deviceId') ?? undefined;
+      const limitRaw = body.limit ?? url.searchParams.get('limit');
+      return ctx.runMutation(api.geo.realComms.claimSmsOutbox, {
+        token,
+        deviceId: deviceId || undefined,
+        limit: limitRaw !== undefined && limitRaw !== null ? Number(limitRaw) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/sms-ack',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.realComms.ackSmsDelivery, {
+        token,
+        ...(body as any),
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/inbound',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.realComms.ingestInboundComm, {
+        token,
+        ...loc,
+        ...(body as any),
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/email/send',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const body = await parseJsonBody(req);
+      return ctx.runAction(api.geo.realCommsNode.sendCharacterGmail, {
+        token,
+        ...loc,
+        ...(body as any),
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/email/poll',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const body = await parseJsonBody(req);
+      return ctx.runAction(api.geo.realCommsNode.pollCharacterGmailInbox, {
+        token,
+        ...loc,
+        ...(body as any),
+      });
+    }),
+  });
 }

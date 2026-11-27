@@ -328,7 +328,7 @@ function formatCharacterSummary(resident: any) {
   };
 }
 
-async function resolveResident(db: DatabaseReader, loc: CharacterLocator) {
+export async function resolveResident(db: DatabaseReader, loc: CharacterLocator) {
   if (loc.channelNumber !== undefined) {
     const ch = Math.floor(loc.channelNumber);
     const hit = await db
@@ -350,7 +350,7 @@ async function resolveResident(db: DatabaseReader, loc: CharacterLocator) {
   throw new Error('Provide either channelNumber or both hubSlug and idx to select a character');
 }
 
-async function writeAudit(
+export async function writeAudit(
   db: DatabaseWriter,
   entry: {
     action: string;
@@ -1487,6 +1487,9 @@ export const adminHandlers = {
         planName?: string;
         status?: string;
         refillIntervalDays?: number;
+        nextRefillAt?: number;
+        lastActivityAt?: number;
+        activatedAt?: number;
         notes?: string;
       }>;
       gmails?: Array<{
@@ -1501,6 +1504,7 @@ export const adminHandlers = {
         recoveryPhone?: string;
         oauthRefreshToken?: string;
         localGuideLevel?: number;
+        challengeCount?: number;
         warmupStatus?: string;
         proxyEndpoint?: string;
         deviceId?: string;
@@ -1578,9 +1582,9 @@ export const adminHandlers = {
         planName: cleanOptionalText(item.planName, 120) ?? existing?.planName,
         status: 'unassigned' as const,
         refillIntervalDays,
-        nextRefillAt: existing?.nextRefillAt,
-        lastActivityAt: existing?.lastActivityAt,
-        activatedAt: existing?.activatedAt,
+        nextRefillAt: item.nextRefillAt ?? existing?.nextRefillAt,
+        lastActivityAt: item.lastActivityAt ?? existing?.lastActivityAt,
+        activatedAt: item.activatedAt ?? existing?.activatedAt,
         notes: cleanOptionalText(item.notes, 2000) ?? existing?.notes,
         updatedAt: nowMs,
         updatedBy: args.actor ?? 'admin',
@@ -1623,7 +1627,7 @@ export const adminHandlers = {
         .first();
       if (existing && existing.hubSlug !== undefined && existing.warmupStatus !== 'unassigned') {
         throw new Error(
-          `Cannot import ${normalized.email} into pool: already bound to CH ${existing.channelNumber ?? '?'}`,
+          `Cannot import ${maskEmail(normalized.email)} into pool: already bound to CH ${existing.channelNumber ?? '?'}`,
         );
       }
 
@@ -1650,7 +1654,10 @@ export const adminHandlers = {
             ? Math.max(0, Math.min(10, Math.floor(item.localGuideLevel)))
             : existing?.localGuideLevel,
         warmupStatus: 'unassigned' as const,
-        challengeCount: existing?.challengeCount ?? 0,
+        challengeCount:
+          item.challengeCount !== undefined && Number.isFinite(item.challengeCount)
+            ? Math.max(0, Math.floor(item.challengeCount))
+            : (existing?.challengeCount ?? 0),
         proxyEndpoint: cleanOptionalText(item.proxyEndpoint, 200) ?? existing?.proxyEndpoint,
         deviceId: cleanOptionalText(item.deviceId, 80) ?? existing?.deviceId,
         lastVerifiedAt: existing?.lastVerifiedAt,
@@ -2131,6 +2138,9 @@ export const importPool = mutation({
           planName: v.optional(v.string()),
           status: v.optional(v.string()),
           refillIntervalDays: v.optional(v.number()),
+          nextRefillAt: v.optional(v.number()),
+          lastActivityAt: v.optional(v.number()),
+          activatedAt: v.optional(v.number()),
           notes: v.optional(v.string()),
         }),
       ),
@@ -2149,6 +2159,7 @@ export const importPool = mutation({
           recoveryPhone: v.optional(v.string()),
           oauthRefreshToken: v.optional(v.string()),
           localGuideLevel: v.optional(v.number()),
+          challengeCount: v.optional(v.number()),
           warmupStatus: v.optional(v.string()),
           proxyEndpoint: v.optional(v.string()),
           deviceId: v.optional(v.string()),

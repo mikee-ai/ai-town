@@ -1,0 +1,1005 @@
+#!/usr/bin/env python3
+"""Phone-Farm <-> AI Town (`aitown.tv`) Identity Vault Sync & Gammu SMS Bridge.
+
+Bridges `phone-farm` (real MNO/MVNO SIM ledger via `sim-bank.py`, Postgres
+`accounts`/`persons`, and `sms-gateway.py` / `gammu` USB modems) to `aitown.tv`:
+
+  1. `status`          : Compare `aitown.tv` vault & SMS outbox metrics with local
+                         `phone-farm` SIM ledger / Postgres inventory (redacted).
+  2. `sync-identities` : Validate & push real SIMs (`sim-bank.py`, P11 non-VOIP)
+                         and warmed Gmail accounts (`accounts` + `persons`) into
+                         `POST /admin-api/pool/import` (`--dry-run` by default).
+  3. `pump-sms`        : Inspect (`--dry-run`) or claim (`--live`) queued SMS jobs
+                         from `/admin-api/comms/sms-claim`, send via `SmsGateway`
+                         (`sms-gateway.py` -> `gammu`), and ack `/admin-api/comms/sms-ack`.
+  4. `push-inbound`    : Forward an inbound modem SMS (`--payload-file`, `--stdin-json`,
+                         or `gammu-smsd` `SMS_1_NUMBER`/`SMS_1_TEXT` env) into
+                         `POST /admin-api/comms/inbound` so the character reacts live.
+
+Security invariants:
+  - No secrets, DSNs, phone numbers, emails, or SMS bodies are accepted as raw CLI
+    flags (`--token`, `--dsn`, `--from`, `--to`, `--body` are rejected); pass files,
+    stdin JSON, or environment variables (`AITOWN_ADMIN_TOKEN`, `DATABASE_URL`).
+  - Non-loopback plain `http://` base URLs are refused.
+  - Prohibition P11 enforced via `sim-bank.py` & `sms-gateway.py` before network I/O.
+  - All stdout and stderr JSON output is scrubbed of secrets, emails, and full phones.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, time, timezone
+from pathlib import Path
+from typing import Any, Mapping, Sequence
+
+TOLL_FREE_NPAS = frozenset({"800", "833", "844", "855", "866", "877", "888"})
+NON_GEO_NPAS = frozenset(
+    {
+        "500",
+        "521",
+        "522",
+        "523",
+        "524",
+        "525",
+        "526",
+        "527",
+        "528",
+        "529",
+        "533",
+        "544",
+        "566",
+        "577",
+        "588",
+        "710",
+        "900",
+    }
+)
+VOIP_PATTERNS = (
+    "googlevoice",
+    "twilio",
+    "bandwidth",
+    "textnow",
+    "textfree",
+    "vonage",
+    "nexmo",
+    "plivo",
+    "telnyx",
+    "signalwire",
+    "openphone",
+    "grasshopper",
+    "ringcentral",
+    "dingtone",
+    "hushed",
+    "skype",
+    "voip",
+)
+EMAIL_RE = re.compile(
+    r"^[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$",
+    re.IGNORECASE,
+)
+BATCH_LIMIT = 100  # <= 200 combined items/call, strictly within importPool's 250 cap
+FORBIDDEN_CLI_FLAGS = ("--token", "--dsn", "--password", "--from", "--to", "--body")
+
+
+class SyncBridgeError(RuntimeError):
+    """Configuration, validation, P11, or HTTP bridge error."""
+
+
+def mask_phone(raw: str | None) -> str:
+    if not raw:
+        return ""
+    digits = "".join(ch for ch in str(raw) if ch.isdigit())
+    if len(digits) >= 4:
+        return f"+1 ***-***-{digits[-4:]}"
+    return "***"
+
+
+def mask_email(raw: str | None) -> str:
+    if not raw or "@" not in raw:
+        return "***"
+    local, domain = raw.rsplit("@", 1)
+    if len(local) <= 2:
+        return f"{local[:1]}***@{domain}"
+    return f"{local[:2]}***{local[-1:]}@{domain}"
+
+
+def redact_error_text(raw: str) -> str:
+    if not raw:
+        return ""
+    scrubbed = re.sub(
+        r"[a-z0-9.!#$%&'*+/=?^_`{|}~-]+@(?:[a-z0-9-]+\.)+[a-z]{2,63}",
+        lambda m: mask_email(m.group(0)),
+        raw,
+        flags=re.IGNORECASE,
+    )
+    scrubbed = re.sub(
+        r"(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]?\d{3}[-.\s]?\d{4}\b",
+        lambda m: mask_phone(m.group(0)),
+        scrubbed,
+    )
+    scrubbed = re.sub(r"\b\d{6,22}\b", "[redacted]", scrubbed)
+    return scrubbed[:280]
+
+
+def _load_squad_c_module(module_name: str, filename: str) -> Any | None:
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parent.parent / "artifacts" / "squad-c" / filename,
+        Path("/home/mikeshattuck/phone-farm/work/artifacts/squad-c") / filename,
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            existing = sys.modules.get(module_name)
+            if existing is not None:
+                return existing
+            spec = importlib.util.spec_from_file_location(module_name, candidate)
+            if spec and spec.loader:
+                mod = importlib.util.module_from_spec(spec)
+                sys.modules[module_name] = mod
+                spec.loader.exec_module(mod)
+                return mod
+    return None
+
+
+def _date_to_epoch_ms(d: date) -> int:
+    return int(datetime.combine(d, time(12, 0), tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def normalize_nanp_mobile(raw: str, carrier: str = "") -> str:
+    """Validate NANP mobile line + carrier against Prohibition P11."""
+    carrier_clean = (carrier or "").strip()
+    alnum_carrier = "".join(ch for ch in carrier_clean.casefold() if ch.isalnum())
+    if any(pat in alnum_carrier for pat in VOIP_PATTERNS):
+        raise SyncBridgeError(
+            f"VOIP carrier refused (P11): {carrier_clean!r} is not a physical/eUICC SIM"
+        )
+
+    sms_gw = _load_squad_c_module("sim_sms_gateway", "sms-gateway.py")
+    if sms_gw is not None and hasattr(sms_gw, "validate_line"):
+        try:
+            verdict = sms_gw.validate_line(raw, carrier=carrier_clean)
+            area = verdict.number[2:5]
+            if area in NON_GEO_NPAS:
+                raise SyncBridgeError(f"{mask_phone(verdict.number)}: non-geographic NPA refused")
+            return str(verdict.number)
+        except SyncBridgeError:
+            raise
+        except Exception as exc:
+            raise SyncBridgeError(redact_error_text(str(exc))) from exc
+
+    if not isinstance(raw, str) or not raw.strip():
+        raise SyncBridgeError("Phone number is required")
+    digits = "".join(ch for ch in raw if ch.isdigit())
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    if len(digits) != 10:
+        raise SyncBridgeError(f"{mask_phone(raw)}: expected 10-digit NANP mobile number")
+    area, exchange, line = digits[:3], digits[3:6], digits[6:]
+    if area[0] in "01" or exchange[0] in "01":
+        raise SyncBridgeError(f"{mask_phone(raw)}: invalid NANP area/exchange")
+    if exchange[1:] == "11":
+        raise SyncBridgeError(f"{mask_phone(raw)}: N11 service code is not a SIM line")
+    if area in TOLL_FREE_NPAS or area in NON_GEO_NPAS:
+        raise SyncBridgeError(f"{mask_phone(raw)}: toll-free / non-geographic NPA refused (P11)")
+    if exchange == "555" and 100 <= int(line) <= 199:
+        raise SyncBridgeError("555-01xx numbers are reserved for fiction, not a real SIM")
+    if int(line) == 0:
+        raise SyncBridgeError("Line 0000 is not assignable")
+    return f"+1{digits}"
+
+
+def validate_sms_text(text: str) -> str:
+    sms_gw = _load_squad_c_module("sim_sms_gateway", "sms-gateway.py")
+    if sms_gw is not None and hasattr(sms_gw, "validate_text"):
+        try:
+            sms_gw.validate_text(text)
+            return text.strip()
+        except Exception as exc:
+            raise SyncBridgeError(redact_error_text(str(exc))) from exc
+
+    if not isinstance(text, str) or not text.strip():
+        raise SyncBridgeError("SMS body cannot be empty")
+    cleaned = text.strip()
+    if len(cleaned) > 459:
+        raise SyncBridgeError("SMS body exceeds 3-segment farm cap (459 chars)")
+    for ch in cleaned:
+        if ch in ("\n", "\t"):
+            continue
+        if ord(ch) < 32 or ord(ch) == 127:
+            raise SyncBridgeError("SMS body contains control characters")
+    return cleaned
+
+
+def validate_base_url(raw_url: str) -> str:
+    parsed = urllib.parse.urlparse(raw_url.strip())
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        raise SyncBridgeError("Invalid base URL")
+    host = parsed.hostname.lower()
+    if parsed.scheme == "http" and host not in ("127.0.0.1", "localhost", "::1"):
+        raise SyncBridgeError(
+            f"Refusing insecure http:// to non-loopback host {host!r}; use https://"
+        )
+    return raw_url.strip().rstrip("/")
+
+
+def load_admin_token(
+    token_file: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    env = os.environ if environ is None else environ
+    if token_file:
+        path = Path(token_file).expanduser()
+        if not path.is_file():
+            raise SyncBridgeError(f"Token file not found: {path}")
+        tok = path.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    for env_key in ("AITOWN_ADMIN_TOKEN", "ADMIN_TOKEN"):
+        val = str(env.get(env_key, "")).strip()
+        if val:
+            return val
+    default_file = Path("~/.aitown-admin-token").expanduser()
+    if default_file.is_file():
+        tok = default_file.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    raise SyncBridgeError(
+        "Missing admin token: set AITOWN_ADMIN_TOKEN or create ~/.aitown-admin-token"
+    )
+
+
+def load_dsn(dsn_file: str | None = None, environ: Mapping[str, str] | None = None) -> str | None:
+    env = os.environ if environ is None else environ
+    if dsn_file:
+        path = Path(dsn_file).expanduser()
+        if not path.is_file():
+            raise SyncBridgeError(f"DSN file not found: {path}")
+        val = path.read_text(encoding="utf-8").strip()
+        if val:
+            return val
+    env_dsn = str(env.get("DATABASE_URL", "")).strip()
+    return env_dsn or None
+
+
+class AitownAdminClient:
+    """Minimal stdlib HTTPS client for `aitown.tv/admin-api/*`."""
+
+    def __init__(self, base_url: str, token: str, timeout: float = 25.0) -> None:
+        self.base_url = validate_base_url(base_url)
+        if not token or not token.strip():
+            raise SyncBridgeError("Admin token is empty")
+        self._token = token.strip()
+        self.timeout = timeout
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+        payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        rel = path if path.startswith("/") else f"/{path}"
+        url = f"{self.base_url}{rel}"
+        if params:
+            clean_q = {k: str(v) for k, v in params.items() if v is not None}
+            if clean_q:
+                url = f"{url}?{urllib.parse.urlencode(clean_q)}"
+        data = None
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Accept": "application/json",
+            "User-Agent": "phone-farm-aitown-sync/1.0",
+        }
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            headers["Content-Type"] = "application/json; charset=utf-8"
+
+        req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw.strip() else {}
+        except urllib.error.HTTPError as err:
+            try:
+                body_txt = err.read().decode("utf-8", errors="replace")
+                parsed = json.loads(body_txt)
+                detail = redact_error_text(str(parsed.get("error") or body_txt[:200]))
+            except Exception:
+                detail = f"HTTP {err.code}"
+            raise SyncBridgeError(f"{method} {rel} failed ({err.code}): {detail}") from err
+        except urllib.error.URLError as err:
+            raise SyncBridgeError(
+                f"{method} {rel} network error: {redact_error_text(str(err.reason))}"
+            ) from err
+
+
+def _load_sim_ledger_object(path: Path) -> tuple[Any | None, list[Mapping[str, Any]]]:
+    if not path.is_file():
+        raise SyncBridgeError(f"SIM ledger file not found: {path}")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    rows = raw.get("sims", raw.get("esims", raw)) if isinstance(raw, dict) else raw
+    if not isinstance(rows, list):
+        raise SyncBridgeError("SIM ledger JSON must be a list or contain a 'sims'/'esims' list")
+
+    mapping_rows = [r for r in rows if isinstance(r, Mapping)]
+    sim_bank = _load_squad_c_module("sim_bank", "sim-bank.py")
+    full_ledger_keys = {"sim_id", "person_id", "activated_on", "last_top_up_on", "last_activity_on"}
+    if (
+        sim_bank is not None
+        and len(mapping_rows) >= getattr(sim_bank, "SIM_COUNT", 3)
+        and all(full_ledger_keys.issubset(r.keys()) for r in mapping_rows)
+    ):
+        try:
+            sims = [sim_bank.Sim.from_wire(r) for r in mapping_rows]
+            ledger = sim_bank.SimLedger(sims)
+            return ledger, mapping_rows
+        except Exception as exc:
+            raise SyncBridgeError(redact_error_text(str(exc))) from exc
+    return None, mapping_rows
+
+
+def load_sims_from_ledger_file(path: Path) -> list[dict[str, Any]]:
+    ledger_obj, rows = _load_sim_ledger_object(path)
+    sim_bank = _load_squad_c_module("sim_bank", "sim-bank.py")
+    by_sim_id: dict[str, Any] = {}
+    if ledger_obj is not None and hasattr(ledger_obj, "sims"):
+        for s in ledger_obj.sims:
+            by_sim_id[s.sim_id] = s
+    elif sim_bank is not None:
+        full_keys = {"sim_id", "person_id", "activated_on", "last_top_up_on", "last_activity_on"}
+        for r in rows:
+            if full_keys.issubset(r.keys()):
+                try:
+                    s_obj = sim_bank.Sim.from_wire(r)
+                    by_sim_id[s_obj.sim_id] = s_obj
+                except Exception as exc:
+                    raise SyncBridgeError(redact_error_text(str(exc))) from exc
+
+    out: list[dict[str, Any]] = []
+    seen_numbers: set[str] = set()
+    for item in rows:
+        status_raw = str(item.get("status", "active")).strip().lower()
+        if status_raw == "retired":
+            continue
+        carrier = str(item.get("carrier", "")).strip()
+        if not carrier:
+            raise SyncBridgeError("SIM row missing carrier")
+        raw_num = str(item.get("phoneNumber") or item.get("number") or "").strip()
+        norm_num = normalize_nanp_mobile(raw_num, carrier=carrier)
+        if norm_num in seen_numbers:
+            raise SyncBridgeError(f"Duplicate SIM phone in ledger: {mask_phone(norm_num)}")
+        seen_numbers.add(norm_num)
+
+        entry: dict[str, Any] = {
+            "carrier": carrier,
+            "phoneNumber": norm_num,
+        }
+        sim_obj = by_sim_id.get(str(item.get("sim_id", "")))
+        if sim_obj is not None:
+            entry["activatedAt"] = _date_to_epoch_ms(sim_obj.activated_on)
+            entry["lastActivityAt"] = _date_to_epoch_ms(sim_obj.last_activity_on)
+            entry["nextRefillAt"] = _date_to_epoch_ms(sim_obj.next_top_up_on)
+        else:
+            for src_key, dst_key in (
+                ("activated_on", "activatedAt"),
+                ("last_activity_on", "lastActivityAt"),
+                ("next_top_up_on", "nextRefillAt"),
+            ):
+                if item.get(src_key):
+                    entry[dst_key] = _date_to_epoch_ms(date.fromisoformat(str(item[src_key])))
+
+        if item.get("iccid"):
+            entry["iccid"] = str(item["iccid"]).strip()
+        if item.get("lpaUri") or item.get("lpa_uri"):
+            entry["lpaUri"] = str(item.get("lpaUri") or item.get("lpa_uri")).strip()
+        if item.get("smdpAddress") or item.get("smdp_address"):
+            entry["smdpAddress"] = str(item.get("smdpAddress") or item.get("smdp_address")).strip()
+        if item.get("matchingId") or item.get("matching_id"):
+            entry["matchingId"] = str(item.get("matchingId") or item.get("matching_id")).strip()
+        dev_id = item.get("deviceId") or item.get("device_id")
+        if dev_id:
+            entry["deviceId"] = str(dev_id).strip()
+        plan = item.get("planName") or item.get("plan")
+        if plan:
+            entry["planName"] = str(plan).strip()
+        refill = item.get("refillIntervalDays") or item.get("top_up_interval_days")
+        if refill is not None:
+            entry["refillIntervalDays"] = int(refill)
+        ch_num = item.get("channelNumber") or item.get("channel_number")
+        if ch_num is not None:
+            entry["channelNumber"] = int(ch_num)
+            entry["status"] = "active"
+        if item.get("notes"):
+            entry["notes"] = str(item["notes"]).strip()[:240]
+        out.append(entry)
+    return out
+
+
+def _normalize_account_row(row: Mapping[str, Any]) -> dict[str, Any] | None:
+    status_in = str(row.get("status") or row.get("warmupStatus") or "active").strip().lower()
+    if status_in in ("dead", "retired"):
+        return None
+    warmup_map = {
+        "warmup": "warming",
+        "warming": "warming",
+        "active": "active",
+        "challenged": "challenged",
+        "suspended": "suspended",
+        "unassigned": "unassigned",
+    }
+    warmup_status = warmup_map.get(status_in, "active")
+
+    raw_email = str(row.get("email") or row.get("handle") or "").strip().lower()
+    if "@" not in raw_email and raw_email:
+        raw_email = f"{raw_email}@gmail.com"
+    if not raw_email or not EMAIL_RE.match(raw_email):
+        raise SyncBridgeError(f"Invalid account email in row: {mask_email(raw_email)}")
+
+    detail = row.get("detail") if isinstance(row.get("detail"), Mapping) else {}
+    dev_profile = (
+        row.get("device_profile") if isinstance(row.get("device_profile"), Mapping) else {}
+    )
+
+    entry: dict[str, Any] = {
+        "email": raw_email,
+        "warmupStatus": warmup_status,
+        "challengeCount": int(row.get("challenge_count") or row.get("challengeCount") or 0),
+    }
+
+    if row.get("password"):
+        entry["password"] = str(row["password"])
+    app_pw = row.get("appPassword") or row.get("app_password") or detail.get("app_password")
+    if app_pw:
+        entry["appPassword"] = str(app_pw)
+    totp = row.get("totpSecret") or row.get("totp_seed")
+    if totp:
+        entry["totpSecret"] = str(totp)
+    rec_email = row.get("recoveryEmail") or row.get("recovery_email")
+    if rec_email:
+        entry["recoveryEmail"] = str(rec_email).strip().lower()
+    rec_phone = row.get("recoveryPhone") or row.get("recovery_phone")
+    if rec_phone:
+        entry["recoveryPhone"] = normalize_nanp_mobile(str(rec_phone))
+
+    proxy_ep = row.get("proxyEndpoint")
+    if not proxy_ep and row.get("proxy_host") and row.get("proxy_port"):
+        scheme = str(detail.get("proxy_scheme") or "socks5")
+        proxy_ep = f"{scheme}://{row['proxy_host']}:{row['proxy_port']}"
+    if proxy_ep:
+        entry["proxyEndpoint"] = str(proxy_ep)
+
+    dev_id = (
+        row.get("deviceId")
+        or row.get("device_id")
+        or dev_profile.get("serial")
+        or dev_profile.get("device_id")
+    )
+    if dev_id:
+        entry["deviceId"] = str(dev_id)
+
+    ch_num = row.get("channelNumber") or row.get("channel_number") or detail.get("channel_number")
+    if ch_num is not None:
+        entry["channelNumber"] = int(ch_num)
+    elif warmup_status != "challenged":
+        entry["warmupStatus"] = "unassigned"
+
+    return entry
+
+
+def load_accounts_from_json(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        raise SyncBridgeError(f"Accounts JSON file not found: {path}")
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    rows = raw.get("accounts", raw.get("gmails", raw)) if isinstance(raw, dict) else raw
+    if not isinstance(rows, list):
+        raise SyncBridgeError("Accounts JSON must be a list or contain 'accounts'/'gmails'")
+    out: list[dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, Mapping):
+            continue
+        norm = _normalize_account_row(item)
+        if norm is not None:
+            out.append(norm)
+    return out
+
+
+def load_accounts_from_postgres(dsn: str) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    try:
+        import psycopg  # type: ignore
+    except ImportError as exc:
+        raise SyncBridgeError("psycopg is required to read phone-farm Postgres directly") from exc
+
+    query = """
+        SELECT
+            a.id,
+            a.handle,
+            a.password,
+            a.totp_seed,
+            a.recovery_email,
+            a.recovery_phone,
+            a.device_profile,
+            a.proxy_host,
+            a.proxy_port,
+            a.status,
+            a.challenge_count,
+            a.detail,
+            p.email AS person_email
+        FROM accounts a
+        LEFT JOIN persons p ON p.id = a.persona_id
+        ORDER BY a.id ASC
+    """
+    accounts_out: list[dict[str, Any]] = []
+    stats = {"accountsTotal": 0, "devicesOnline": 0, "devicesTotal": 0}
+    with psycopg.connect(dsn) as conn:
+        with conn.cursor() as cur:
+            cur.execute(query)
+            cols = [desc[0] for desc in cur.description]
+            for tup in cur.fetchall():
+                stats["accountsTotal"] += 1
+                row = dict(zip(cols, tup))
+                candidate_email = row.get("person_email") or row.get("handle") or ""
+                if "@" not in str(candidate_email):
+                    candidate_email = f"{candidate_email}@gmail.com"
+                row["email"] = candidate_email
+                norm = _normalize_account_row(row)
+                if norm is not None:
+                    accounts_out.append(norm)
+
+            cur.execute("SELECT status, COUNT(*) FROM device_fleet GROUP BY status")
+            for st_name, cnt in cur.fetchall():
+                c_int = int(cnt)
+                stats["devicesTotal"] += c_int
+                if str(st_name) in ("ready", "online", "active", "busy"):
+                    stats["devicesOnline"] += c_int
+    return accounts_out, stats
+
+
+def cmd_status(
+    client: AitownAdminClient,
+    *,
+    dsn: str | None = None,
+    sim_ledger_path: str | None = None,
+) -> dict[str, Any]:
+    overview = client.request("GET", "/admin-api/overview")
+    outbox = client.request("GET", "/admin-api/comms/sms-outbox", params={"limit": 50})
+    report: dict[str, Any] = {
+        "ok": True,
+        "baseUrl": client.base_url,
+        "aitown": {
+            "totalCharacters": overview.get("totalCharacters", 0),
+            "fullyConnected": overview.get("fullyConnected", 0),
+            "esimConnected": overview.get("esimConnected", 0),
+            "gmailConnected": overview.get("gmailConnected", 0),
+            "esimPoolUnassigned": overview.get("esimPoolUnassigned", 0),
+            "gmailPoolUnassigned": overview.get("gmailPoolUnassigned", 0),
+            "challengedGmails": overview.get("challengedGmails", 0),
+            "recycleRiskEsims": overview.get("recycleRiskEsims", 0),
+        },
+        "smsOutboxQueued": int(outbox.get("count", 0)),
+    }
+    if sim_ledger_path:
+        ledger_obj, _ = _load_sim_ledger_object(Path(sim_ledger_path))
+        sims = load_sims_from_ledger_file(Path(sim_ledger_path))
+        alarms_count = len(ledger_obj.alarms(date.today())) if ledger_obj is not None else 0
+        report["simLedger"] = {
+            "validSims": len(sims),
+            "alarms": alarms_count,
+            "maskedPhones": [mask_phone(s["phoneNumber"]) for s in sims[:10]],
+        }
+    if dsn:
+        accounts, db_stats = load_accounts_from_postgres(dsn)
+        report["phoneFarmDb"] = {
+            **db_stats,
+            "syncableGmails": len(accounts),
+        }
+    return report
+
+
+def cmd_sync_identities(
+    client: AitownAdminClient,
+    *,
+    sim_ledger_path: str | None = None,
+    accounts_json_path: str | None = None,
+    dsn: str | None = None,
+    apply: bool = False,
+) -> dict[str, Any]:
+    esims: list[dict[str, Any]] = []
+    gmails: list[dict[str, Any]] = []
+
+    if sim_ledger_path:
+        esims.extend(load_sims_from_ledger_file(Path(sim_ledger_path)))
+    if accounts_json_path:
+        gmails.extend(load_accounts_from_json(Path(accounts_json_path)))
+    if dsn:
+        db_gmails, _ = load_accounts_from_postgres(dsn)
+        gmails.extend(db_gmails)
+
+    summary: dict[str, Any] = {
+        "ok": True,
+        "applied": bool(apply),
+        "esimsPrepared": len(esims),
+        "gmailsPrepared": len(gmails),
+        "previewEsims": [
+            {
+                "carrier": e["carrier"],
+                "maskedPhone": mask_phone(e["phoneNumber"]),
+                "channelNumber": e.get("channelNumber"),
+                "deviceId": e.get("deviceId"),
+            }
+            for e in esims[:10]
+        ],
+        "previewGmails": [
+            {
+                "maskedEmail": mask_email(g["email"]),
+                "warmupStatus": g["warmupStatus"],
+                "channelNumber": g.get("channelNumber"),
+                "hasTotp": bool(g.get("totpSecret")),
+            }
+            for g in gmails[:10]
+        ],
+        "esimsImported": 0,
+        "gmailsImported": 0,
+        "boundCharacters": 0,
+    }
+
+    if not apply or (not esims and not gmails):
+        return summary
+
+    max_len = max(len(esims), len(gmails))
+    for offset in range(0, max_len, BATCH_LIMIT):
+        batch_payload: dict[str, Any] = {}
+        e_slice = esims[offset : offset + BATCH_LIMIT]
+        g_slice = gmails[offset : offset + BATCH_LIMIT]
+        if e_slice:
+            batch_payload["esims"] = e_slice
+        if g_slice:
+            batch_payload["gmails"] = g_slice
+        res = client.request("POST", "/admin-api/pool/import", payload=batch_payload)
+        summary["esimsImported"] += int(res.get("esimsImported", 0))
+        summary["gmailsImported"] += int(res.get("gmailsImported", 0))
+        summary["boundCharacters"] += int(res.get("boundCharacters", 0))
+
+    return summary
+
+
+def _build_sms_gateway(
+    sim_ledger_path: str | None,
+    gammu_bin: str,
+    gammurc_dir: Path,
+) -> Any | None:
+    if not sim_ledger_path:
+        return None
+    sms_gw_mod = _load_squad_c_module("sim_sms_gateway", "sms-gateway.py")
+    ledger_obj, _ = _load_sim_ledger_object(Path(sim_ledger_path))
+    if sms_gw_mod is None or ledger_obj is None:
+        return None
+    modems = []
+    for sim in ledger_obj.sims:
+        rc = gammurc_dir / f"gammurc-{sim.device_id}.rc"
+        port = os.environ.get(
+            f"PF_MODEM_{sim.device_id.upper().replace('-', '_')}_PORT",
+            str(rc),
+        )
+        modems.append(sms_gw_mod.Modem(device_id=sim.device_id, port=port))
+    return sms_gw_mod.SmsGateway(
+        ledger=ledger_obj,
+        modems=modems,
+        gammu=gammu_bin,
+        config_dir=gammurc_dir,
+    )
+
+
+def _dispatch_via_gateway_or_gammu(
+    gateway: Any | None,
+    gammu_bin: str,
+    gammurc_dir: Path,
+    device_id: str,
+    to_phone: str,
+    body: str,
+) -> tuple[bool, str]:
+    if gateway is not None:
+        entry = gateway.send(device_id, to_phone, body)
+        return entry.status == "sent", f"sms-gw-seq-{entry.seq}"
+    rc_path = gammurc_dir / f"gammurc-{device_id}.rc"
+    if not rc_path.is_file():
+        return False, f"Modem config missing: {rc_path}"
+    argv = [gammu_bin, "-c", str(rc_path), "sendsms", "TEXT", to_phone, "-text", body]
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=90.0, check=False)
+    if proc.returncode != 0:
+        err_msg = redact_error_text((proc.stderr or proc.stdout or f"rc={proc.returncode}").strip())
+        return False, err_msg
+    return True, f"gammu-{device_id}-ok"
+
+
+def cmd_pump_sms(
+    client: AitownAdminClient,
+    *,
+    device_id: str | None = None,
+    limit: int = 20,
+    live: bool = False,
+    sim_ledger_path: str | None = None,
+    gammu_bin: str = "gammu",
+    gammurc_dir: str = "secrets",
+    sender_fn: Any | None = None,
+) -> dict[str, Any]:
+    if not live:
+        outbox = client.request(
+            "GET",
+            "/admin-api/comms/sms-outbox",
+            params={"deviceId": device_id, "limit": limit, "secrets": 1},
+        )
+        items = outbox.get("items", [])
+        ready = 0
+        invalid = 0
+        preview = []
+        for item in items:
+            try:
+                normalize_nanp_mobile(str(item.get("toPhone", "")))
+                validate_sms_text(str(item.get("body", "")))
+                ready += 1
+                verdict = "ready"
+            except SyncBridgeError as exc:
+                invalid += 1
+                verdict = f"rejected: {redact_error_text(str(exc))}"
+            preview.append(
+                {
+                    "commId": item.get("commId"),
+                    "channelNumber": item.get("channelNumber"),
+                    "deviceId": item.get("deviceId"),
+                    "maskedTo": item.get("maskedToPhone") or mask_phone(item.get("toPhone")),
+                    "verdict": verdict,
+                }
+            )
+        return {
+            "ok": True,
+            "live": False,
+            "queuedCount": len(items),
+            "readyCount": ready,
+            "invalidCount": invalid,
+            "items": preview,
+        }
+
+    rc_dir = Path(gammurc_dir)
+    gateway = (
+        _build_sms_gateway(sim_ledger_path, gammu_bin, rc_dir) if sender_fn is None else None
+    )
+    claimed = client.request(
+        "POST",
+        "/admin-api/comms/sms-claim",
+        payload={"deviceId": device_id, "limit": limit},
+    )
+    items = claimed.get("items", [])
+    sent_count = 0
+    failed_count = 0
+    results = []
+
+    for item in items:
+        comm_id = str(item["commId"])
+        dev = str(item.get("deviceId") or device_id or "phone-1")
+        raw_to = str(item.get("toPhone") or "")
+        body = str(item.get("body") or "")
+
+        try:
+            norm_to = normalize_nanp_mobile(raw_to)
+            clean_body = validate_sms_text(body)
+            if sender_fn is not None:
+                ok, detail = sender_fn(dev, norm_to, clean_body)
+            else:
+                ok, detail = _dispatch_via_gateway_or_gammu(
+                    gateway, gammu_bin, rc_dir, dev, norm_to, clean_body
+                )
+        except Exception as exc:
+            ok = False
+            detail = redact_error_text(str(exc))
+
+        ack_payload: dict[str, Any] = {
+            "commId": comm_id,
+            "status": "sent" if ok else "failed",
+            "deviceId": dev,
+        }
+        if ok:
+            ack_payload["externalId"] = detail
+            sent_count += 1
+        else:
+            ack_payload["error"] = detail
+            failed_count += 1
+        client.request("POST", "/admin-api/comms/sms-ack", payload=ack_payload)
+
+        results.append(
+            {
+                "commId": comm_id,
+                "deviceId": dev,
+                "maskedTo": mask_phone(raw_to),
+                "status": "sent" if ok else "failed",
+            }
+        )
+
+    return {
+        "ok": True,
+        "live": True,
+        "claimedCount": len(items),
+        "sentCount": sent_count,
+        "failedCount": failed_count,
+        "results": results,
+    }
+
+
+def cmd_push_inbound(
+    client: AitownAdminClient,
+    *,
+    from_phone: str,
+    body: str,
+    to_phone: str | None = None,
+    channel_number: int | None = None,
+    external_id: str | None = None,
+) -> dict[str, Any]:
+    clean_from = normalize_nanp_mobile(from_phone)
+    clean_to = normalize_nanp_mobile(to_phone) if to_phone else None
+
+    payload: dict[str, Any] = {
+        "channel": "sms",
+        "fromAddress": clean_from,
+        "body": validate_sms_text(body),
+    }
+    if clean_to:
+        payload["toAddress"] = clean_to
+    if channel_number is not None:
+        payload["channelNumber"] = int(channel_number)
+    if external_id:
+        payload["externalId"] = external_id.strip()
+
+    res = client.request("POST", "/admin-api/comms/inbound", payload=payload)
+    comm = res.get("comm") or {}
+    return {
+        "ok": True,
+        "deduplicated": bool(res.get("deduplicated")),
+        "channelNumber": comm.get("channelNumber"),
+        "characterName": comm.get("characterName"),
+        "status": comm.get("status"),
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Sync phone-farm real SIMs & Gmails with aitown.tv and bridge Gammu SMS."
+    )
+    parser.add_argument(
+        "--base-url",
+        default=os.environ.get("AITOWN_BASE_URL", "https://aitown.tv"),
+        help="AI Town admin origin (default: https://aitown.tv)",
+    )
+    parser.add_argument(
+        "--token-file",
+        default=None,
+        help="Path to file containing ADMIN_TOKEN (default: ~/.aitown-admin-token or AITOWN_ADMIN_TOKEN env)",
+    )
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="Show redacted aitown.tv + phone-farm sync status")
+    p_status.add_argument("--dsn-file", default=None, help="File containing Postgres DSN (or set DATABASE_URL)")
+    p_status.add_argument("--sim-ledger", default=None)
+
+    p_sync = sub.add_parser("sync-identities", help="Validate and push real SIMs & Gmails to aitown.tv")
+    p_sync.add_argument("--sim-ledger", default=None, help="Path to git-ignored SIM ledger JSON")
+    p_sync.add_argument("--accounts-json", default=None, help="Path to git-ignored accounts JSON")
+    p_sync.add_argument("--dsn-file", default=None, help="File containing Postgres DSN (or set DATABASE_URL)")
+    p_sync.add_argument(
+        "--apply",
+        action="store_true",
+        help="Execute POST /admin-api/pool/import (omit for dry-run validation)",
+    )
+
+    p_pump = sub.add_parser("pump-sms", help="Claim queued SMS from aitown.tv and dispatch via SmsGateway/Gammu")
+    p_pump.add_argument("--device-id", default=None, help="Filter outbox to one modem device_id")
+    p_pump.add_argument("--limit", type=int, default=20)
+    p_pump.add_argument("--sim-ledger", default=None, help="SIM ledger JSON for SmsGateway sender verification")
+    p_pump.add_argument("--gammu-bin", default="gammu")
+    p_pump.add_argument("--gammurc-dir", default="secrets")
+    p_pump.add_argument(
+        "--live",
+        action="store_true",
+        help="Claim outbox and invoke SmsGateway/Gammu modem (omit for read-only dry-run)",
+    )
+
+    p_in = sub.add_parser(
+        "push-inbound",
+        help="Forward inbound modem SMS via --payload-file, --stdin-json, or gammu-smsd env",
+    )
+    p_in.add_argument("--payload-file", default=None, help="JSON file with fromPhone, toPhone, body, externalId")
+    p_in.add_argument("--stdin-json", action="store_true", help="Read inbound JSON payload from stdin")
+    p_in.add_argument("--channel", dest="channel_number", type=int, default=None)
+    p_in.add_argument("--external-id", default=None)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    for arg in raw_args:
+        for forbidden in FORBIDDEN_CLI_FLAGS:
+            if arg == forbidden or arg.startswith(f"{forbidden}="):
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": f"Refusing {forbidden} on CLI argv; pass file/stdin/env so secrets and PII stay out of process listings.",
+                        }
+                    ),
+                    file=sys.stderr,
+                )
+                return 2
+
+    parser = build_parser()
+    args = parser.parse_args(raw_args)
+
+    try:
+        token = load_admin_token(args.token_file)
+        client = AitownAdminClient(args.base_url, token)
+
+        if args.command == "status":
+            out = cmd_status(
+                client,
+                dsn=load_dsn(args.dsn_file),
+                sim_ledger_path=args.sim_ledger,
+            )
+        elif args.command == "sync-identities":
+            out = cmd_sync_identities(
+                client,
+                sim_ledger_path=args.sim_ledger,
+                accounts_json_path=args.accounts_json,
+                dsn=load_dsn(args.dsn_file),
+                apply=bool(args.apply),
+            )
+        elif args.command == "pump-sms":
+            out = cmd_pump_sms(
+                client,
+                device_id=args.device_id,
+                limit=args.limit,
+                live=bool(args.live),
+                sim_ledger_path=args.sim_ledger,
+                gammu_bin=args.gammu_bin,
+                gammurc_dir=args.gammurc_dir,
+            )
+        elif args.command == "push-inbound":
+            if args.payload_file:
+                in_data = json.loads(Path(args.payload_file).read_text(encoding="utf-8"))
+            elif args.stdin_json:
+                in_data = json.loads(sys.stdin.read())
+            else:
+                in_data = {
+                    "fromPhone": os.environ.get("SMS_1_NUMBER", ""),
+                    "toPhone": os.environ.get("PF_INBOUND_TO_PHONE"),
+                    "body": os.environ.get("SMS_1_TEXT", ""),
+                    "externalId": os.environ.get("SMS_1_REFERENCE"),
+                }
+            out = cmd_push_inbound(
+                client,
+                from_phone=str(in_data.get("fromPhone") or in_data.get("from") or ""),
+                to_phone=in_data.get("toPhone") or in_data.get("to"),
+                channel_number=args.channel_number or in_data.get("channelNumber"),
+                body=str(in_data.get("body") or ""),
+                external_id=args.external_id or in_data.get("externalId"),
+            )
+        else:
+            raise SyncBridgeError(f"Unknown command {args.command}")
+
+        print(json.dumps(out, indent=2))
+        return 0
+    except SyncBridgeError as exc:
+        print(json.dumps({"ok": False, "error": redact_error_text(str(exc))}), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
