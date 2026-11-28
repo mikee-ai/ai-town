@@ -73,7 +73,7 @@ export function classifyAdminHttpError(err: unknown): { status: number; error: s
   if (/not found/i.test(cleaned)) {
     return { status: 404, error: cleaned };
   }
-  if (/already (connected|bound|assigned)/i.test(cleaned)) {
+  if (/already (connected|bound|assigned|has a home-sealed)/i.test(cleaned)) {
     return { status: 409, error: cleaned };
   }
   return { status: 400, error: cleaned || 'Invalid admin request' };
@@ -921,6 +921,83 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
       return ctx.runAction(api.geo.androidDevices.attachAllCharacterDevices, {
         token,
         overwrite: Boolean(body.overwrite),
+      });
+    }),
+  });
+
+  /* ==================== HOME-LOCKED GMAIL SIGNUP & LIFETIME ORIGIN SEAL ==================== */
+
+  http.route({
+    path: '/admin-api/gmail-signup/plan',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const secParam = (
+        url.searchParams.get('include_secrets') ??
+        url.searchParams.get('includeSecrets') ??
+        ''
+      ).toLowerCase();
+      const includeSecrets = secParam === '1' || secParam === 'true';
+      return ctx.runQuery((api.geo as any).gmailSignup.getAdminGmailSignupPlan, {
+        token,
+        ...loc,
+        includeSecrets,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/gmail-signup/prepare',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const body = await parseJsonBody(req);
+      return ctx.runAction((api.geo.realCommsNode as any).prepareCharacterGmailSignup, {
+        token,
+        channelNumber:
+          typeof body.channelNumber === 'number' ? body.channelNumber : loc.channelNumber,
+        hubSlug: typeof body.hubSlug === 'string' ? body.hubSlug : loc.hubSlug,
+        idx: typeof body.idx === 'number' ? body.idx : loc.idx,
+        proxyEndpoint: typeof body.proxyEndpoint === 'string' ? body.proxyEndpoint : undefined,
+        observedIp: typeof body.observedIp === 'string' ? body.observedIp : undefined,
+        observedAsn: typeof body.observedAsn === 'string' ? body.observedAsn : undefined,
+        ipRegionState: typeof body.ipRegionState === 'string' ? body.ipRegionState : undefined,
+        timezone: typeof body.timezone === 'string' ? body.timezone : undefined,
+        lat: typeof body.lat === 'number' ? body.lat : undefined,
+        lng: typeof body.lng === 'number' ? body.lng : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/gmail-signup/complete',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const body = await parseJsonBody(req);
+      return ctx.runAction((api.geo.realCommsNode as any).completeCharacterGmailSignup, {
+        token,
+        channelNumber:
+          typeof body.channelNumber === 'number' ? body.channelNumber : loc.channelNumber,
+        hubSlug: typeof body.hubSlug === 'string' ? body.hubSlug : loc.hubSlug,
+        idx: typeof body.idx === 'number' ? body.idx : loc.idx,
+        email: String(body.email ?? ''),
+        password: typeof body.password === 'string' ? body.password : undefined,
+        appPassword: typeof body.appPassword === 'string' ? body.appPassword : undefined,
+        totpSecret: typeof body.totpSecret === 'string' ? body.totpSecret : undefined,
+        recoveryEmail: typeof body.recoveryEmail === 'string' ? body.recoveryEmail : undefined,
+        recoveryPhone: typeof body.recoveryPhone === 'string' ? body.recoveryPhone : undefined,
+        oauthRefreshToken:
+          typeof body.oauthRefreshToken === 'string' ? body.oauthRefreshToken : undefined,
+        proxyEndpoint: typeof body.proxyEndpoint === 'string' ? body.proxyEndpoint : undefined,
+        observedIp: typeof body.observedIp === 'string' ? body.observedIp : undefined,
+        observedAsn: typeof body.observedAsn === 'string' ? body.observedAsn : undefined,
+        ipRegionState: typeof body.ipRegionState === 'string' ? body.ipRegionState : undefined,
+        timezone: typeof body.timezone === 'string' ? body.timezone : undefined,
+        lat: typeof body.lat === 'number' ? body.lat : undefined,
+        lng: typeof body.lng === 'number' ? body.lng : undefined,
+        notes: typeof body.notes === 'string' ? body.notes : undefined,
+        verifyLive: typeof body.verifyLive === 'boolean' ? body.verifyLive : undefined,
       });
     }),
   });

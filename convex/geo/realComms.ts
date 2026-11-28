@@ -16,6 +16,7 @@ import {
   normalizeGmailAddress,
   normalizeNanpPhone,
 } from './identityVault';
+import { computeLiveGpsFix } from './locationHistoryLogic';
 import { easternMinute } from './sim';
 
 export const COMM_CHANNELS = ['gmail', 'sms'] as const;
@@ -1521,7 +1522,11 @@ export const getCharacterCommsContextInternal = internalQuery({
   },
   handler: async (ctx, args) => {
     const resident = await resolveResident(ctx.db, args);
-    const [gmailRows, esimRows, deviceDoc] = await Promise.all([
+    const [hub, gmailRows, esimRows, deviceDoc] = await Promise.all([
+      ctx.db
+        .query('hubs')
+        .withIndex('slug', (q) => q.eq('slug', resident.hubSlug))
+        .unique(),
       ctx.db
         .query('characterGmails')
         .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
@@ -1537,6 +1542,28 @@ export const getCharacterCommsContextInternal = internalQuery({
     ]);
     const activeGmail = gmailRows.find((g) => isGmailSendable(g)) ?? null;
     const activeEsim = esimRows.find((e) => isEsimSendable(e)) ?? null;
+    const computedFix = hub
+      ? computeLiveGpsFix(resident as any, hub as any, easternMinute(Date.now()))
+      : {
+          lat: resident.homeLat,
+          lng: resident.homeLng,
+          placeName: resident.homeName,
+        };
+    const liveFix =
+      typeof deviceDoc?.lastObservedLat === 'number' &&
+      typeof deviceDoc?.lastObservedLng === 'number'
+        ? {
+            lat: deviceDoc.lastObservedLat,
+            lng: deviceDoc.lastObservedLng,
+            placeName: resident.lastGpsPlace ?? computedFix.placeName,
+          }
+        : typeof resident.lastGpsLat === 'number' && typeof resident.lastGpsLng === 'number'
+          ? {
+              lat: resident.lastGpsLat,
+              lng: resident.lastGpsLng,
+              placeName: resident.lastGpsPlace ?? computedFix.placeName,
+            }
+          : computedFix;
     return {
       resident: {
         hubSlug: resident.hubSlug,
@@ -1550,6 +1577,13 @@ export const getCharacterCommsContextInternal = internalQuery({
         bio: resident.bio,
         traits: resident.traits,
         homeName: resident.homeName,
+        homeLat: resident.homeLat,
+        homeLng: resident.homeLng,
+      },
+      liveFix: {
+        lat: liveFix.lat,
+        lng: liveFix.lng,
+        placeName: liveFix.placeName,
       },
       gmail: activeGmail
         ? {
@@ -1563,6 +1597,18 @@ export const getCharacterCommsContextInternal = internalQuery({
             warmupStatus: activeGmail.warmupStatus,
             proxyEndpoint: activeGmail.proxyEndpoint,
             deviceId: activeGmail.deviceId,
+            signupState: activeGmail.signupState,
+            signupDeviceId: activeGmail.signupDeviceId,
+            signupHomeLat: activeGmail.signupHomeLat,
+            signupHomeLng: activeGmail.signupHomeLng,
+            signupHomeAddress: activeGmail.signupHomeAddress,
+            signupHubSlug: activeGmail.signupHubSlug,
+            signupCity: activeGmail.signupCity,
+            signupRegionState: activeGmail.signupRegionState,
+            signupTimezone: activeGmail.signupTimezone,
+            signupExitIp: activeGmail.signupExitIp,
+            signupStickyCidr: activeGmail.signupStickyCidr,
+            signupAsn: activeGmail.signupAsn,
           }
         : null,
       esim: activeEsim

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import math
 import os
 import platform
 import re
@@ -35,7 +36,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-FORBIDDEN_CLI_FLAGS = ("--token", "--dsn", "--password", "--observed-ip", "--proxy-url")
+FORBIDDEN_CLI_FLAGS = (
+    "--token",
+    "--dsn",
+    "--password",
+    "--app-password",
+    "--totp-secret",
+    "--oauth-refresh-token",
+    "--recovery-phone",
+    "--observed-ip",
+    "--proxy-url",
+)
+HOME_SIGNUP_MAX_RADIUS_M = 75.0
+MAX_LIFETIME_ACCESS_RADIUS_M = 25_000.0
 VOIP_PATTERNS = (
     "googlevoice",
     "twilio",
@@ -166,6 +179,16 @@ def validate_public_cidr(raw_cidr: str) -> str:
         raise AndroidManagerError(f"Sticky IPv4 CIDR prefix too broad: {cleaned!r}")
     validate_public_exit_ip(str(net.network_address))
     return str(net)
+
+
+def haversine_meters(lat1: float, lng1: float, lat2: float, lng2: float) -> float:
+    r = 6_371_000.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlam = math.radians(lng2 - lng1)
+    a = math.sin(dphi / 2.0) ** 2 + math.cos(phi1) * math.cos(phi2) * (math.sin(dlam / 2.0) ** 2)
+    return 2.0 * r * math.atan2(math.sqrt(a), math.sqrt(max(0.0, 1.0 - a)))
 
 
 def validate_carolinas_geo_lock(hub_slug: str, lat: float, lng: float) -> None:
@@ -453,6 +476,34 @@ def cmd_provision(
     )
     os.chmod(manifest_out, 0o600)
 
+    origin_seal = bundle.get("gmailOriginSeal")
+    if isinstance(origin_seal, Mapping) and str(origin_seal.get("signupState") or "") == "sealed":
+        seal_out = inst_dir / "gmail-origin-seal.json"
+        seal_out.write_text(
+            json.dumps(
+                {
+                    "channelNumber": int(channel_number),
+                    "characterName": bundle.get("characterName"),
+                    "email": origin_seal.get("email"),
+                    "signupState": "sealed",
+                    "signupDeviceId": origin_seal.get("signupDeviceId"),
+                    "signupHomeAddress": origin_seal.get("signupHomeAddress"),
+                    "signupHomeLat": origin_seal.get("signupHomeLat"),
+                    "signupHomeLng": origin_seal.get("signupHomeLng"),
+                    "signupHubSlug": origin_seal.get("signupHubSlug"),
+                    "signupRegionState": origin_seal.get("signupRegionState"),
+                    "signupTimezone": origin_seal.get("signupTimezone", "America/New_York"),
+                    "signupStickyCidr": origin_seal.get("signupStickyCidr"),
+                    "maskedSignupExitIp": origin_seal.get("maskedSignupExitIp"),
+                    "signupAsn": origin_seal.get("signupAsn"),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.chmod(seal_out, 0o600)
+
     return {
         "ok": True,
         "channelNumber": int(channel_number),
@@ -581,7 +632,12 @@ def cmd_provision_fleet(
     }
 
 
-def evaluate_local_probe(manifest: Mapping[str, Any], probe: Mapping[str, Any]) -> None:
+def evaluate_local_probe(
+    manifest: Mapping[str, Any],
+    probe: Mapping[str, Any],
+    *,
+    seal: Mapping[str, Any] | None = None,
+) -> None:
     expected_dev = str(manifest.get("deviceId") or "")
     probe_dev = str(probe.get("deviceId") or expected_dev)
     if probe_dev != expected_dev:
@@ -590,6 +646,46 @@ def evaluate_local_probe(manifest: Mapping[str, Any], probe: Mapping[str, Any]) 
         )
 
     obs_ip = validate_public_exit_ip(str(probe.get("observedIp") or ""))
+    lat = float(probe["lat"])
+    lng = float(probe["lng"])
+
+    if seal and str(seal.get("signupState") or "") == "sealed":
+        seal_dev = str(seal.get("signupDeviceId") or "")
+        if seal_dev and probe_dev != seal_dev:
+            raise AndroidManagerError(
+                f"Immutable Origin Seal (L3): Gmail bound to {seal_dev}, refused on {probe_dev}"
+            )
+        seal_cidr = str(seal.get("signupStickyCidr") or "")
+        if seal_cidr:
+            seal_net = ipaddress.IPv4Network(seal_cidr, strict=False)
+            if obs_ip not in seal_net:
+                raise AndroidManagerError(
+                    f"Immutable Origin Seal (P8): {mask_ip(str(obs_ip))} outside signup subnet {seal_cidr}"
+                )
+        seal_asn = str(seal.get("signupAsn") or "").strip().upper()
+        obs_asn = str(probe.get("observedAsn") or "").strip().upper()
+        if seal_asn and (not obs_asn or seal_asn != obs_asn):
+            raise AndroidManagerError(
+                f"Immutable Origin Seal (P8): exit ASN {obs_asn or 'missing'} drifted from {seal_asn}"
+            )
+        seal_reg = str(seal.get("signupRegionState") or "").strip().upper()
+        obs_reg = str(probe.get("ipRegionState") or "").strip().upper()
+        if seal_reg and (not obs_reg or obs_reg != seal_reg):
+            raise AndroidManagerError(
+                f"Immutable Origin Seal (L6): exit IP state {obs_reg or 'missing'} drifted from {seal_reg}"
+            )
+        if seal.get("signupHomeLat") is not None and seal.get("signupHomeLng") is not None:
+            dist_m = haversine_meters(
+                float(seal["signupHomeLat"]),
+                float(seal["signupHomeLng"]),
+                lat,
+                lng,
+            )
+            if dist_m > MAX_LIFETIME_ACCESS_RADIUS_M:
+                raise AndroidManagerError(
+                    f"Immutable Origin Seal (L6): GPS is {dist_m / 1000.0:.1f}km from signup home (>25km cap)"
+                )
+
     cidr_s = manifest.get("stickyIpCidr")
     pinned_s = manifest.get("pinnedExitIp")
     if cidr_s:
@@ -605,8 +701,6 @@ def evaluate_local_probe(manifest: Mapping[str, Any], probe: Mapping[str, Any]) 
 
     geo_lock = manifest.get("geoLock") or {}
     hub_slug = str(geo_lock.get("hubSlug") or "")
-    lat = float(probe["lat"])
-    lng = float(probe["lng"])
     validate_carolinas_geo_lock(hub_slug, lat, lng)
 
     tz = str(probe.get("timezone") or "America/New_York")
@@ -633,11 +727,16 @@ def cmd_verify_lock(
     lng = float(probe["lng"])
 
     manifest: Mapping[str, Any] | None = None
+    seal_doc: Mapping[str, Any] | None = None
     if instances_dir is not None:
-        m_path = instances_dir / f"ch{int(channel_number):04d}" / "device-manifest.json"
+        ch_dir = instances_dir / f"ch{int(channel_number):04d}"
+        m_path = ch_dir / "device-manifest.json"
+        s_path = ch_dir / "gmail-origin-seal.json"
+        if s_path.is_file():
+            seal_doc = json.loads(s_path.read_text(encoding="utf-8"))
         if m_path.is_file():
             manifest = json.loads(m_path.read_text(encoding="utf-8"))
-            evaluate_local_probe(manifest, probe)
+            evaluate_local_probe(manifest, probe, seal=seal_doc)
 
     dev_id = str(
         probe.get("deviceId")
@@ -766,6 +865,15 @@ def cmd_boot(
         raise AndroidManagerError(
             "Fail-closed kill-switch: configure stickyIpCidr or pinnedExitIp before booting Android"
         )
+
+    seal_path = inst_dir / "gmail-origin-seal.json"
+    if seal_path.is_file():
+        seal_doc = json.loads(seal_path.read_text(encoding="utf-8"))
+        seal_cidr = str(seal_doc.get("signupStickyCidr") or "")
+        if seal_cidr and str(manifest.get("stickyIpCidr") or "") != seal_cidr:
+            raise AndroidManagerError(
+                f"Immutable Origin Seal (P8): refusing to boot {manifest.get('deviceId')} on subnet {manifest.get('stickyIpCidr')!r} (sealed to {seal_cidr})"
+            )
 
     dev_id = str(manifest["deviceId"])
     running = _list_running_redroid_containers() if runner_fn is None else []
@@ -971,6 +1079,21 @@ def cmd_sync_phone(
         validate_carolinas_geo_lock(eff_hub, lat, lng)
     elif abs(lat) < 1e-5 and abs(lng) < 1e-5:
         raise AndroidManagerError("Refusing (0, 0) Null Island coordinate")
+
+    seal_path = inst_dir / "gmail-origin-seal.json"
+    if seal_path.is_file():
+        seal_doc = json.loads(seal_path.read_text(encoding="utf-8"))
+        if seal_doc.get("signupHomeLat") is not None and seal_doc.get("signupHomeLng") is not None:
+            dist_home = haversine_meters(
+                float(seal_doc["signupHomeLat"]),
+                float(seal_doc["signupHomeLng"]),
+                lat,
+                lng,
+            )
+            if dist_home > MAX_LIFETIME_ACCESS_RADIUS_M:
+                raise AndroidManagerError(
+                    f"Immutable Origin Seal (L6): sync-phone refused GPS {dist_home / 1000.0:.1f}km from signup home (>25km cap)"
+                )
 
     acc = max(3.0, float(live_fix.get("accuracyM") or 5.0))
     speed_mps = float(live_fix.get("speedMps") or 0.0)
@@ -1331,6 +1454,311 @@ def cmd_sync_phone(
     }
 
 
+def cmd_prepare_gmail_signup(
+    client: AitownDevicesClient,
+    *,
+    channel_number: int,
+    instances_dir: Path,
+    probe: Mapping[str, Any] | None = None,
+    apply: bool = False,
+    adb_bin: str = "adb",
+    adb_runner: Any | None = None,
+) -> dict[str, Any]:
+    ch_num = int(channel_number)
+    ch_pad = f"ch{ch_num:04d}"
+    inst_dir = instances_dir / ch_pad
+    manifest_path = inst_dir / "device-manifest.json"
+    if not manifest_path.is_file() and apply:
+        cmd_provision(client, channel_number=ch_num, instances_dir=instances_dir)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
+
+    plan = client.request("GET", "/admin-api/gmail-signup/plan", params={"ch": ch_num})
+    if plan.get("sealed"):
+        raise AndroidManagerError(
+            f"Immutable Origin Seal: CH {ch_num:04d} already has a home-sealed Gmail ({plan['sealed'].get('email')})"
+        )
+
+    profile = plan.get("profile") or {}
+    hub_slug = str(profile.get("hubSlug") or "").strip().lower()
+    home_lat = float(profile["homeLat"])
+    home_lng = float(profile["homeLng"])
+    signup_lat = round(float(profile["signupLat"]), 6)
+    signup_lng = round(float(profile["signupLng"]), 6)
+    validate_carolinas_geo_lock(hub_slug, signup_lat, signup_lng)
+    dist_home = haversine_meters(home_lat, home_lng, signup_lat, signup_lng)
+    if dist_home > HOME_SIGNUP_MAX_RADIUS_M:
+        raise AndroidManagerError(
+            f"Home-Origin Law: signup coordinate is {dist_home:.1f}m from character home (> {HOME_SIGNUP_MAX_RADIUS_M:.0f}m)"
+        )
+
+    if apply and probe and (probe.get("observedIp") or probe.get("proxyEndpoint")):
+        prep_payload: dict[str, Any] = {
+            "channelNumber": ch_num,
+            "lat": signup_lat,
+            "lng": signup_lng,
+        }
+        if probe.get("observedIp"):
+            obs_ip = str(probe["observedIp"]).strip()
+            validate_public_exit_ip(obs_ip)
+            prep_payload["observedIp"] = obs_ip
+        for key in ("proxyEndpoint", "observedAsn", "ipRegionState", "timezone"):
+            if probe.get(key):
+                prep_payload[key] = str(probe[key]).strip()
+        client.request("POST", "/admin-api/gmail-signup/prepare", payload=prep_payload)
+        plan = client.request("GET", "/admin-api/gmail-signup/plan", params={"ch": ch_num})
+        cmd_provision(client, channel_number=ch_num, instances_dir=instances_dir)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    prepared_info = plan.get("prepared")
+    dev_id = str(manifest.get("deviceId") or profile.get("deviceId") or f"and-{ch_pad}")
+    adb_port = int(manifest.get("adbPort") or (16_000 + ch_num))
+    adb_target = f"127.0.0.1:{adb_port}"
+    android_id = str(manifest.get("androidId") or "").strip()
+    if android_id and not re.match(r"^[0-9a-fA-F]{16}$", android_id):
+        raise AndroidManagerError(f"Invalid 16-hex androidId in manifest for {ch_pad}")
+
+    dossier_path = inst_dir / "gmail-signup-dossier.json"
+    planned_cmds: list[list[str]] = [
+        [adb_bin, "connect", adb_target],
+        [adb_bin, "-s", adb_target, "wait-for-device"],
+    ]
+    if android_id:
+        planned_cmds.append(
+            [adb_bin, "-s", adb_target, "shell", "settings", "put", "secure", "android_id", android_id]
+        )
+        planned_cmds.append(
+            [adb_bin, "-s", adb_target, "shell", "settings", "get", "secure", "android_id"]
+        )
+    planned_cmds.extend(
+        [
+            [adb_bin, "-s", adb_target, "shell", "setprop", "persist.sys.timezone", "America/New_York"],
+            [adb_bin, "-s", adb_target, "shell", "getprop", "persist.sys.timezone"],
+            [adb_bin, "-s", adb_target, "shell", "settings", "put", "global", "wifi_on", "1"],
+            [adb_bin, "-s", adb_target, "shell", "appops", "set", "--uid", "2000", "android:mock_location", "allow"],
+            [
+                adb_bin,
+                "-s",
+                adb_target,
+                "shell",
+                "cmd",
+                "location",
+                "providers",
+                "add-test-provider",
+                "gps",
+                "--supportsSpeed",
+                "--supportsBearing",
+            ],
+            [adb_bin, "-s", adb_target, "shell", "cmd", "location", "providers", "set-test-provider-enabled", "gps", "true"],
+            [
+                adb_bin,
+                "-s",
+                adb_target,
+                "shell",
+                "cmd",
+                "location",
+                "providers",
+                "set-test-provider-location",
+                "gps",
+                "--location",
+                f"{signup_lat:.6f},{signup_lng:.6f}",
+                "--accuracy",
+                "4.5",
+            ],
+            [adb_bin, "-s", adb_target, "shell", "am", "start", "-a", "android.settings.ADD_ACCOUNT_SETTINGS"],
+        ]
+    )
+
+    if not apply:
+        return {
+            "ok": True,
+            "applied": False,
+            "prepared": bool(prepared_info),
+            "channelNumber": ch_num,
+            "characterName": plan.get("characterName"),
+            "deviceId": dev_id,
+            "dossierPath": str(dossier_path),
+            "signupGps": {
+                "lat": signup_lat,
+                "lng": signup_lng,
+                "distanceFromHomeM": round(dist_home, 1),
+                "homeAddress": profile.get("homeAddress"),
+            },
+            "candidateEmails": profile.get("candidateEmails") or [],
+            "plannedAdbCommands": planned_cmds,
+        }
+
+    if not prepared_info:
+        raise AndroidManagerError(
+            f"Refusing handset signup launch for {ch_pad}: prepare & lock home origin first (--probe-file, PF_OBSERVED_IP, or UI Prepare button)"
+        )
+
+    dossier_doc = {
+        "channelNumber": ch_num,
+        "characterName": plan.get("characterName"),
+        "deviceId": dev_id,
+        "handsetMarketingName": profile.get("handsetMarketingName"),
+        "birthDate": profile.get("birthDate"),
+        "homeAddress": profile.get("homeAddress"),
+        "homeLat": home_lat,
+        "homeLng": home_lng,
+        "signupLat": signup_lat,
+        "signupLng": signup_lng,
+        "distanceFromHomeM": round(dist_home, 1),
+        "timezone": "America/New_York",
+        "maskedWifiBssid": profile.get("maskedWifiBssid"),
+        "candidateEmails": profile.get("candidateEmails") or [],
+        "maskedRecoveryPhone": profile.get("maskedRecoveryPhone"),
+        "prepared": prepared_info,
+        "operatorSteps": profile.get("operatorSteps") or [],
+    }
+    dossier_path.write_text(json.dumps(dossier_doc, indent=2) + "\n", encoding="utf-8")
+    os.chmod(dossier_path, 0o600)
+
+    for cmd in planned_cmds:
+        joined = " ".join(cmd)
+        tolerate = "add-test-provider" in joined
+        out = _run_adb_cmd(cmd, adb_runner=adb_runner, tolerate_error=tolerate)
+        if cmd[1] == "connect" and any(
+            tok in out.lower() for tok in ("failed to connect", "cannot connect", "unable to connect")
+        ):
+            raise AndroidManagerError(f"ADB failed to connect to {adb_target}: {redact_text(out)}")
+        if "settings get secure android_id" in joined and android_id:
+            if out.strip().lower() != android_id.lower():
+                raise AndroidManagerError(
+                    f"ADB android_id verification failed on {ch_pad}: expected {android_id}, got {out.strip()!r}"
+                )
+        if "getprop persist.sys.timezone" in joined:
+            if out.strip() != "America/New_York":
+                raise AndroidManagerError(
+                    f"ADB timezone verification failed on {ch_pad}: expected America/New_York, got {out.strip()!r}"
+                )
+
+    client.request(
+        "POST",
+        "/admin-api/location-history/fix",
+        payload={
+            "channelNumber": ch_num,
+            "lat": signup_lat,
+            "lng": signup_lng,
+            "accuracyM": 4.5,
+            "speedMps": 0.0,
+            "bearingDeg": 0.0,
+            "placeName": str(profile.get("homeAddress") or "Home"),
+            "address": str(profile.get("homeAddress") or ""),
+            "source": "home_gmail_signup",
+            "deviceId": dev_id,
+        },
+    )
+
+    return {
+        "ok": True,
+        "applied": True,
+        "prepared": True,
+        "channelNumber": ch_num,
+        "characterName": plan.get("characterName"),
+        "deviceId": dev_id,
+        "adbTarget": adb_target,
+        "dossierPath": str(dossier_path),
+        "signupGps": {
+            "lat": signup_lat,
+            "lng": signup_lng,
+            "distanceFromHomeM": round(dist_home, 1),
+            "homeAddress": profile.get("homeAddress"),
+        },
+    }
+
+
+def cmd_seal_gmail_signup(
+    client: AitownDevicesClient,
+    *,
+    channel_number: int,
+    instances_dir: Path,
+    credentials: Mapping[str, Any],
+) -> dict[str, Any]:
+    if not isinstance(credentials, Mapping):
+        raise AndroidManagerError("Gmail signup seal payload must be a JSON object")
+    ch_num = int(channel_number)
+    ch_pad = f"ch{ch_num:04d}"
+    email = str(credentials.get("email") or "").strip()
+    if not email or "@" not in email:
+        raise AndroidManagerError("Gmail signup seal payload requires a valid 'email' field")
+
+    payload: dict[str, Any] = {
+        "channelNumber": ch_num,
+        "email": email,
+    }
+    if credentials.get("observedIp"):
+        obs_ip = str(credentials["observedIp"]).strip()
+        validate_public_exit_ip(obs_ip)
+        payload["observedIp"] = obs_ip
+
+    for key in (
+        "password",
+        "appPassword",
+        "totpSecret",
+        "recoveryEmail",
+        "recoveryPhone",
+        "oauthRefreshToken",
+        "proxyEndpoint",
+        "observedAsn",
+        "ipRegionState",
+        "timezone",
+        "notes",
+    ):
+        if credentials.get(key) is not None:
+            payload[key] = str(credentials[key])
+    for num_key in ("lat", "lng"):
+        if credentials.get(num_key) is not None:
+            payload[num_key] = float(credentials[num_key])
+    if "verifyLive" in credentials and isinstance(credentials["verifyLive"], bool):
+        payload["verifyLive"] = credentials["verifyLive"]
+
+    res = client.request("POST", "/admin-api/gmail-signup/complete", payload=payload)
+    gmail = res.get("gmail") or {}
+    if str(gmail.get("signupState") or "") != "sealed":
+        raise AndroidManagerError("Server did not return a sealed Gmail record")
+
+    inst_dir = instances_dir / ch_pad
+    instances_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(instances_dir, 0o700)
+    inst_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(inst_dir, 0o700)
+
+    seal_path = inst_dir / "gmail-origin-seal.json"
+    seal_doc = {
+        "channelNumber": ch_num,
+        "characterName": res.get("characterName"),
+        "email": gmail.get("email"),
+        "signupState": "sealed",
+        "signupDeviceId": gmail.get("signupDeviceId"),
+        "signupHomeAddress": gmail.get("signupHomeAddress"),
+        "signupHomeLat": gmail.get("signupHomeLat"),
+        "signupHomeLng": gmail.get("signupHomeLng"),
+        "signupHubSlug": gmail.get("signupHubSlug"),
+        "signupRegionState": gmail.get("signupRegionState"),
+        "signupTimezone": gmail.get("signupTimezone", "America/New_York"),
+        "signupStickyCidr": gmail.get("signupStickyCidr"),
+        "maskedSignupExitIp": gmail.get("maskedSignupExitIp"),
+        "signupAsn": gmail.get("signupAsn"),
+        "sealedAt": datetime.now(timezone.utc).isoformat(),
+    }
+    seal_path.write_text(json.dumps(seal_doc, indent=2) + "\n", encoding="utf-8")
+    os.chmod(seal_path, 0o600)
+
+    return {
+        "ok": True,
+        "channelNumber": ch_num,
+        "characterName": res.get("characterName"),
+        "email": gmail.get("email"),
+        "signupState": "sealed",
+        "signupDeviceId": gmail.get("signupDeviceId"),
+        "signupStickyCidr": gmail.get("signupStickyCidr"),
+        "maskedSignupExitIp": gmail.get("maskedSignupExitIp"),
+        "sealPath": str(seal_path),
+        "liveVerification": res.get("liveVerification"),
+    }
+
+
 def cmd_doctor(
     *,
     base_url: str,
@@ -1546,6 +1974,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_hib.add_argument("--channel", dest="channel_number", type=int, required=True)
     p_hib.add_argument("--apply", action="store_true")
 
+    p_gs_prep = sub.add_parser(
+        "prepare-gmail-signup",
+        help="Lock character handset to home GPS (<=75m) & sticky IP, write signup dossier, and launch Android Add Account screen",
+    )
+    p_gs_prep.add_argument("--channel", dest="channel_number", type=int, required=True)
+    p_gs_prep.add_argument("--probe-file", default=None, help="Optional JSON probe with observedIp, observedAsn, ipRegionState")
+    p_gs_prep.add_argument("--stdin-json", action="store_true", help="Read optional probe JSON from stdin")
+    p_gs_prep.add_argument("--adb-bin", default="adb")
+    p_gs_prep.add_argument("--apply", action="store_true")
+
+    p_gs_seal = sub.add_parser(
+        "seal-gmail-signup",
+        help="Seal a newly signed-up Gmail account permanently to the character's home origin & handset",
+    )
+    p_gs_seal.add_argument("--channel", dest="channel_number", type=int, required=True)
+    seal_src = p_gs_seal.add_mutually_exclusive_group(required=True)
+    seal_src.add_argument("--credentials-file", default=None, help="0600 JSON file with email, appPassword, totpSecret")
+    seal_src.add_argument("--stdin-json", action="store_true", help="Read seal credentials JSON from stdin")
+
     sub.add_parser("fleet-status", help="Report aitown.tv 1,620 phone vault + spark container status")
     return parser
 
@@ -1650,6 +2097,46 @@ def main(argv: Sequence[str] | None = None) -> int:
                     probe=probe_data,
                     instances_dir=inst_dir,
                     power_state=args.power_state,
+                )
+            elif args.command == "prepare-gmail-signup":
+                prep_probe: Mapping[str, Any] | None = None
+                if args.probe_file:
+                    p_path = Path(args.probe_file).expanduser()
+                    if not p_path.is_file():
+                        raise AndroidManagerError(f"Probe file not found: {p_path}")
+                    _assert_token_file_0600(p_path)
+                    prep_probe = json.loads(p_path.read_text(encoding="utf-8"))
+                elif args.stdin_json:
+                    prep_probe = json.loads(sys.stdin.read())
+                elif os.environ.get("PF_OBSERVED_IP"):
+                    prep_probe = {
+                        "observedIp": os.environ.get("PF_OBSERVED_IP", ""),
+                        "observedAsn": os.environ.get("PF_OBSERVED_ASN"),
+                        "ipRegionState": os.environ.get("PF_OBSERVED_STATE"),
+                        "timezone": os.environ.get("PF_OBSERVED_TZ", "America/New_York"),
+                    }
+                out = cmd_prepare_gmail_signup(
+                    client,
+                    channel_number=args.channel_number,
+                    instances_dir=inst_dir,
+                    probe=prep_probe,
+                    apply=bool(args.apply),
+                    adb_bin=args.adb_bin,
+                )
+            elif args.command == "seal-gmail-signup":
+                if args.credentials_file:
+                    cred_path = Path(args.credentials_file).expanduser()
+                    if not cred_path.is_file():
+                        raise AndroidManagerError(f"Credentials file not found: {cred_path}")
+                    _assert_token_file_0600(cred_path)
+                    cred_data = json.loads(cred_path.read_text(encoding="utf-8"))
+                else:
+                    cred_data = json.loads(sys.stdin.read())
+                out = cmd_seal_gmail_signup(
+                    client,
+                    channel_number=args.channel_number,
+                    instances_dir=inst_dir,
+                    credentials=cred_data,
                 )
             elif args.command == "fleet-status":
                 out = cmd_fleet_status(client, instances_dir=inst_dir)

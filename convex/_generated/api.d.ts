@@ -48,6 +48,8 @@ import type * as geo_dayPlan from "../geo/dayPlan.js";
 import type * as geo_director from "../geo/director.js";
 import type * as geo_eventsLedger from "../geo/eventsLedger.js";
 import type * as geo_geometry from "../geo/geometry.js";
+import type * as geo_gmailSignup from "../geo/gmailSignup.js";
+import type * as geo_gmailSignupLogic from "../geo/gmailSignupLogic.js";
 import type * as geo_identityVault from "../geo/identityVault.js";
 import type * as geo_life from "../geo/life.js";
 import type * as geo_lifeShapes from "../geo/lifeShapes.js";
@@ -144,6 +146,8 @@ declare const fullApi: ApiFromModules<{
   "geo/director": typeof geo_director;
   "geo/eventsLedger": typeof geo_eventsLedger;
   "geo/geometry": typeof geo_geometry;
+  "geo/gmailSignup": typeof geo_gmailSignup;
+  "geo/gmailSignupLogic": typeof geo_gmailSignupLogic;
   "geo/identityVault": typeof geo_identityVault;
   "geo/life": typeof geo_life;
   "geo/lifeShapes": typeof geo_lifeShapes;

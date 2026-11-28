@@ -15,6 +15,7 @@ import {
   buildRedroidInstanceBundle,
   deriveDefaultStickyCidr24,
   evaluateDeviceSessionGuard,
+  ipv4MatchesCidr,
   isDatacenterAsn,
   isPublicAssignableIpv4,
   isStrictPublicIpv4Cidr,
@@ -27,6 +28,7 @@ import {
   type AndroidEgressMode,
   type AndroidRuntimeKind,
 } from './androidDevicesLogic';
+import { evaluateGmailOriginAccessGuard } from './gmailSignupLogic';
 import { computeLiveGpsFix } from './locationHistoryLogic';
 import { easternMinute } from './sim';
 
@@ -505,6 +507,44 @@ export const androidDevicesHandlers = {
       }
     }
 
+    const boundGmails = await db
+      .query('characterGmails')
+      .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+      .collect();
+    const sealedGmail = boundGmails.find(
+      (g) => g.signupState === 'sealed' && g.warmupStatus !== 'retired',
+    );
+    if (sealedGmail && sealedGmail.signupStickyCidr) {
+      if (args.stickyIpCidr !== undefined && patch.stickyIpCidr !== sealedGmail.signupStickyCidr) {
+        throw new Error(
+          `Immutable Origin Seal: character handset stickyIpCidr is locked to Gmail signup origin ${sealedGmail.signupStickyCidr}`,
+        );
+      }
+      if (
+        args.pinnedExitIp !== undefined &&
+        (!patch.pinnedExitIp || !ipv4MatchesCidr(patch.pinnedExitIp, sealedGmail.signupStickyCidr))
+      ) {
+        throw new Error(
+          `Immutable Origin Seal: character handset pinnedExitIp must stay inside Gmail signup origin ${sealedGmail.signupStickyCidr}`,
+        );
+      }
+      if (
+        args.expectedAsn !== undefined &&
+        sealedGmail.signupAsn &&
+        patch.expectedAsn !== sealedGmail.signupAsn
+      ) {
+        throw new Error(
+          `Immutable Origin Seal: character handset expectedAsn is locked to Gmail signup origin ${sealedGmail.signupAsn}`,
+        );
+      }
+      const boundProxy = existing.proxyEndpoint ?? sealedGmail.proxyEndpoint;
+      if (boundProxy && args.proxyEndpoint !== undefined && patch.proxyEndpoint !== boundProxy) {
+        throw new Error(
+          'Immutable Origin Seal: character handset proxyEndpoint is locked to Gmail signup tunnel',
+        );
+      }
+    }
+
     await db.patch(existing._id, patch);
 
     await writeAudit(db, {
@@ -572,7 +612,7 @@ export const androidDevicesHandlers = {
       throw new Error(`Device record missing for ${resident.name}`);
     }
 
-    const verdict = evaluateDeviceSessionGuard(
+    let verdict = evaluateDeviceSessionGuard(
       {
         deviceId: deviceDoc.deviceId,
         pinnedExitIp: deviceDoc.pinnedExitIp,
@@ -591,6 +631,49 @@ export const androidDevicesHandlers = {
         timezone: args.timezone,
       },
     );
+
+    if (verdict.allowed) {
+      const boundGmails = await db
+        .query('characterGmails')
+        .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+        .collect();
+      const sealedGmail = boundGmails.find(
+        (g) => g.signupState === 'sealed' && g.warmupStatus !== 'retired',
+      );
+      if (sealedGmail && sealedGmail.signupStickyCidr && sealedGmail.signupDeviceId) {
+        const originCheck = evaluateGmailOriginAccessGuard(
+          {
+            signupDeviceId: sealedGmail.signupDeviceId,
+            signupHomeLat: sealedGmail.signupHomeLat ?? resident.homeLat,
+            signupHomeLng: sealedGmail.signupHomeLng ?? resident.homeLng,
+            signupHomeAddress: sealedGmail.signupHomeAddress ?? resident.homeName,
+            signupHubSlug: sealedGmail.signupHubSlug ?? resident.hubSlug,
+            signupCity: sealedGmail.signupCity ?? '',
+            signupRegionState: sealedGmail.signupRegionState ?? 'NC',
+            signupTimezone: sealedGmail.signupTimezone ?? 'America/New_York',
+            signupExitIp: sealedGmail.signupExitIp ?? args.observedIp,
+            signupStickyCidr: sealedGmail.signupStickyCidr,
+            signupAsn: sealedGmail.signupAsn,
+          },
+          {
+            deviceId: args.deviceId,
+            observedIp: args.observedIp,
+            observedAsn: args.observedAsn,
+            ipRegionState: args.ipRegionState,
+            timezone: args.timezone,
+            lat: args.lat,
+            lng: args.lng,
+          },
+        );
+        if (!originCheck.allowed) {
+          verdict = {
+            allowed: false,
+            status: originCheck.status,
+            reason: originCheck.reason,
+          };
+        }
+      }
+    }
 
     const nextPowerState =
       verdict.allowed && args.powerState
@@ -664,10 +747,19 @@ export const androidDevicesHandlers = {
       .unique();
     if (!hub) throw new Error(`Hub not found: ${resident.hubSlug}`);
 
-    const existing = await db
-      .query('characterDevices')
-      .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
-      .first();
+    const [existing, charGmails] = await Promise.all([
+      db
+        .query('characterDevices')
+        .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+        .first(),
+      db
+        .query('characterGmails')
+        .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+        .collect(),
+    ]);
+    const sealedGmail = charGmails.find(
+      (g) => g.signupState === 'sealed' && g.warmupStatus !== 'retired',
+    );
 
     const baseSpec = buildCharacterAndroidDeviceSpec({
       resident,
@@ -704,6 +796,30 @@ export const androidDevicesHandlers = {
       });
     }
 
+    const gmailOriginSeal =
+      sealedGmail && sealedGmail.signupStickyCidr && sealedGmail.signupDeviceId
+        ? {
+            channelNumber: merged.channelNumber as number,
+            characterName: resident.name as string,
+            email: sealedGmail.email as string,
+            signupState: 'sealed' as const,
+            signupDeviceId: sealedGmail.signupDeviceId as string,
+            signupHomeAddress:
+              (sealedGmail.signupHomeAddress as string | undefined) ?? resident.homeName,
+            signupHomeLat: (sealedGmail.signupHomeLat as number | undefined) ?? resident.homeLat,
+            signupHomeLng: (sealedGmail.signupHomeLng as number | undefined) ?? resident.homeLng,
+            signupHubSlug: (sealedGmail.signupHubSlug as string | undefined) ?? resident.hubSlug,
+            signupRegionState:
+              (sealedGmail.signupRegionState as string | undefined) ??
+              (hub.state === 'SC' ? 'SC' : 'NC'),
+            signupTimezone:
+              (sealedGmail.signupTimezone as string | undefined) ?? 'America/New_York',
+            signupStickyCidr: sealedGmail.signupStickyCidr as string,
+            maskedSignupExitIp: maskIpAddress(sealedGmail.signupExitIp as string | undefined),
+            signupAsn: sealedGmail.signupAsn as string | undefined,
+          }
+        : null;
+
     return {
       channelNumber: merged.channelNumber as number,
       characterName: resident.name as string,
@@ -712,6 +828,7 @@ export const androidDevicesHandlers = {
       liveLat: liveFix.lat,
       liveLng: liveFix.lng,
       device: formatAdminDeviceView(existing ?? { _id: `transient:${merged.deviceId}`, ...merged, powerState: 'hibernated', lockComplianceStatus: 'pending_egress', updatedAt: nowMs }, true)!,
+      gmailOriginSeal,
       files: bundle.files,
     };
   },

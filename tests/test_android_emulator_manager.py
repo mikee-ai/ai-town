@@ -726,6 +726,374 @@ def test_provision_verify_lock_boot_killswitch_and_hibernate_roundtrip(tmp_path:
         srv.shutdown()
 
 
+def test_prepare_and_seal_gmail_signup_pins_home_gps_enforces_0600_and_locks_lifetime_origin(
+    tmp_path: Path, monkeypatch
+):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AITOWN_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("ADMIN_TOKEN", raising=False)
+
+    # Secret flags on CLI argv must be rejected with exit code 2
+    for flag in ("--app-password=abcd", "--totp-secret=JBSW", "--oauth-refresh-token=1//x"):
+        err = io.StringIO()
+        with redirect_stderr(err):
+            assert MOD.main([flag, "fleet-status"]) == 2
+
+    signup_state: dict = {"prepared": None, "sealed": None}
+    prepare_posts: list[dict] = []
+    complete_posts: list[dict] = []
+
+    class MockSignupHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args) -> None:
+            return
+
+        def _send_json(self, code: int, payload: dict) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            parsed = urllib.parse.urlparse(self.path)
+            if parsed.path == "/admin-api/devices/bundle":
+                dev_imei = _make_luhn_imei("35069823000110")
+                sticky = (
+                    signup_state["prepared"]["stickyIpCidr"]
+                    if signup_state["prepared"]
+                    else "174.196.99.0/24"
+                )
+                self._send_json(
+                    200,
+                    {
+                        "channelNumber": 110,
+                        "characterName": "Luca Floyd",
+                        "deviceId": "and-ch0110",
+                        "instanceDirName": "ch0110",
+                        "liveLat": 35.0552,
+                        "liveLng": -80.8461,
+                        "device": {
+                            "deviceId": "and-ch0110",
+                            "hubSlug": "ballantyne",
+                            "runtimeKind": "redroid_arm64",
+                            "marketingName": "Samsung Galaxy S23",
+                            "model": "SM-S911U",
+                            "imei": dev_imei,
+                            "maskedImei": MOD.mask_imei(dev_imei),
+                            "androidId": "a1b2c3d4e5f6006e",
+                            "wifiMac": "d0:22:be:11:22:33",
+                            "wifiBssid": "70:3a:cb:44:55:67",
+                            "wifiSsid": "147Ballant-5G",
+                            "mccMnc": "311480",
+                            "simOperatorName": "Verizon",
+                            "modemSlot": "modem-ch0110",
+                            "adbPort": 16110,
+                            "egressMode": "socks5_tun2socks",
+                            "stickyIpCidr": sticky,
+                            "pinnedExitIp": "174.196.99.42",
+                            "expectedAsn": "AS6167",
+                            "timezone": "America/New_York",
+                            "geoLock": {
+                                "hubSlug": "ballantyne",
+                                "state": "NC",
+                                "latMin": 34.90,
+                                "latMax": 35.25,
+                                "lngMin": -81.05,
+                                "lngMax": -80.65,
+                            },
+                        },
+                        "files": {
+                            "redroid.prop": "ro.product.model=SM-S911U\n",
+                            "docker-compose.redroid.yml": "services:\n  android:\n    image: redroid\n",
+                        },
+                    },
+                )
+            elif parsed.path == "/admin-api/gmail-signup/plan":
+                self._send_json(
+                    200,
+                    {
+                        "channelNumber": 110,
+                        "characterName": "Luca Floyd",
+                        "profile": {
+                            "channelNumber": 110,
+                            "characterName": "Luca Floyd",
+                            "birthDate": "1969-04-12",
+                            "hubSlug": "ballantyne",
+                            "city": "Charlotte",
+                            "state": "NC",
+                            "postal": "28277",
+                            "homeAddress": "147 Ballantyne Crossing Avenue, Charlotte, NC 28277",
+                            "homeLat": 35.06008,
+                            "homeLng": -80.85210,
+                            "signupLat": 35.06012,
+                            "signupLng": -80.85206,
+                            "distanceFromHomeM": 5.8,
+                            "timezone": "America/New_York",
+                            "deviceId": "and-ch0110",
+                            "handsetMarketingName": "Samsung Galaxy S23",
+                            "wifiSsid": "147Ballant-5G",
+                            "wifiBssid": "70:3a:cb:44:55:67",
+                            "candidateEmails": ["luca.floyd.69@gmail.com"],
+                            "recoveryEmail": "ch0110@aitown.tv",
+                            "maskedRecoveryPhone": "+1 (704) ***-8819",
+                            "operatorSteps": ["Step 1", "Step 2"],
+                        },
+                        "deviceLock": {
+                            "deviceId": "and-ch0110",
+                            "lockComplianceStatus": "verified_locked",
+                            "stickyIpCidr": "174.196.99.0/24",
+                        },
+                        "prepared": signup_state["prepared"],
+                        "sealed": signup_state["sealed"],
+                    },
+                )
+            else:
+                self._send_json(404, {"ok": False, "error": "Not found"})
+
+        def do_POST(self):  # noqa: N802
+            ln = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
+            path_only = self.path.split("?", 1)[0]
+            if path_only == "/admin-api/gmail-signup/prepare":
+                prepare_posts.append(body)
+                signup_state["prepared"] = {
+                    "preparedAt": 1764300020000,
+                    "signupLat": 35.06012,
+                    "signupLng": -80.85206,
+                    "stickyIpCidr": "174.196.99.0/24",
+                    "maskedExitIp": "174.196.*.*",
+                    "asn": "AS6167",
+                }
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "allowed": True,
+                        "channelNumber": 110,
+                        "deviceId": "and-ch0110",
+                        "stickyIpCidr": "174.196.99.0/24",
+                        "maskedExitIp": "174.196.*.*",
+                        "asn": "AS6167",
+                        "signupLat": 35.06012,
+                        "signupLng": -80.85206,
+                        "distanceFromHomeM": 5.8,
+                    },
+                )
+            elif path_only == "/admin-api/gmail-signup/complete":
+                complete_posts.append(body)
+                signup_state["sealed"] = {
+                    "email": body["email"],
+                    "signupState": "sealed",
+                    "signupDeviceId": "and-ch0110",
+                    "signupHomeAddress": "147 Ballantyne Crossing Avenue, Charlotte, NC 28277",
+                    "signupHomeLat": 35.06008,
+                    "signupHomeLng": -80.85210,
+                    "signupHubSlug": "ballantyne",
+                    "signupRegionState": "NC",
+                    "signupTimezone": "America/New_York",
+                    "signupStickyCidr": "174.196.99.0/24",
+                    "maskedSignupExitIp": "174.196.*.*",
+                    "signupAsn": "AS6167",
+                }
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "channelNumber": 110,
+                        "characterName": "Luca Floyd",
+                        "gmail": signup_state["sealed"],
+                        "liveVerification": {"ok": True, "verificationState": "live_verified"},
+                    },
+                )
+            elif path_only == "/admin-api/location-history/fix":
+                self._send_json(200, {"_id": "fix:1", "channelNumber": 110})
+            elif path_only == "/admin-api/devices/heartbeat":
+                self._send_json(200, {"allowed": True, "status": "verified_locked", "deviceId": "and-ch0110"})
+            else:
+                self._send_json(404, {"ok": False, "error": "Not found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), MockSignupHandler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base_url = f"http://127.0.0.1:{srv.server_port}"
+    cred_file = tmp_path / "op.cred"
+    cred_file.write_text("op-" + "889900", encoding="utf-8")
+    os.chmod(cred_file, 0o600)
+    inst_root = tmp_path / "signup_instances"
+
+    try:
+        client = MOD.AitownDevicesClient(base_url, "op-" + "889900")
+
+        # 0. Dry-run (apply=False) makes zero POST mutations and writes no dossier file; --probe-file enforces 0600
+        dry_prep = MOD.cmd_prepare_gmail_signup(
+            client,
+            channel_number=110,
+            instances_dir=inst_root,
+            probe={"observedIp": "174.196.99.42", "observedAsn": "AS6167", "ipRegionState": "NC"},
+            apply=False,
+        )
+        assert dry_prep["applied"] is False
+        assert len(prepare_posts) == 0
+        assert not (inst_root / "ch0110" / "gmail-signup-dossier.json").exists()
+
+        bad_probe = tmp_path / "probe_644.json"
+        bad_probe.write_text(json.dumps({"observedIp": "174.196.99.42"}), encoding="utf-8")
+        os.chmod(bad_probe, 0o644)
+        err_probe = io.StringIO()
+        with redirect_stderr(err_probe):
+            assert (
+                MOD.main(
+                    [
+                        "--base-url",
+                        base_url,
+                        "--token-file",
+                        str(cred_file),
+                        "--instances-dir",
+                        str(inst_root),
+                        "prepare-gmail-signup",
+                        "--channel",
+                        "110",
+                        "--probe-file",
+                        str(bad_probe),
+                    ]
+                )
+                == 1
+            )
+        assert "0600" in err_probe.getvalue()
+
+        # 1. Refuses --apply before home origin is prepared/locked
+        with pytest.raises(MOD.AndroidManagerError, match="prepare"):
+            MOD.cmd_prepare_gmail_signup(
+                client,
+                channel_number=110,
+                instances_dir=inst_root,
+                apply=True,
+                adb_runner=lambda _argv: "",
+            )
+
+        # 2. Prepare with probe locks home origin, writes 0600 dossier, pins ADB GPS to HOME (35.06012, -80.85206, NOT workplace 35.0552!), and opens Android ADD_ACCOUNT_SETTINGS
+        adb_cmds: list[list[str]] = []
+
+        def fake_adb(argv: list[str]) -> str:
+            adb_cmds.append(list(argv))
+            joined = " ".join(argv)
+            if "connect 127.0.0.1:16110" in joined:
+                return "connected to 127.0.0.1:16110\n"
+            if "settings get secure android_id" in joined:
+                return "a1b2c3d4e5f6006e\n"
+            if "getprop persist.sys.timezone" in joined:
+                return "America/New_York\n"
+            return ""
+
+        prep_res = MOD.cmd_prepare_gmail_signup(
+            client,
+            channel_number=110,
+            instances_dir=inst_root,
+            probe={
+                "observedIp": "174.196.99.42",
+                "observedAsn": "AS6167",
+                "ipRegionState": "NC",
+            },
+            apply=True,
+            adb_runner=fake_adb,
+        )
+        assert prep_res["ok"] is True
+        assert prep_res["applied"] is True
+        assert len(prepare_posts) == 1
+        dossier_path = inst_root / "ch0110" / "gmail-signup-dossier.json"
+        assert dossier_path.is_file()
+        assert (os.stat(dossier_path).st_mode & 0o777) == 0o600
+        flat_adb = "\n".join(" ".join(c) for c in adb_cmds)
+        assert "set-test-provider-location gps --location 35.060120,-80.852060" in flat_adb
+        assert "android.settings.ADD_ACCOUNT_SETTINGS" in flat_adb
+
+        # 3. seal-gmail-signup enforces 0600 on --credentials-file and writes secret-free gmail-origin-seal.json
+        bad_creds = tmp_path / "creds_644.json"
+        bad_creds.write_text(
+            json.dumps({"email": "luca.floyd.69@gmail.com", "appPassword": "abcd efgh ijkl mnop"}),
+            encoding="utf-8",
+        )
+        os.chmod(bad_creds, 0o644)
+        err_seal = io.StringIO()
+        with redirect_stderr(err_seal):
+            rc_bad_seal = MOD.main(
+                [
+                    "--base-url",
+                    base_url,
+                    "--token-file",
+                    str(cred_file),
+                    "--instances-dir",
+                    str(inst_root),
+                    "seal-gmail-signup",
+                    "--channel",
+                    "110",
+                    "--credentials-file",
+                    str(bad_creds),
+                ]
+            )
+        assert rc_bad_seal == 1
+        assert "0600" in err_seal.getvalue()
+
+        os.chmod(bad_creds, 0o600)
+        out_seal = io.StringIO()
+        with redirect_stdout(out_seal):
+            rc_ok_seal = MOD.main(
+                [
+                    "--base-url",
+                    base_url,
+                    "--token-file",
+                    str(cred_file),
+                    "--instances-dir",
+                    str(inst_root),
+                    "seal-gmail-signup",
+                    "--channel",
+                    "110",
+                    "--credentials-file",
+                    str(bad_creds),
+                ]
+            )
+        assert rc_ok_seal == 0
+        seal_file = inst_root / "ch0110" / "gmail-origin-seal.json"
+        assert seal_file.is_file()
+        assert (os.stat(seal_file).st_mode & 0o777) == 0o600
+        seal_text = seal_file.read_text(encoding="utf-8")
+        assert "abcd" not in seal_text
+        assert "174.196.99.0/24" in seal_text
+
+        # 4. Once sealed, local verify-lock blocks subnet drift AND out-of-neighborhood (>25km) GPS drift immediately!
+        with pytest.raises(MOD.AndroidManagerError, match="Immutable Origin Seal"):
+            MOD.cmd_verify_lock(
+                client,
+                channel_number=110,
+                probe={
+                    "deviceId": "and-ch0110",
+                    "observedIp": "174.196.200.5",
+                    "observedAsn": "AS6167",
+                    "lat": 35.06008,
+                    "lng": -80.8521,
+                    "ipRegionState": "NC",
+                },
+                instances_dir=inst_root,
+            )
+
+        with pytest.raises(MOD.AndroidManagerError, match="Immutable Origin Seal"):
+            MOD.cmd_verify_lock(
+                client,
+                channel_number=110,
+                probe={
+                    "deviceId": "and-ch0110",
+                    "observedIp": "174.196.99.88",
+                    "observedAsn": "AS6167",
+                    "lat": 34.9001,  # ~29km away from (35.06008, -80.8521) when combined with lng -81.0499 (still inside ballantyne bbox!)
+                    "lng": -81.0499,
+                    "ipRegionState": "NC",
+                },
+                instances_dir=inst_root,
+            )
+    finally:
+        srv.shutdown()
+
+
 def test_cross_repo_sha256_parity_with_aitown():
     pf_root = (
         REPO_ROOT

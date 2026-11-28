@@ -15,6 +15,10 @@ import {
   parseSocks5Endpoint,
   type Socks5Endpoint,
 } from './androidDevicesLogic';
+import {
+  evaluateGmailOriginAccessGuard,
+  type SealedGmailOrigin,
+} from './gmailSignupLogic';
 import { generateTotpCode, normalizeGmailAddress } from './identityVault';
 import { chat, llmConfigured, parseJsonBlock } from './llm';
 
@@ -626,14 +630,51 @@ export async function probeSocks5ExitIdentity(socks: Socks5Endpoint): Promise<{
   };
 }
 
+function extractSealedOrigin(gmail: any): SealedGmailOrigin | null {
+  if (
+    !gmail ||
+    gmail.signupState !== 'sealed' ||
+    !gmail.signupStickyCidr ||
+    !gmail.signupDeviceId
+  ) {
+    return null;
+  }
+  return {
+    signupDeviceId: String(gmail.signupDeviceId),
+    signupHomeLat: Number(gmail.signupHomeLat),
+    signupHomeLng: Number(gmail.signupHomeLng),
+    signupHomeAddress: String(gmail.signupHomeAddress ?? ''),
+    signupHubSlug: String(gmail.signupHubSlug ?? ''),
+    signupCity: String(gmail.signupCity ?? ''),
+    signupRegionState: String(gmail.signupRegionState ?? 'NC'),
+    signupTimezone: String(gmail.signupTimezone ?? 'America/New_York'),
+    signupExitIp: String(gmail.signupExitIp ?? ''),
+    signupStickyCidr: String(gmail.signupStickyCidr),
+    signupAsn: typeof gmail.signupAsn === 'string' ? gmail.signupAsn : undefined,
+  };
+}
+
 export function assertCharacterSessionUnlocked(context: any): string | undefined {
   const dev = context?.device;
+  const seal = extractSealedOrigin(context?.gmail);
   const rawProxy = dev?.proxyEndpoint || context?.gmail?.proxyEndpoint || undefined;
   const proxyUrl = typeof rawProxy === 'string' && rawProxy.trim() ? rawProxy.trim() : undefined;
   if (proxyUrl && !parseSocks5Endpoint(proxyUrl)) {
     throw new Error(
       'Refusing direct TLS egress (P8): proxyEndpoint must be a valid socks5://host:port URL',
     );
+  }
+  if (seal) {
+    if (!dev || dev.deviceId !== seal.signupDeviceId) {
+      throw new Error(
+        `Immutable Origin Seal (L3): Gmail permanently bound to ${seal.signupDeviceId}, refused access from ${dev?.deviceId ?? 'missing-device'}`,
+      );
+    }
+    if (!proxyUrl) {
+      throw new Error(
+        `Immutable Origin Seal (P8): sealed Gmail ${context.gmail.email} requires socks5:// egress bound to ${seal.signupStickyCidr}`,
+      );
+    }
   }
   if (dev) {
     if (context?.gmail?.deviceId && context.gmail.deviceId !== dev.deviceId) {
@@ -662,7 +703,32 @@ async function verifyCharacterSocks5Egress(
 ): Promise<{ proxyEndpoint?: string; maskedExitIp?: string }> {
   const proxyEndpoint = assertCharacterSessionUnlocked(context);
   const dev = context?.device;
+  const seal = extractSealedOrigin(context?.gmail);
+  const probeLat = Number(context?.liveFix?.lat ?? dev?.geoLock?.homeLat ?? seal?.signupHomeLat);
+  const probeLng = Number(context?.liveFix?.lng ?? dev?.geoLock?.homeLng ?? seal?.signupHomeLng);
+
   if (!proxyEndpoint || process.env.SKIP_SOCKS5_EXIT_PROBE === '1') {
+    if (seal) {
+      if (!dev || !(dev.lastObservedIp || dev.pinnedExitIp)) {
+        throw new Error(
+          `Immutable Origin Seal: cannot bypass SOCKS5 exit probe for ${seal.signupDeviceId} without a verified exit IP`,
+        );
+      }
+      const offlineOrigin = evaluateGmailOriginAccessGuard(seal, {
+        deviceId: dev.deviceId,
+        observedIp: String(dev.lastObservedIp ?? dev.pinnedExitIp),
+        observedAsn: dev.expectedAsn,
+        ipRegionState: dev.geoLock?.state,
+        timezone: dev.timezone ?? 'America/New_York',
+        lat: probeLat,
+        lng: probeLng,
+      });
+      if (!offlineOrigin.allowed) {
+        throw new Error(
+          `Immutable Origin Seal blocked Gmail session (${offlineOrigin.status}): ${offlineOrigin.reason}`,
+        );
+      }
+    }
     return {
       proxyEndpoint,
       maskedExitIp: maskIpAddress(dev?.pinnedExitIp ?? dev?.lastObservedIp),
@@ -692,12 +758,23 @@ async function verifyCharacterSocks5Egress(
         deviceId: dev.deviceId,
         observedIp: cached.ip,
         observedAsn: cached.observedAsn,
-        lat: dev.geoLock.homeLat,
-        lng: dev.geoLock.homeLng,
+        lat: probeLat,
+        lng: probeLng,
         ipRegionState: cached.ipRegionState,
         timezone: cached.timezone,
       });
-      if (recheck.allowed) {
+      const originRecheck = seal
+        ? evaluateGmailOriginAccessGuard(seal, {
+            deviceId: dev.deviceId,
+            observedIp: cached.ip,
+            observedAsn: cached.observedAsn,
+            ipRegionState: cached.ipRegionState,
+            timezone: cached.timezone,
+            lat: probeLat,
+            lng: probeLng,
+          })
+        : { allowed: true };
+      if (recheck.allowed && originRecheck.allowed) {
         return {
           proxyEndpoint,
           maskedExitIp: maskIpAddress(cached.ip),
@@ -711,11 +788,22 @@ async function verifyCharacterSocks5Egress(
       deviceId: dev.deviceId,
       observedIp: probe.ip,
       observedAsn: probe.observedAsn,
-      lat: dev.geoLock.homeLat,
-      lng: dev.geoLock.homeLng,
+      lat: probeLat,
+      lng: probeLng,
       ipRegionState: probe.ipRegionState,
       timezone: probe.timezone,
     });
+    const originVerdict = seal
+      ? evaluateGmailOriginAccessGuard(seal, {
+          deviceId: dev.deviceId,
+          observedIp: probe.ip,
+          observedAsn: probe.observedAsn,
+          ipRegionState: probe.ipRegionState,
+          timezone: probe.timezone,
+          lat: probeLat,
+          lng: probeLng,
+        })
+      : null;
 
     await ctx.runMutation(internal.geo.androidDevices.recordDeviceSessionHeartbeatInternal, {
       hubSlug: context.resident.hubSlug,
@@ -724,8 +812,8 @@ async function verifyCharacterSocks5Egress(
       deviceId: dev.deviceId,
       observedIp: probe.ip,
       observedAsn: probe.observedAsn,
-      lat: dev.geoLock.homeLat,
-      lng: dev.geoLock.homeLng,
+      lat: probeLat,
+      lng: probeLng,
       ipRegionState: probe.ipRegionState,
       timezone: probe.timezone,
       actor: 'socks5-exit-probe',
@@ -734,6 +822,12 @@ async function verifyCharacterSocks5Egress(
     if (!verdict.allowed) {
       socks5ExitProbeCache.delete(cacheKey);
       throw new Error(`SOCKS5 exit guard refused Gmail session (${verdict.status}): ${verdict.reason}`);
+    }
+    if (originVerdict && !originVerdict.allowed) {
+      socks5ExitProbeCache.delete(cacheKey);
+      throw new Error(
+        `SOCKS5 exit guard refused Gmail session (${originVerdict.status}): ${originVerdict.reason}`,
+      );
     }
 
     socks5ExitProbeCache.set(cacheKey, {
@@ -1365,6 +1459,91 @@ export const dispatchApprovedGmailById = internalAction({
   },
 });
 
+async function verifyLiveImapAndSmtp(opts: {
+  email: string;
+  secretAuth: { kind: 'plain'; secret: string } | { kind: 'xoauth2'; accessToken: string };
+  proxyEndpoint?: string;
+}): Promise<{ unseenCount: number }> {
+  const imapHost = process.env.GMAIL_IMAP_HOST || DEFAULT_IMAP_HOST;
+  const imapPort = Number(process.env.GMAIL_IMAP_PORT || DEFAULT_IMAP_PORT);
+  const smtpHost = process.env.GMAIL_SMTP_HOST || DEFAULT_SMTP_HOST;
+  const smtpPort = Number(process.env.GMAIL_SMTP_PORT || DEFAULT_SMTP_PORT);
+
+  let unseenCount = 0;
+  const imapSession = await TlsLineSession.connect(imapHost, imapPort, opts.proxyEndpoint);
+  try {
+    const greeting = await imapSession.readLine();
+    if (!greeting.startsWith('* OK')) {
+      throw new Error('IMAP server did not return * OK greeting');
+    }
+    if (opts.secretAuth.kind === 'xoauth2') {
+      await imapSession.writeLine(
+        `A001 AUTHENTICATE XOAUTH2 ${buildXoauth2Payload(opts.email, opts.secretAuth.accessToken)}`,
+      );
+    } else {
+      await imapSession.writeLine(
+        `A001 LOGIN ${quoteImapString(opts.email)} ${quoteImapString(opts.secretAuth.secret)}`,
+      );
+    }
+    const authRes = await imapSession.readUntilImapTag('A001');
+    if (authRes.status !== 'OK') {
+      throw new Error('Gmail IMAP authentication failed');
+    }
+    await imapSession.writeLine('A002 SELECT INBOX');
+    const selRes = await imapSession.readUntilImapTag('A002');
+    if (selRes.status !== 'OK') {
+      throw new Error('Gmail IMAP SELECT INBOX failed');
+    }
+    await imapSession.writeLine('A003 UID SEARCH UNSEEN');
+    const searchRes = await imapSession.readUntilImapTag('A003');
+    if (searchRes.status === 'OK') {
+      const searchLine = searchRes.raw.match(/^\*\s+SEARCH(?:\s+([0-9\s]+))?$/m);
+      const uids = searchLine?.[1]
+        ? searchLine[1]
+            .trim()
+            .split(/\s+/)
+            .filter((u) => /^\d+$/.test(u))
+        : [];
+      unseenCount = uids.length;
+    }
+    await imapSession.writeLine('A004 LOGOUT').catch(() => undefined);
+  } finally {
+    imapSession.close();
+  }
+
+  const smtpSession = await TlsLineSession.connect(smtpHost, smtpPort, opts.proxyEndpoint);
+  try {
+    const smtpGreet = await smtpSession.readSmtpResponse();
+    if (smtpGreet.code !== 220) {
+      throw new Error(`Gmail SMTP greeting rejected (${smtpGreet.code})`);
+    }
+    await smtpSession.writeLine('EHLO aitown.tv');
+    const ehlo = await smtpSession.readSmtpResponse();
+    if (ehlo.code !== 250) {
+      throw new Error(`Gmail SMTP EHLO failed (${ehlo.code})`);
+    }
+    if (opts.secretAuth.kind === 'xoauth2') {
+      await smtpSession.writeLine(
+        `AUTH XOAUTH2 ${buildXoauth2Payload(opts.email, opts.secretAuth.accessToken)}`,
+      );
+    } else {
+      const plain = Buffer.from(`\x00${opts.email}\x00${opts.secretAuth.secret}`, 'utf8').toString(
+        'base64',
+      );
+      await smtpSession.writeLine(`AUTH PLAIN ${plain}`);
+    }
+    const smtpAuth = await smtpSession.readSmtpResponse();
+    if (smtpAuth.code !== 235) {
+      throw new Error(`Gmail SMTP authentication failed (${smtpAuth.code})`);
+    }
+    await smtpSession.writeLine('QUIT').catch(() => undefined);
+  } finally {
+    smtpSession.close();
+  }
+
+  return { unseenCount };
+}
+
 export const testGmailConnection = action({
   args: {
     token: v.string(),
@@ -1404,86 +1583,14 @@ export const testGmailConnection = action({
         ? generateTotpCode(context.gmail.totpSecret)
         : null;
     const { proxyEndpoint, maskedExitIp } = await verifyCharacterSocks5Egress(ctx, context);
-    const imapHost = process.env.GMAIL_IMAP_HOST || DEFAULT_IMAP_HOST;
-    const imapPort = Number(process.env.GMAIL_IMAP_PORT || DEFAULT_IMAP_PORT);
-    const smtpHost = process.env.GMAIL_SMTP_HOST || DEFAULT_SMTP_HOST;
-    const smtpPort = Number(process.env.GMAIL_SMTP_PORT || DEFAULT_SMTP_PORT);
 
     try {
       const secretAuth = await resolveGmailAuth(context.gmail, proxyEndpoint);
-
-      let unseenCount = 0;
-      const imapSession = await TlsLineSession.connect(imapHost, imapPort, proxyEndpoint);
-      try {
-        const greeting = await imapSession.readLine();
-        if (!greeting.startsWith('* OK')) {
-          throw new Error('IMAP server did not return * OK greeting');
-        }
-        if (secretAuth.kind === 'xoauth2') {
-          await imapSession.writeLine(
-            `A001 AUTHENTICATE XOAUTH2 ${buildXoauth2Payload(context.gmail.email, secretAuth.accessToken)}`,
-          );
-        } else {
-          await imapSession.writeLine(
-            `A001 LOGIN ${quoteImapString(context.gmail.email)} ${quoteImapString(secretAuth.secret)}`,
-          );
-        }
-        const authRes = await imapSession.readUntilImapTag('A001');
-        if (authRes.status !== 'OK') {
-          throw new Error('Gmail IMAP authentication failed');
-        }
-        await imapSession.writeLine('A002 SELECT INBOX');
-        const selRes = await imapSession.readUntilImapTag('A002');
-        if (selRes.status !== 'OK') {
-          throw new Error('Gmail IMAP SELECT INBOX failed');
-        }
-        await imapSession.writeLine('A003 UID SEARCH UNSEEN');
-        const searchRes = await imapSession.readUntilImapTag('A003');
-        if (searchRes.status === 'OK') {
-          const searchLine = searchRes.raw.match(/^\*\s+SEARCH(?:\s+([0-9\s]+))?$/m);
-          const uids = searchLine?.[1]
-            ? searchLine[1]
-                .trim()
-                .split(/\s+/)
-                .filter((u) => /^\d+$/.test(u))
-            : [];
-          unseenCount = uids.length;
-        }
-        await imapSession.writeLine('A004 LOGOUT').catch(() => undefined);
-      } finally {
-        imapSession.close();
-      }
-
-      const smtpSession = await TlsLineSession.connect(smtpHost, smtpPort, proxyEndpoint);
-      try {
-        const smtpGreet = await smtpSession.readSmtpResponse();
-        if (smtpGreet.code !== 220) {
-          throw new Error(`Gmail SMTP greeting rejected (${smtpGreet.code})`);
-        }
-        await smtpSession.writeLine('EHLO aitown.tv');
-        const ehlo = await smtpSession.readSmtpResponse();
-        if (ehlo.code !== 250) {
-          throw new Error(`Gmail SMTP EHLO failed (${ehlo.code})`);
-        }
-        if (secretAuth.kind === 'xoauth2') {
-          await smtpSession.writeLine(
-            `AUTH XOAUTH2 ${buildXoauth2Payload(context.gmail.email, secretAuth.accessToken)}`,
-          );
-        } else {
-          const plain = Buffer.from(
-            `\x00${context.gmail.email}\x00${secretAuth.secret}`,
-            'utf8',
-          ).toString('base64');
-          await smtpSession.writeLine(`AUTH PLAIN ${plain}`);
-        }
-        const smtpAuth = await smtpSession.readSmtpResponse();
-        if (smtpAuth.code !== 235) {
-          throw new Error(`Gmail SMTP authentication failed (${smtpAuth.code})`);
-        }
-        await smtpSession.writeLine('QUIT').catch(() => undefined);
-      } finally {
-        smtpSession.close();
-      }
+      const { unseenCount } = await verifyLiveImapAndSmtp({
+        email: context.gmail.email,
+        secretAuth,
+        proxyEndpoint,
+      });
 
       const latencyMs = Math.max(1, Date.now() - startedAt);
       await ctx.runMutation(internal.geo.realComms.recordLiveGmailVerificationInternal, {
@@ -1521,6 +1628,267 @@ export const testGmailConnection = action({
       });
       throw new Error(msg);
     }
+  },
+});
+
+async function resolveVerifiedSignupOriginProbe(
+  resolvedProxy: string | undefined,
+  args: {
+    observedIp?: string;
+    observedAsn?: string;
+    ipRegionState?: string;
+    timezone?: string;
+  },
+  characterName: string,
+): Promise<{
+  observedIp: string;
+  observedAsn?: string;
+  ipRegionState?: string;
+  timezone?: string;
+  probedViaSocks5: boolean;
+}> {
+  if (resolvedProxy) {
+    const socks = parseSocks5Endpoint(resolvedProxy);
+    if (!socks) {
+      throw new Error('proxyEndpoint must be a valid socks5://host:port URL');
+    }
+    const probe = await probeSocks5ExitIdentity(socks);
+    return {
+      observedIp: probe.ip,
+      observedAsn: probe.observedAsn,
+      ipRegionState: probe.ipRegionState,
+      timezone: probe.timezone,
+      probedViaSocks5: true,
+    };
+  }
+
+  const observedIp = args.observedIp?.trim() || '';
+  if (!observedIp) {
+    throw new Error(
+      `Provide a socks5://host:port proxyEndpoint or live modem exit probe (observedIp + ipRegionState) for ${characterName}'s home Gmail origin`,
+    );
+  }
+  return {
+    observedIp,
+    observedAsn: args.observedAsn?.trim() || undefined,
+    ipRegionState: args.ipRegionState?.trim() || undefined,
+    timezone: args.timezone?.trim() || undefined,
+    probedViaSocks5: false,
+  };
+}
+
+export const prepareCharacterGmailSignup = action({
+  args: {
+    token: v.string(),
+    channelNumber: v.optional(v.number()),
+    hubSlug: v.optional(v.string()),
+    idx: v.optional(v.number()),
+    proxyEndpoint: v.optional(v.string()),
+    observedIp: v.optional(v.string()),
+    observedAsn: v.optional(v.string()),
+    ipRegionState: v.optional(v.string()),
+    timezone: v.optional(v.string()),
+    lat: v.optional(v.number()),
+    lng: v.optional(v.number()),
+  },
+  handler: async (ctx, args): Promise<any> => {
+    requireAdminToken(args.token);
+    const gmailSignupInternal = (internal.geo as any).gmailSignup;
+    const plan: any = await ctx.runQuery(gmailSignupInternal.getGmailSignupContextInternal, {
+      channelNumber: args.channelNumber,
+      hubSlug: args.hubSlug,
+      idx: args.idx,
+    });
+
+    const resolvedProxy =
+      args.proxyEndpoint?.trim() ||
+      plan.prepared?.proxyEndpoint ||
+      plan.deviceLock?.proxyEndpoint ||
+      undefined;
+
+    const originProbe = await resolveVerifiedSignupOriginProbe(
+      resolvedProxy,
+      args,
+      plan.characterName,
+    );
+
+    return ctx.runMutation(gmailSignupInternal.prepareHomeGmailSignupInternal, {
+      channelNumber: args.channelNumber,
+      hubSlug: args.hubSlug,
+      idx: args.idx,
+      proxyEndpoint: resolvedProxy,
+      observedIp: originProbe.observedIp,
+      observedAsn: originProbe.observedAsn,
+      ipRegionState: originProbe.ipRegionState,
+      timezone: originProbe.timezone,
+      lat: args.lat,
+      lng: args.lng,
+      actor: 'admin-node-preflight',
+    });
+  },
+});
+
+export const completeCharacterGmailSignup = action({
+  args: {
+    token: v.string(),
+    channelNumber: v.optional(v.number()),
+    hubSlug: v.optional(v.string()),
+    idx: v.optional(v.number()),
+    email: v.string(),
+    password: v.optional(v.string()),
+    appPassword: v.optional(v.string()),
+    totpSecret: v.optional(v.string()),
+    recoveryEmail: v.optional(v.string()),
+    recoveryPhone: v.optional(v.string()),
+    oauthRefreshToken: v.optional(v.string()),
+    proxyEndpoint: v.optional(v.string()),
+    observedIp: v.optional(v.string()),
+    observedAsn: v.optional(v.string()),
+    ipRegionState: v.optional(v.string()),
+    timezone: v.optional(v.string()),
+    lat: v.optional(v.number()),
+    lng: v.optional(v.number()),
+    notes: v.optional(v.string()),
+    verifyLive: v.optional(v.boolean()),
+  },
+  handler: async (ctx, args): Promise<any> => {
+    requireAdminToken(args.token);
+    const gmailSignupInternal = (internal.geo as any).gmailSignup;
+    const plan: any = await ctx.runQuery(gmailSignupInternal.getGmailSignupContextInternal, {
+      channelNumber: args.channelNumber,
+      hubSlug: args.hubSlug,
+      idx: args.idx,
+    });
+
+    if (!plan.prepared) {
+      throw new Error(
+        `Prepare & lock ${plan.characterName}'s home origin first before sealing a newly signed-up Gmail account`,
+      );
+    }
+
+    const resolvedProxy =
+      args.proxyEndpoint?.trim() ||
+      plan.prepared.proxyEndpoint ||
+      plan.deviceLock?.proxyEndpoint ||
+      undefined;
+
+    const originProbe = await resolveVerifiedSignupOriginProbe(
+      resolvedProxy,
+      args,
+      plan.characterName,
+    );
+
+    const normalizedEmail = normalizeGmailAddress(args.email).email;
+    const cleanAppPassword = args.appPassword
+      ? args.appPassword.replace(/\s+/g, '').trim()
+      : undefined;
+
+    const sealed: any = await ctx.runMutation(gmailSignupInternal.sealHomeGmailSignupInternal, {
+      channelNumber: args.channelNumber,
+      hubSlug: args.hubSlug,
+      idx: args.idx,
+      email: normalizedEmail,
+      password: args.password,
+      appPassword: args.appPassword,
+      totpSecret: args.totpSecret,
+      recoveryEmail: args.recoveryEmail,
+      recoveryPhone: args.recoveryPhone,
+      oauthRefreshToken: args.oauthRefreshToken,
+      proxyEndpoint: resolvedProxy,
+      observedIp: originProbe.observedIp,
+      observedAsn: originProbe.observedAsn,
+      ipRegionState: originProbe.ipRegionState,
+      timezone: originProbe.timezone,
+      lat: args.lat,
+      lng: args.lng,
+      notes: args.notes,
+      actor: 'admin-node-seal',
+    });
+
+    // Warm SOCKS5 probe cache ONLY when verified via a live SOCKS5 ipinfo TLS probe
+    if (originProbe.probedViaSocks5 && resolvedProxy && sealed?.gmail?.signupDeviceId) {
+      socks5ExitProbeCache.set(`${sealed.gmail.signupDeviceId}|${resolvedProxy}`, {
+        verifiedAt: Date.now(),
+        ip: originProbe.observedIp,
+        observedAsn: originProbe.observedAsn,
+        ipRegionState: originProbe.ipRegionState,
+        timezone: originProbe.timezone,
+      });
+    }
+
+    let liveVerification:
+      | {
+          ok: boolean;
+          verificationState: string;
+          unseenCount?: number;
+          latencyMs?: number;
+          maskedExitIp?: string;
+          error?: string;
+        }
+      | null = null;
+
+    const hasLiveAuth = Boolean(cleanAppPassword || args.oauthRefreshToken);
+    if (args.verifyLive !== false && resolvedProxy && hasLiveAuth) {
+      const startedAt = Date.now();
+      const maskedExitIp = maskIpAddress(originProbe.observedIp);
+      try {
+        const secretAuth = await resolveGmailAuth(
+          {
+            email: normalizedEmail,
+            appPassword: cleanAppPassword,
+            oauthRefreshToken: args.oauthRefreshToken,
+          },
+          resolvedProxy,
+        );
+        const { unseenCount } = await verifyLiveImapAndSmtp({
+          email: normalizedEmail,
+          secretAuth,
+          proxyEndpoint: resolvedProxy,
+        });
+        const latencyMs = Math.max(1, Date.now() - startedAt);
+        await ctx.runMutation(internal.geo.realComms.recordLiveGmailVerificationInternal, {
+          gmailId: sealed.gmail._id,
+          hubSlug: plan.profile.hubSlug,
+          idx: sealed.gmail.idx,
+          channelNumber: sealed.channelNumber,
+          characterName: sealed.characterName,
+          email: normalizedEmail,
+          verificationState: 'live_verified',
+          maskedExitIp,
+        });
+        liveVerification = {
+          ok: true,
+          verificationState: 'live_verified',
+          unseenCount,
+          latencyMs,
+          maskedExitIp,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await ctx.runMutation(internal.geo.realComms.recordLiveGmailVerificationInternal, {
+          gmailId: sealed.gmail._id,
+          hubSlug: plan.profile.hubSlug,
+          idx: sealed.gmail.idx,
+          channelNumber: sealed.channelNumber,
+          characterName: sealed.characterName,
+          email: normalizedEmail,
+          verificationState: 'live_auth_failed',
+          maskedExitIp,
+          error: msg.slice(0, 240),
+        });
+        liveVerification = {
+          ok: false,
+          verificationState: 'live_auth_failed',
+          maskedExitIp,
+          error: msg.slice(0, 240),
+        };
+      }
+    }
+
+    return {
+      ...sealed,
+      liveVerification,
+    };
   },
 });
 

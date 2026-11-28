@@ -492,6 +492,12 @@ export function maskSecret(secret?: string | null): string | undefined {
   return '********';
 }
 
+export function maskBssid(bssid?: string | null): string | undefined {
+  if (!bssid || !bssid.trim()) return undefined;
+  const clean = bssid.trim();
+  return clean.length >= 8 ? `${clean.slice(0, 8)}:**:**:**` : '**:**:**:**:**:**';
+}
+
 const SECRET_KEYS = new Set([
   'password',
   'appPassword',
@@ -542,7 +548,11 @@ export function redactAuditDetails(details: Record<string, unknown>): Record<str
       (key === 'pinnedExitIp' ||
         key === 'observedIp' ||
         key === 'lastObservedIp' ||
-        key === 'stickyIpCidr') &&
+        key === 'signupExitIp' ||
+        key === 'homeSignupExitIp' ||
+        key === 'stickyIpCidr' ||
+        key === 'signupStickyCidr' ||
+        key === 'homeSignupStickyCidr') &&
       typeof value === 'string'
     ) {
       const [ipPart, prefix] = value.split('/');

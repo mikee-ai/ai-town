@@ -305,9 +305,23 @@ export interface GmailView {
   verificationState: string | undefined;
   lastInboxPollAt: number | undefined;
   lastInboxPollStatus: string | undefined;
+  signupState?: string;
+  signupHomeLat?: number;
+  signupHomeLng?: number;
+  signupHomeAddress?: string;
+  signupHubSlug?: string;
+  signupCity?: string;
+  signupRegionState?: string;
+  signupTimezone?: string;
+  maskedSignupExitIp?: string;
+  signupStickyCidr?: string;
+  signupAsn?: string;
+  signupDeviceId?: string;
+  signupCompletedAt?: number;
   notes: string | undefined;
   updatedAt: number;
   proxyEndpoint?: string;
+  signupExitIp?: string;
   password?: string;
   appPassword?: string;
   totpSecret?: string;
@@ -342,6 +356,19 @@ export function formatGmailView(doc: any, includeSecrets = false): GmailView | n
     verificationState: doc.verificationState as string | undefined,
     lastInboxPollAt: doc.lastInboxPollAt as number | undefined,
     lastInboxPollStatus: doc.lastInboxPollStatus as string | undefined,
+    signupState: doc.signupState as string | undefined,
+    signupHomeLat: doc.signupHomeLat as number | undefined,
+    signupHomeLng: doc.signupHomeLng as number | undefined,
+    signupHomeAddress: doc.signupHomeAddress as string | undefined,
+    signupHubSlug: doc.signupHubSlug as string | undefined,
+    signupCity: doc.signupCity as string | undefined,
+    signupRegionState: doc.signupRegionState as string | undefined,
+    signupTimezone: doc.signupTimezone as string | undefined,
+    maskedSignupExitIp: maskIpAddress(doc.signupExitIp),
+    signupStickyCidr: doc.signupStickyCidr as string | undefined,
+    signupAsn: doc.signupAsn as string | undefined,
+    signupDeviceId: doc.signupDeviceId as string | undefined,
+    signupCompletedAt: doc.signupCompletedAt as number | undefined,
     notes: doc.notes as string | undefined,
     updatedAt: doc.updatedAt as number,
   };
@@ -349,6 +376,7 @@ export function formatGmailView(doc: any, includeSecrets = false): GmailView | n
   return {
     ...base,
     proxyEndpoint: doc.proxyEndpoint as string | undefined,
+    signupExitIp: doc.signupExitIp as string | undefined,
     password: doc.password as string | undefined,
     appPassword: doc.appPassword as string | undefined,
     totpSecret: doc.totpSecret as string | undefined,
@@ -450,12 +478,17 @@ async function resetDetachedEsimOnDevice(
     .withIndex('character', (q) => q.eq('hubSlug', hubSlug).eq('idx', idx))
     .first();
   if (!dev) return;
+  const charGmails = await db
+    .query('characterGmails')
+    .withIndex('character', (q) => q.eq('hubSlug', hubSlug).eq('idx', idx))
+    .collect();
+  const sealedGmail = charGmails.find((g) => g.signupState === 'sealed');
   const defaultTel = resolveCarrierTelephony(undefined);
   const chPad = String(dev.channelNumber ?? fallbackChNum ?? 1).padStart(4, '0');
   await db.patch(dev._id, {
     mccMnc: defaultTel.mccMnc,
     simOperatorName: defaultTel.operatorAlpha,
-    expectedAsn: defaultTel.defaultAsn,
+    expectedAsn: sealedGmail?.signupAsn ?? defaultTel.defaultAsn,
     modemSlot: `modem-ch${chPad}`,
     updatedAt: nowMs,
     updatedBy: actor ?? 'admin',
@@ -1187,6 +1220,11 @@ export const adminHandlers = {
       .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
       .first();
     if (existingDevice) {
+      const charGmailsForAsn = await db
+        .query('characterGmails')
+        .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+        .collect();
+      const sealedGmailForAsn = charGmailsForAsn.find((g) => g.signupState === 'sealed');
       const tel = resolveCarrierTelephony(carrier);
       let safeSlot = existingDevice.modemSlot;
       if (recordPayload.deviceId) {
@@ -1199,7 +1237,7 @@ export const adminHandlers = {
       await db.patch(existingDevice._id, {
         mccMnc: tel.mccMnc,
         simOperatorName: tel.operatorAlpha,
-        expectedAsn: tel.defaultAsn,
+        expectedAsn: sealedGmailForAsn?.signupAsn ?? tel.defaultAsn,
         modemSlot: safeSlot,
         updatedAt: nowMs,
         updatedBy: args.actor ?? 'admin',
@@ -1387,6 +1425,11 @@ export const adminHandlers = {
 
     for (const hit of allConflicts) {
       const sameChar = hit.hubSlug === resident.hubSlug && hit.idx === resident.idx;
+      if (hit.signupState === 'sealed' && !sameChar) {
+        throw new Error(
+          `Immutable Origin Seal: Gmail ${hit.email} was created at CH ${hit.channelNumber ?? '?'} home origin and cannot be transferred to another character`,
+        );
+      }
       const inPool = hit.hubSlug === undefined || hit.warmupStatus === 'unassigned';
       if (!sameChar && !inPool) {
         if (!args.reassign) {
@@ -1403,10 +1446,22 @@ export const adminHandlers = {
       .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
       .collect();
 
-    const reusableRecord = allConflicts[0] ?? existingCharGmails[0] ?? null;
+    const existingSealed = existingCharGmails.find((g) => g.signupState === 'sealed');
+    if (existingSealed && existingSealed.inboxKey !== normalizedEmail.inboxKey) {
+      throw new Error(
+        `Immutable Origin Seal: ${resident.name} is permanently bound to home-sealed Gmail ${existingSealed.email} and cannot swap to ${normalizedEmail.email}`,
+      );
+    }
+
+    const reusableRecord = existingSealed ?? allConflicts[0] ?? existingCharGmails[0] ?? null;
 
     for (const old of existingCharGmails) {
       if (!reusableRecord || old._id !== reusableRecord._id) {
+        if (old.signupState === 'sealed') {
+          throw new Error(
+            `Immutable Origin Seal: cannot unassign home-sealed Gmail ${old.email}`,
+          );
+        }
         await db.patch(old._id, {
           hubSlug: undefined,
           idx: undefined,
@@ -1483,6 +1538,31 @@ export const adminHandlers = {
       .first();
 
     const explicitDeviceId = cleanOptionalText(args.deviceId, 80);
+    if (reusableRecord?.signupState === 'sealed') {
+      if (args.deviceId === '') {
+        throw new Error(
+          `Immutable Origin Seal: cannot clear deviceId on sealed Gmail ${normalizedEmail.email}`,
+        );
+      }
+      if (
+        reusableRecord.signupDeviceId &&
+        explicitDeviceId &&
+        explicitDeviceId !== reusableRecord.signupDeviceId
+      ) {
+        throw new Error(
+          `Immutable Origin Seal: Gmail ${normalizedEmail.email} is permanently bound to handset "${reusableRecord.signupDeviceId}"`,
+        );
+      }
+      if (
+        reusableRecord.proxyEndpoint &&
+        args.proxyEndpoint !== undefined &&
+        resolvedProxyEndpoint !== reusableRecord.proxyEndpoint
+      ) {
+        throw new Error(
+          `Immutable Origin Seal: cannot clear or swap proxyEndpoint on home-sealed Gmail ${normalizedEmail.email}`,
+        );
+      }
+    }
     if (existingDevice && explicitDeviceId && explicitDeviceId !== existingDevice.deviceId) {
       throw new Error(
         `One-Device Law (L3): Gmail deviceId "${explicitDeviceId}" mismatches character handset "${existingDevice.deviceId}"`,
@@ -1522,6 +1602,19 @@ export const adminHandlers = {
       deviceId: resolvedDeviceId,
       lastVerifiedAt: reusableRecord?.lastVerifiedAt,
       verificationState,
+      signupState: reusableRecord?.signupState,
+      signupHomeLat: reusableRecord?.signupHomeLat,
+      signupHomeLng: reusableRecord?.signupHomeLng,
+      signupHomeAddress: reusableRecord?.signupHomeAddress,
+      signupHubSlug: reusableRecord?.signupHubSlug,
+      signupCity: reusableRecord?.signupCity,
+      signupRegionState: reusableRecord?.signupRegionState,
+      signupTimezone: reusableRecord?.signupTimezone,
+      signupExitIp: reusableRecord?.signupExitIp,
+      signupStickyCidr: reusableRecord?.signupStickyCidr,
+      signupAsn: reusableRecord?.signupAsn,
+      signupDeviceId: reusableRecord?.signupDeviceId,
+      signupCompletedAt: reusableRecord?.signupCompletedAt,
       notes:
         args.notes === ''
           ? undefined
@@ -1610,6 +1703,11 @@ export const adminHandlers = {
       .collect();
 
     for (const row of rows) {
+      if (mode === 'pool' && row.signupState === 'sealed') {
+        throw new Error(
+          `Immutable Origin Seal: home-created Gmail ${row.email} cannot return to the shared pool; use mode="retire" or "delete"`,
+        );
+      }
       if (mode === 'delete') {
         await db.delete(row._id);
       } else {
@@ -1903,6 +2001,11 @@ export const adminHandlers = {
         .query('characterGmails')
         .withIndex('inboxKey', (q) => q.eq('inboxKey', normalized.inboxKey))
         .first();
+      if (existing?.signupState === 'sealed') {
+        throw new Error(
+          `Immutable Origin Seal: cannot import or return home-sealed Gmail ${maskEmail(normalized.email)} into shared pool`,
+        );
+      }
       if (existing && existing.hubSlug !== undefined && existing.warmupStatus !== 'unassigned') {
         throw new Error(
           `Cannot import ${maskEmail(normalized.email)} into pool: already bound to CH ${existing.channelNumber ?? '?'}`,
@@ -2015,6 +2118,15 @@ export const adminHandlers = {
     }
 
     if (args.gmailId) {
+      const charGmails = await db
+        .query('characterGmails')
+        .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+        .collect();
+      if (charGmails.some((g) => g.signupState === 'sealed')) {
+        throw new Error(
+          `Immutable Origin Seal: ${resident.name} already has a home-sealed Gmail account`,
+        );
+      }
       gmailDoc = await db.get(args.gmailId as any);
       if (!gmailDoc) throw new Error('Selected pool Gmail not found');
       if (gmailDoc.hubSlug !== undefined && gmailDoc.warmupStatus !== 'unassigned') {

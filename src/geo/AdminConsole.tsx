@@ -330,6 +330,150 @@ const recordDeviceSessionHeartbeatRef = makeFunctionReference<
   { allowed: boolean; status: string; reason: string; deviceId: string }
 >('geo/androidDevices:recordDeviceSessionHeartbeat');
 
+type AdminGmailSignupPlan = {
+  channelNumber: number;
+  characterName: string;
+  profile: {
+    channelNumber: number;
+    characterName: string;
+    firstName: string;
+    lastName: string;
+    birthDate: string;
+    hubSlug: string;
+    city: string;
+    state: 'NC' | 'SC';
+    postal: string;
+    homeAddress: string;
+    homeLat: number;
+    homeLng: number;
+    signupLat: number;
+    signupLng: number;
+    distanceFromHomeM: number;
+    timezone: string;
+    deviceId: string;
+    handsetMarketingName: string;
+    wifiSsid?: string;
+    wifiBssid?: string;
+    maskedWifiBssid?: string;
+    candidateEmails: string[];
+    recoveryEmail?: string;
+    recoveryPhone?: string;
+    maskedRecoveryPhone?: string;
+    operatorSteps: string[];
+  };
+  deviceLock: {
+    deviceId: string;
+    runtimeKind: string;
+    egressMode: string;
+    lockComplianceStatus: string;
+    stickyIpCidr?: string;
+    maskedPinnedExitIp?: string;
+    expectedAsn?: string;
+    maskedProxyEndpoint?: string;
+    proxyEndpoint?: string;
+  };
+  prepared: {
+    preparedAt: number;
+    signupLat: number;
+    signupLng: number;
+    stickyIpCidr?: string;
+    maskedExitIp?: string;
+    exitIp?: string;
+    asn?: string;
+    maskedProxyEndpoint?: string;
+    proxyEndpoint?: string;
+  } | null;
+  sealed: {
+    email: string;
+    signupState: 'sealed';
+    signupDeviceId: string;
+    signupHomeAddress: string;
+    signupHomeLat: number;
+    signupHomeLng: number;
+    signupHubSlug: string;
+    signupCity: string;
+    signupRegionState: string;
+    signupTimezone: string;
+    signupStickyCidr: string;
+    maskedSignupExitIp?: string;
+    signupExitIp?: string;
+    signupAsn?: string;
+    signupCompletedAt?: number;
+  } | null;
+};
+
+const getAdminGmailSignupPlanRef = makeFunctionReference<
+  'query',
+  { token: string; channelNumber: number; includeSecrets?: boolean },
+  AdminGmailSignupPlan
+>('geo/gmailSignup:getAdminGmailSignupPlan');
+
+const prepareCharacterGmailSignupRef = makeFunctionReference<
+  'action',
+  {
+    token: string;
+    channelNumber: number;
+    proxyEndpoint?: string;
+    observedIp?: string;
+    observedAsn?: string;
+    ipRegionState?: string;
+    timezone?: string;
+  },
+  {
+    ok: boolean;
+    channelNumber: number;
+    characterName: string;
+    deviceId: string;
+    stickyIpCidr: string;
+    maskedExitIp?: string;
+    asn?: string;
+    signupLat: number;
+    signupLng: number;
+    distanceFromHomeM: number;
+    profile: AdminGmailSignupPlan['profile'];
+  }
+>('geo/realCommsNode:prepareCharacterGmailSignup');
+
+const completeCharacterGmailSignupRef = makeFunctionReference<
+  'action',
+  {
+    token: string;
+    channelNumber: number;
+    email: string;
+    password?: string;
+    appPassword?: string;
+    totpSecret?: string;
+    recoveryEmail?: string;
+    recoveryPhone?: string;
+    oauthRefreshToken?: string;
+    proxyEndpoint?: string;
+    observedIp?: string;
+    observedAsn?: string;
+    ipRegionState?: string;
+    notes?: string;
+  },
+  {
+    ok: boolean;
+    channelNumber: number;
+    characterName: string;
+    gmail: {
+      email: string;
+      signupState?: string;
+      signupStickyCidr?: string;
+      signupDeviceId?: string;
+      maskedSignupExitIp?: string;
+    };
+    liveVerification?: {
+      ok: boolean;
+      verificationState: string;
+      unseenCount?: number;
+      latencyMs?: number;
+      maskedExitIp?: string;
+      error?: string;
+    } | null;
+  }
+>('geo/realCommsNode:completeCharacterGmailSignup');
+
 type RosterFilter =
   | 'all'
   | 'fully_connected'
@@ -539,6 +683,16 @@ export default function AdminConsole({
         }
       : 'skip',
   );
+  const gmailSignupPlan = useQuery(
+    getAdminGmailSignupPlanRef,
+    unlocked
+      ? {
+          token,
+          channelNumber: selectedCh,
+          includeSecrets: revealSecrets,
+        }
+      : 'skip',
+  );
 
   const connectEsimMut = useMutation(api.geo.admin.connectEsim);
   const disconnectEsimMut = useMutation(api.geo.admin.disconnectEsim);
@@ -560,6 +714,8 @@ export default function AdminConsole({
   const configureDeviceMut = useMutation(configureCharacterDeviceRef);
   const attachAllDevicesAct = useAction(attachAllCharacterDevicesRef);
   const recordDeviceHeartbeatMut = useMutation(recordDeviceSessionHeartbeatRef);
+  const prepareGmailSignupAct = useAction(prepareCharacterGmailSignupRef);
+  const completeGmailSignupAct = useAction(completeCharacterGmailSignupRef);
 
   // Selected character form state - eSIM
   const [esimForm, setEsimForm] = useState({
@@ -617,6 +773,11 @@ export default function AdminConsole({
     modemSlot: '',
   });
   const [guardProbeIp, setGuardProbeIp] = useState('');
+  const [signupProbeOverride, setSignupProbeOverride] = useState({
+    observedIp: '',
+    observedAsn: '',
+    ipRegionState: '',
+  });
 
   // Reset secret reveal & clear flash when switching characters
   useEffect(() => {
@@ -626,6 +787,7 @@ export default function AdminConsole({
     setEmailDraft({ toEmail: '', subject: '', body: '', prompt: '' });
     setSmsDraft({ toPhone: '', body: '' });
     setAllowlistDraft('');
+    setSignupProbeOverride({ observedIp: '', observedAsn: '', ipRegionState: '' });
   }, [selectedCh]);
 
   // Populate forms when detail changes
@@ -844,6 +1006,83 @@ export default function AdminConsole({
             : mode === 'retire'
               ? `Retired ${formatCh(selectedCh)} Gmail.`
               : `Deleted ${formatCh(selectedCh)} Gmail record.`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handlePrepareHomeSignup() {
+    setBusyAction('gmail-signup-prepare');
+    setFlash(null);
+    try {
+      const proxyCandidate =
+        gmailForm.proxyEndpoint.trim() || deviceForm.proxyEndpoint.trim() || undefined;
+      const res = await prepareGmailSignupAct({
+        token,
+        channelNumber: selectedCh,
+        proxyEndpoint: proxyCandidate,
+        observedIp: signupProbeOverride.observedIp.trim() || undefined,
+        observedAsn: signupProbeOverride.observedAsn.trim() || undefined,
+        ipRegionState: signupProbeOverride.ipRegionState.trim() || undefined,
+      });
+      setGmailForm((prev) => ({
+        ...prev,
+        email: prev.email.trim() || res.profile?.candidateEmails?.[0] || '',
+        recoveryEmail: prev.recoveryEmail.trim() || res.profile?.recoveryEmail || '',
+        deviceId: res.deviceId || prev.deviceId,
+        proxyEndpoint: proxyCandidate ?? prev.proxyEndpoint,
+      }));
+      setFlash({
+        kind: 'ok',
+        text: `Home origin locked for ${formatCh(selectedCh)} on ${res.stickyIpCidr} (${res.distanceFromHomeM}m from home). Complete signup on ${res.deviceId} via scrcpy, then click Seal Signed-Up Gmail to Home Origin.`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleCompleteHomeSignup() {
+    if (!gmailForm.email.trim()) {
+      setFlash({
+        kind: 'err',
+        text: 'Enter the newly signed-up Gmail address (or pick a candidate handle) before sealing.',
+      });
+      return;
+    }
+    setBusyAction('gmail-signup-seal');
+    setFlash(null);
+    try {
+      const proxyCandidate =
+        gmailForm.proxyEndpoint.trim() || deviceForm.proxyEndpoint.trim() || undefined;
+      const res = await completeGmailSignupAct({
+        token,
+        channelNumber: selectedCh,
+        email: gmailForm.email.trim(),
+        password: gmailForm.password || undefined,
+        appPassword: gmailForm.appPassword || undefined,
+        totpSecret: gmailForm.totpSecret || undefined,
+        recoveryEmail: gmailForm.recoveryEmail.trim() || undefined,
+        recoveryPhone: gmailForm.recoveryPhone.trim() || undefined,
+        oauthRefreshToken: gmailForm.oauthRefreshToken || undefined,
+        proxyEndpoint: proxyCandidate,
+        observedIp: signupProbeOverride.observedIp.trim() || undefined,
+        observedAsn: signupProbeOverride.observedAsn.trim() || undefined,
+        ipRegionState: signupProbeOverride.ipRegionState.trim() || undefined,
+        notes: gmailForm.notes.trim() || undefined,
+      });
+      const liveNote = res.liveVerification
+        ? res.liveVerification.ok
+          ? ` Live IMAPS/SMTPS verified (${res.liveVerification.latencyMs}ms).`
+          : ` Live auth note: ${res.liveVerification.error ?? 'check App Password'}.`
+        : '';
+      setFlash({
+        kind: res.liveVerification && !res.liveVerification.ok ? 'err' : 'ok',
+        text: `Sealed ${res.gmail.email} permanently to ${res.gmail.signupDeviceId} on ${res.gmail.signupStickyCidr}.${liveNote}`,
       });
     } catch (err) {
       setFlash({ kind: 'err', text: formatErr(err) });
@@ -2258,7 +2497,265 @@ export default function AdminConsole({
                     </div>
                   ) : null}
 
-                  {!detail.gmail && pool && pool.gmails.length > 0 ? (
+                  {/* Home-Locked Gmail Signup & Immutable Lifetime Origin Seal */}
+                  <div
+                    className="adm-summary-box"
+                    data-testid="home-gmail-signup-panel"
+                    style={{ marginBottom: 12 }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 8,
+                        marginBottom: 8,
+                      }}
+                    >
+                      <div>
+                        <div className="geo-kicker">Home-Origin Signup &amp; Lifetime Lock</div>
+                        <div className="geo-hint" style={{ margin: 0 }}>
+                          Sign up inside 75m of character residence; every future login must match
+                          handset, sticky /24 subnet, ASN, and 25km home town fence.
+                        </div>
+                      </div>
+                      {gmailSignupPlan === undefined ? (
+                        <span
+                          className="adm-badge"
+                          style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                        >
+                          loading
+                        </span>
+                      ) : gmailSignupPlan.sealed || detail.gmail?.signupState === 'sealed' ? (
+                        <span
+                          className="adm-badge ok"
+                          style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                        >
+                          sealed at home
+                        </span>
+                      ) : gmailSignupPlan.prepared ? (
+                        <span
+                          className="adm-badge ok"
+                          style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                        >
+                          home origin locked
+                        </span>
+                      ) : (
+                        <span
+                          className="adm-badge"
+                          style={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                        >
+                          awaiting home lock
+                        </span>
+                      )}
+                    </div>
+
+                    {gmailSignupPlan === undefined ? (
+                      <div className="geo-hint" style={{ margin: 0 }}>
+                        Loading character home GPS, Wi-Fi router, and handset signup dossier...
+                      </div>
+                    ) : gmailSignupPlan.sealed ? (
+                      <>
+                        <div className="adm-kv">
+                          <span className="k">Sealed Birthplace</span>
+                          <span className="v">
+                            {gmailSignupPlan.sealed.signupHomeAddress} (
+                            <span className="mono">
+                              {formatGpsPair(
+                                gmailSignupPlan.sealed.signupHomeLat,
+                                gmailSignupPlan.sealed.signupHomeLng,
+                              )}
+                            </span>
+                            )
+                          </span>
+                        </div>
+                        <div className="adm-kv">
+                          <span className="k">Immutable Handset</span>
+                          <span className="v mono">
+                            {gmailSignupPlan.sealed.signupDeviceId} ·{' '}
+                            {gmailSignupPlan.profile.handsetMarketingName}
+                          </span>
+                        </div>
+                        <div className="adm-kv">
+                          <span className="k">Sealed Subnet / ASN</span>
+                          <span className="v mono">
+                            {gmailSignupPlan.sealed.signupStickyCidr} ·{' '}
+                            {(revealSecrets
+                              ? gmailSignupPlan.sealed.signupExitIp
+                              : gmailSignupPlan.sealed.maskedSignupExitIp) ?? 'masked'}{' '}
+                            · {gmailSignupPlan.sealed.signupAsn ?? 'carrier'} ·{' '}
+                            {gmailSignupPlan.sealed.signupTimezone}
+                          </span>
+                        </div>
+                      </>
+                    ) : (
+                      <>
+                        <div className="adm-kv">
+                          <span className="k">Home Signup GPS</span>
+                          <span className="v">
+                            {gmailSignupPlan.profile.homeAddress} ·{' '}
+                            <span className="mono" style={{ whiteSpace: 'nowrap' }}>
+                              {formatGpsPair(
+                                gmailSignupPlan.profile.signupLat,
+                                gmailSignupPlan.profile.signupLng,
+                              )}
+                            </span>{' '}
+                            ({gmailSignupPlan.profile.distanceFromHomeM}m from centroid)
+                          </span>
+                        </div>
+                        <div className="adm-kv">
+                          <span className="k">Handset &amp; Home Wi-Fi</span>
+                          <span className="v mono">
+                            {gmailSignupPlan.profile.deviceId} ·{' '}
+                            {gmailSignupPlan.profile.handsetMarketingName} ·{' '}
+                            {gmailSignupPlan.profile.wifiSsid
+                              ? `SSID ${gmailSignupPlan.profile.wifiSsid}`
+                              : `BSSID ${gmailSignupPlan.profile.maskedWifiBssid ?? 'masked'}`}
+                          </span>
+                        </div>
+                        <div className="adm-kv">
+                          <span className="k">Dossier (DOB / SIM 2FA)</span>
+                          <span className="v mono">
+                            DOB {gmailSignupPlan.profile.birthDate} ·{' '}
+                            {gmailSignupPlan.profile.maskedRecoveryPhone
+                              ? `SIM ${gmailSignupPlan.profile.maskedRecoveryPhone}`
+                              : 'SIM + RFC 6238 TOTP'}
+                          </span>
+                        </div>
+                        {gmailSignupPlan.prepared ? (
+                          <div className="adm-kv">
+                            <span className="k">Locked Home Exit</span>
+                            <span className="v mono">
+                              {gmailSignupPlan.prepared.stickyIpCidr ?? '-'} ·{' '}
+                              {(revealSecrets
+                                ? gmailSignupPlan.prepared.exitIp
+                                : gmailSignupPlan.prepared.maskedExitIp) ?? '-'}{' '}
+                              · {gmailSignupPlan.prepared.asn ?? 'residential/carrier'}
+                            </span>
+                          </div>
+                        ) : null}
+
+                        <div style={{ marginTop: 8 }}>
+                          <div className="geo-hint" style={{ margin: '0 0 6px' }}>
+                            Candidate handles (click to fill form below):
+                          </div>
+                          <div className="adm-pills">
+                            {gmailSignupPlan.profile.candidateEmails.map((cand) => (
+                              <button
+                                key={cand}
+                                type="button"
+                                className={`adm-pill mono${gmailForm.email === cand ? ' active' : ''}`}
+                                onClick={() =>
+                                  setGmailForm((prev) => ({
+                                    ...prev,
+                                    email: cand,
+                                    deviceId: gmailSignupPlan.profile.deviceId,
+                                  }))
+                                }
+                              >
+                                {cand}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+
+                        {!(
+                          gmailForm.proxyEndpoint.trim() ||
+                          deviceForm.proxyEndpoint.trim() ||
+                          gmailSignupPlan.deviceLock.maskedProxyEndpoint
+                        ) ? (
+                          <div className="adm-field-grid" style={{ marginTop: 8 }}>
+                            <div className="adm-field">
+                              <label htmlFor={`signup-obs-ip-${selectedCh}`}>
+                                Modem Exit IPv4 (when not using socks5://)
+                              </label>
+                              <input
+                                id={`signup-obs-ip-${selectedCh}`}
+                                className="adm-input mono"
+                                value={signupProbeOverride.observedIp}
+                                onChange={(e) =>
+                                  setSignupProbeOverride((prev) => ({
+                                    ...prev,
+                                    observedIp: e.target.value,
+                                  }))
+                                }
+                                placeholder="174.196.99.42"
+                              />
+                            </div>
+                            <div className="adm-field">
+                              <label htmlFor={`signup-obs-state-${selectedCh}`}>
+                                Verified Exit State (NC / SC)
+                              </label>
+                              <input
+                                id={`signup-obs-state-${selectedCh}`}
+                                className="adm-input mono"
+                                value={signupProbeOverride.ipRegionState}
+                                onChange={(e) =>
+                                  setSignupProbeOverride((prev) => ({
+                                    ...prev,
+                                    ipRegionState: e.target.value,
+                                  }))
+                                }
+                                placeholder={gmailSignupPlan.profile.state}
+                              />
+                            </div>
+                          </div>
+                        ) : null}
+
+                        <div className="adm-btn-row" style={{ marginTop: 10 }}>
+                          <button
+                            type="button"
+                            className="geo-btn active"
+                            disabled={busyAction !== null}
+                            onClick={handlePrepareHomeSignup}
+                          >
+                            {busyAction === 'gmail-signup-prepare'
+                              ? 'Probing & Locking Home Origin...'
+                              : gmailSignupPlan.prepared
+                                ? 'Re-Verify Home Origin Lock'
+                                : '1. Prepare & Lock Home Origin'}
+                          </button>
+                          <button
+                            type="button"
+                            className="geo-btn"
+                            onClick={() =>
+                              copyText(
+                                'spark handset signup command',
+                                `python3 scripts/android_emulator_manager.py prepare-gmail-signup --channel ${selectedCh} --apply`,
+                              )
+                            }
+                          >
+                            Copy Handset Launch Cmd
+                          </button>
+                          <button
+                            type="button"
+                            className="geo-btn"
+                            onClick={() =>
+                              copyText('character birth date', gmailSignupPlan.profile.birthDate)
+                            }
+                          >
+                            Copy DOB
+                          </button>
+                          <button
+                            type="button"
+                            className="geo-btn active"
+                            disabled={
+                              busyAction !== null ||
+                              !gmailSignupPlan.prepared ||
+                              !gmailForm.email.trim()
+                            }
+                            onClick={handleCompleteHomeSignup}
+                          >
+                            {busyAction === 'gmail-signup-seal'
+                              ? 'Sealing Home Origin...'
+                              : '2. Seal Signed-Up Gmail to Home Origin'}
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  {!detail.gmail && !gmailSignupPlan?.sealed && pool && pool.gmails.length > 0 ? (
                     <div className="adm-field">
                       <label>Quick-assign from unassigned Gmail pool ({pool.gmails.length})</label>
                       <select
@@ -2363,14 +2860,16 @@ export default function AdminConsole({
                             ? 'Testing IMAPS/SMTPS...'
                             : 'Test Live IMAPS/SMTPS'}
                         </button>
-                        <button
-                          type="button"
-                          className="geo-btn"
-                          disabled={busyAction === 'gmail-disc'}
-                          onClick={() => handleDisconnectGmail('pool')}
-                        >
-                          Return to Pool
-                        </button>
+                        {detail.gmail.signupState !== 'sealed' ? (
+                          <button
+                            type="button"
+                            className="geo-btn"
+                            disabled={busyAction === 'gmail-disc'}
+                            onClick={() => handleDisconnectGmail('pool')}
+                          >
+                            Return to Pool
+                          </button>
+                        ) : null}
                         <button
                           type="button"
                           className="adm-btn-danger"
@@ -2493,10 +2992,14 @@ export default function AdminConsole({
                         />
                       </div>
                       <div className="adm-field">
-                        <label>Device ID / Browser Profile</label>
+                        <label>
+                          Device ID / Browser Profile{' '}
+                          {detail.gmail?.signupState === 'sealed' ? '(sealed 1:1)' : ''}
+                        </label>
                         <input
                           className="adm-input mono"
                           value={gmailForm.deviceId}
+                          readOnly={detail.gmail?.signupState === 'sealed'}
                           onChange={(e) =>
                             setGmailForm({ ...gmailForm, deviceId: e.target.value })
                           }
@@ -2549,18 +3052,20 @@ export default function AdminConsole({
                           placeholder="Warmup history, creation date, YouTube/Maps status..."
                         />
                       </div>
-                      <div className="adm-field full">
-                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                          <input
-                            type="checkbox"
-                            checked={gmailForm.reassign}
-                            onChange={(e) =>
-                              setGmailForm({ ...gmailForm, reassign: e.target.checked })
-                            }
-                          />
-                          Transfer account if currently attached to another character
-                        </label>
-                      </div>
+                      {detail.gmail?.signupState !== 'sealed' ? (
+                        <div className="adm-field full">
+                          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                            <input
+                              type="checkbox"
+                              checked={gmailForm.reassign}
+                              onChange={(e) =>
+                                setGmailForm({ ...gmailForm, reassign: e.target.checked })
+                              }
+                            />
+                            Transfer account if currently attached to another character
+                          </label>
+                        </div>
+                      ) : null}
                       <div className="adm-field full adm-btn-row">
                         <button
                           type="submit"
@@ -2593,14 +3098,16 @@ export default function AdminConsole({
                                 ? 'Testing IMAPS/SMTPS...'
                                 : 'Test Live IMAPS/SMTPS'}
                             </button>
-                            <button
-                              type="button"
-                              className="geo-btn"
-                              disabled={busyAction === 'gmail-disc'}
-                              onClick={() => handleDisconnectGmail('pool')}
-                            >
-                              Return to Pool
-                            </button>
+                            {detail.gmail.signupState !== 'sealed' ? (
+                              <button
+                                type="button"
+                                className="geo-btn"
+                                disabled={busyAction === 'gmail-disc'}
+                                onClick={() => handleDisconnectGmail('pool')}
+                              >
+                                Return to Pool
+                              </button>
+                            ) : null}
                             <button
                               type="button"
                               className="adm-btn-danger"
@@ -4190,7 +4697,18 @@ curl -sS -X POST "${origin}/admin-api/location-history/fix" \\
 curl -sS -X POST "${origin}/admin-api/location-history/import" \\
   -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
   -d '{"channelNumber":${selectedCh},"source":"google_takeout","fixes":[{"lat":35.2271,"lng":-80.8431,"timestampMs":1764262800000}]}'
-curl -sS -X POST "${origin}/admin-api/location-history/attach-all" -H "Authorization: Bearer $ADMIN_TOKEN"`;
+curl -sS -X POST "${origin}/admin-api/location-history/attach-all" -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# 7. Home-locked Gmail signup (<=75m of character home) & immutable lifetime origin seal
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/gmail-signup/plan?ch=${selectedCh}"
+curl -sS -X POST "${origin}/admin-api/gmail-signup/prepare" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
+  -d @~/.aitown-ch${chPad}-proxy.json
+python3 scripts/android_emulator_manager.py prepare-gmail-signup --channel ${selectedCh} --apply
+curl -sS -X POST "${origin}/admin-api/gmail-signup/complete" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
+  -d @~/.aitown-ch${chPad}-gmail.json
+python3 scripts/android_emulator_manager.py seal-gmail-signup --channel ${selectedCh} --credentials-file ~/.aitown-ch${chPad}-gmail.json`;
 
   return (
     <div className="adm-modal-scrim" onClick={onClose}>
