@@ -1,12 +1,13 @@
 import { useMutation, useQuery } from 'convex/react';
 import { useEffect, useState } from 'react';
 import { api } from '../../convex/_generated/api';
+import { resolvePublicCalendarUrl } from '../../convex/geo/calendarAndPhotosLogic';
 import { formatGpsPair, openStreetMapUrl } from '../../convex/geo/locationHistoryLogic';
 import type { HubDetail, Resident } from './MapCanvas';
 import { resolveSocialUrl } from './social';
 import { formatCh } from './types';
 
-const NETWORKS = ['X', 'Instagram', 'Facebook', 'TikTok', 'LinkedIn', 'YouTube', 'Threads', 'Bluesky'];
+const NETWORKS = ['AITown', 'iCal', 'X', 'Instagram', 'Facebook', 'TikTok', 'LinkedIn', 'YouTube', 'Threads', 'Bluesky'];
 
 /**
  * Per-resident admin drawer inside Map view.
@@ -38,7 +39,13 @@ export default function AdminPanel({
   const ch = resident.channelNumber ?? (hub.order ?? 0) * 108 + resident.idx + 1;
 
   const [quickEsim, setQuickEsim] = useState({ carrier: '', phoneNumber: '', lpaUri: '' });
-  const [quickGmail, setQuickGmail] = useState({ email: '', password: '', totpSecret: '' });
+  const [quickGmail, setQuickGmail] = useState({
+    email: '',
+    password: '',
+    appPassword: '',
+    totpSecret: '',
+    proxyEndpoint: '',
+  });
   const [vaultStatus, setVaultStatus] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [vaultBusy, setVaultBusy] = useState(false);
 
@@ -97,9 +104,17 @@ export default function AdminPanel({
           idx: resident.idx,
           email: quickGmail.email,
           password: quickGmail.password || undefined,
+          appPassword: quickGmail.appPassword || undefined,
           totpSecret: quickGmail.totpSecret || undefined,
+          proxyEndpoint: quickGmail.proxyEndpoint || undefined,
         });
-        setQuickGmail({ email: '', password: '', totpSecret: '' });
+        setQuickGmail({
+          email: '',
+          password: '',
+          appPassword: '',
+          totpSecret: '',
+          proxyEndpoint: '',
+        });
         setVaultStatus({ kind: 'ok', text: 'Connected real Gmail in vault.' });
       }
     } catch (err) {
@@ -173,7 +188,7 @@ export default function AdminPanel({
           </div>
         ) : null}
         <div className="geo-hint">
-          The token is set on the backend with <span className="mono">npx convex env set ADMIN_TOKEN …</span> — it never
+          The token is set on the backend with <span className="mono">npx convex env set ADMIN_TOKEN …</span> - it never
           ships in the frontend bundle.
         </div>
         <button className="geo-btn" style={{ marginTop: 12 }} onClick={onClose}>
@@ -276,9 +291,22 @@ export default function AdminPanel({
                 autoComplete="off"
               />
               <input
+                type="password"
+                value={quickGmail.appPassword}
+                onChange={(e) => setQuickGmail({ ...quickGmail, appPassword: e.target.value })}
+                placeholder="16-char App Password (optional)"
+                autoComplete="off"
+              />
+              <input
                 value={quickGmail.totpSecret}
                 onChange={(e) => setQuickGmail({ ...quickGmail, totpSecret: e.target.value })}
                 placeholder="Base32 TOTP secret (optional)"
+                autoComplete="off"
+              />
+              <input
+                value={quickGmail.proxyEndpoint}
+                onChange={(e) => setQuickGmail({ ...quickGmail, proxyEndpoint: e.target.value })}
+                placeholder="socks5://198.51.100.10:1080 (optional)"
                 autoComplete="off"
               />
               <button
@@ -291,6 +319,50 @@ export default function AdminPanel({
               </button>
             </div>
           ) : null}
+        </div>
+
+        <div style={{ borderTop: '1px solid var(--line)', paddingTop: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <b>Dedicated Android Phone</b>
+            <span
+              className="mono"
+              style={{
+                color: vault?.device
+                  ? vault.device.lockComplianceStatus === 'verified_locked'
+                    ? 'var(--accent)'
+                    : String(vault.device.lockComplianceStatus).startsWith('blocked_')
+                      ? '#f08c7a'
+                      : 'var(--warm)'
+                  : 'var(--muted)',
+              }}
+            >
+              {vault?.device
+                ? `${vault.device.deviceId} · ${vault.device.marketingName} · ${vault.device.lockComplianceStatus}`
+                : resident.handsetModel
+                  ? `${resident.handsetModel} · pending sync`
+                  : 'not provisioned'}
+            </span>
+          </div>
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              gap: 8,
+              flexWrap: 'wrap',
+              marginTop: 6,
+            }}
+          >
+            <span style={{ color: 'var(--muted)', fontSize: 11 }}>Schedule Calendar (.ics)</span>
+            <a
+              href={resolvePublicCalendarUrl(ch, form.googleCalendarId || resident.googleCalendarId)}
+              target="_blank"
+              rel="noreferrer"
+              className="mono"
+              style={{ color: 'var(--accent)', fontSize: 11, textDecoration: 'underline' }}
+            >
+              ch{String(ch).padStart(4, '0')}.ics ↗
+            </a>
+          </div>
         </div>
 
         <div style={{ borderTop: '1px solid var(--line)', paddingTop: 8 }}>
@@ -459,7 +531,7 @@ export default function AdminPanel({
             />
           </>
         ) : (
-          <div className="geo-hint">No persona generated yet — it is built during seeding.</div>
+          <div className="geo-hint">No persona generated yet - it is built during seeding.</div>
         )}
 
         <div className="geo-section-title">operator notes</div>

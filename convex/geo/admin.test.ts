@@ -1,5 +1,9 @@
 import { adminHandlers, requireAdminToken } from './admin';
-import { classifyAdminHttpError, extractAdminTokenFromRequest } from './adminHttp';
+import {
+  classifyAdminHttpError,
+  extractAdminTokenFromRequest,
+  registerAdminHttpRoutes,
+} from './adminHttp';
 
 type Doc = Record<string, any> & { _id: string };
 
@@ -94,6 +98,9 @@ class FakeDb {
     townsfolk: [],
     characterEsims: [],
     characterGmails: [],
+    characterDevices: [],
+    characterComms: [],
+    characterReplyPolicies: [],
     adminAuditLog: [],
   };
 
@@ -109,6 +116,7 @@ class FakeDb {
       channel: ['channelNumber'],
       phone: ['phoneNumber'],
       iccid: ['iccid'],
+      deviceId: ['deviceId'],
       status: ['status', 'updatedAt'],
     },
     characterGmails: {
@@ -117,6 +125,21 @@ class FakeDb {
       email: ['email'],
       inboxKey: ['inboxKey'],
       status: ['warmupStatus', 'updatedAt'],
+    },
+    characterDevices: {
+      character: ['hubSlug', 'idx'],
+      channel: ['channelNumber'],
+      deviceId: ['deviceId'],
+      modemSlot: ['modemSlot'],
+      imei: ['imei'],
+      lockStatus: ['lockComplianceStatus', 'updatedAt'],
+    },
+    characterComms: {
+      statusTime: ['status', 'createdAt'],
+    },
+    characterReplyPolicies: {
+      character: ['hubSlug', 'idx'],
+      channel: ['channelNumber'],
     },
     adminAuditLog: {
       recent: ['createdAt'],
@@ -287,7 +310,8 @@ describe('convex/geo/admin — real eSIM & Gmail identity vault', () => {
       password: 'RealPassword!99',
       appPassword: 'abcd efgh ijkl mnop',
       totpSecret: 'JBSWY3DPEHPK3PXP',
-      recoveryEmail: 'ops@mikee.ai',
+      recoveryEmail: 'recovery.ch1@example.com',
+      proxyEndpoint: 'socks5://user1:secretpass@198.51.100.10:1080',
       warmupStatus: 'active',
       localGuideLevel: 4,
       nowMs: now + 1000,
@@ -320,6 +344,8 @@ describe('convex/geo/admin — real eSIM & Gmail identity vault', () => {
     expect(maskedView.esim?.maskedPhone).toBe('+1 (704) ***-0244');
     expect((maskedView.esim as any)?.phoneNumber).toBeUndefined();
     expect((maskedView.gmail as any)?.password).toBeUndefined();
+    expect((maskedView.gmail as any)?.proxyEndpoint).toBeUndefined();
+    expect(maskedView.gmail?.maskedProxyEndpoint).toBe('socks5://***@198.51.100.10:1080');
     expect(maskedView.totp).toBeNull();
 
     const secretView = await adminHandlers.getCharacterConnection(db as any, {
@@ -330,6 +356,7 @@ describe('convex/geo/admin — real eSIM & Gmail identity vault', () => {
     expect(secretView.esim?.phoneNumber).toBe('+17045550244');
     expect(secretView.esim?.lpaUri).toBe('LPA:1$rsp.truphone.com$MATCH-CH0001-XYZ');
     expect(secretView.gmail?.password).toBe('RealPassword!99');
+    expect(secretView.gmail?.proxyEndpoint).toBe('socks5://user1:secretpass@198.51.100.10:1080');
     expect(secretView.gmail?.appPassword).toBe('abcdefghijklmnop');
     expect(secretView.gmail?.recoveryPhone).toBe('+17045550244');
     expect(secretView.totp?.code).toMatch(/^\d{6}$/);
@@ -464,9 +491,18 @@ describe('convex/geo/admin — real eSIM & Gmail identity vault', () => {
     expect(poolAfter.esims).toHaveLength(0);
     expect(poolAfter.gmails).toHaveLength(0);
 
-    // Verify readiness computes live TOTP and sets totp_and_auth_ready
+    // Verify readiness gates live 6-digit TOTP behind includeSecrets while still computing readiness state
+    const verifiedMasked = await adminHandlers.verifyGmailConnection(db as any, {
+      channelNumber: 2,
+      includeSecrets: false,
+      nowMs: now + 2900,
+    });
+    expect(verifiedMasked.totp).toBeNull();
+    expect(verifiedMasked.checks.totpCodeGenerated).toBe(true);
+
     const verified = await adminHandlers.verifyGmailConnection(db as any, {
       channelNumber: 2,
+      includeSecrets: true,
       nowMs: now + 3000,
     });
     expect(verified.ok).toBe(true);
@@ -535,5 +571,359 @@ describe('convex/geo/admin — real eSIM & Gmail identity vault', () => {
     expect(classifyAdminHttpError(new Error('Character not found for channel 9999')).status).toBe(404);
     expect(classifyAdminHttpError(new Error('Phone number is already connected to CH 1')).status).toBe(409);
     expect(classifyAdminHttpError(new Error('Invalid ICCID')).status).toBe(400);
+  });
+
+  test('FG-3: enforces L3 Gmail deviceId binding, resets device state on disconnect/reassign, enriches exportBindings & device filters, and wires HTTP routes', async () => {
+    const db = seedFixtureDb();
+    const now = 1_760_050_000_000;
+
+    // Provision 1:1 characterDevices on CH 1 (verified_locked), CH 2 (pending_egress), CH 109 (blocked_ip_mismatch)
+    await db.insert('characterDevices', {
+      hubSlug: 'charlotte-nc',
+      idx: 0,
+      channelNumber: 1,
+      deviceId: 'and-ch0001',
+      runtimeKind: 'redroid_arm64',
+      powerState: 'booted',
+      make: 'Google',
+      model: 'Pixel 7a',
+      marketingName: 'Google Pixel 7a',
+      buildFingerprint: 'google/lynx/lynx:14',
+      imei: '357729101234568',
+      androidId: '0123456789abcdef',
+      wifiMac: '3c:28:6d:01:02:03',
+      wifiBssid: '70:3a:cb:01:02:03',
+      wifiSsid: 'FourthWard-5G',
+      widthPx: 1080,
+      heightPx: 2400,
+      dpi: 420,
+      mccMnc: '311480',
+      simOperatorName: 'Verizon',
+      modemSlot: 'modem-slot-a',
+      adbPort: 16001,
+      timezone: 'America/New_York',
+      locale: 'en-US',
+      egressMode: 'lte_modem_netns',
+      ipLockPolicy: 'strict_sticky',
+      pinnedExitIp: '174.196.42.88',
+      stickyIpCidr: '174.196.42.0/24',
+      expectedAsn: 'AS6167',
+      geoLock: {
+        hubSlug: 'charlotte-nc',
+        state: 'NC',
+        latMin: 34.9,
+        latMax: 35.42,
+        lngMin: -81.08,
+        lngMax: -80.62,
+        homeLat: 35.23,
+        homeLng: -80.84,
+      },
+      lockComplianceStatus: 'verified_locked',
+      createdAt: now,
+      updatedAt: now,
+      updatedBy: 'admin',
+    });
+
+    await db.insert('characterDevices', {
+      hubSlug: 'charlotte-nc',
+      idx: 1,
+      channelNumber: 2,
+      deviceId: 'and-ch0002',
+      runtimeKind: 'redroid_arm64',
+      powerState: 'hibernated',
+      make: 'Samsung',
+      model: 'SM-A546U',
+      marketingName: 'Samsung Galaxy A54 5G',
+      buildFingerprint: 'samsung/a54x:14',
+      imei: '352841901234562',
+      androidId: 'abcdef0123456789',
+      wifiMac: '24:fc:e5:01:02:03',
+      wifiBssid: '70:3a:cb:04:05:07',
+      wifiSsid: 'NoDa-5G',
+      widthPx: 1080,
+      heightPx: 2340,
+      dpi: 450,
+      mccMnc: '310260',
+      simOperatorName: 'T-Mobile',
+      modemSlot: 'modem-ch0002',
+      adbPort: 16002,
+      timezone: 'America/New_York',
+      locale: 'en-US',
+      egressMode: 'lte_modem_netns',
+      ipLockPolicy: 'strict_sticky',
+      geoLock: {
+        hubSlug: 'charlotte-nc',
+        state: 'NC',
+        latMin: 34.9,
+        latMax: 35.42,
+        lngMin: -81.08,
+        lngMax: -80.62,
+        homeLat: 35.24,
+        homeLng: -80.82,
+      },
+      lockComplianceStatus: 'pending_egress',
+      createdAt: now,
+      updatedAt: now,
+      updatedBy: 'admin',
+    });
+
+    await db.insert('characterDevices', {
+      hubSlug: 'raleigh-nc',
+      idx: 0,
+      channelNumber: 109,
+      deviceId: 'and-ch0109',
+      runtimeKind: 'redroid_arm64',
+      powerState: 'hibernated',
+      make: 'Google',
+      model: 'Pixel 6a',
+      marketingName: 'Google Pixel 6a',
+      buildFingerprint: 'google/bluejay:14',
+      imei: '351908721234560',
+      androidId: 'fedcba9876543210',
+      wifiMac: '94:eb:2c:01:02:03',
+      wifiBssid: '70:3a:cb:08:09:0b',
+      wifiSsid: 'Oakwood-5G',
+      widthPx: 1080,
+      heightPx: 2400,
+      dpi: 420,
+      mccMnc: '310260',
+      simOperatorName: 'T-Mobile',
+      modemSlot: 'modem-ch0109',
+      adbPort: 16109,
+      timezone: 'America/New_York',
+      locale: 'en-US',
+      egressMode: 'lte_modem_netns',
+      ipLockPolicy: 'strict_sticky',
+      geoLock: {
+        hubSlug: 'raleigh-nc',
+        state: 'NC',
+        latMin: 35.62,
+        latMax: 35.98,
+        lngMin: -78.85,
+        lngMax: -78.45,
+        homeLat: 35.78,
+        homeLng: -78.63,
+      },
+      lockComplianceStatus: 'blocked_ip_mismatch',
+      lastLockReason: 'Exit IP outside pinned CIDR',
+      createdAt: now,
+      updatedAt: now,
+      updatedBy: 'admin',
+    });
+
+    // 1. connectGmail defaults blank/omitted deviceId to existingDevice.deviceId, and rejects mismatched deviceId (One-Device Law L3)
+    await expect(
+      adminHandlers.connectGmail(db as any, {
+        channelNumber: 1,
+        email: 'maya.lin@gmail.com',
+        deviceId: 'and-ch9999',
+        nowMs: now + 1000,
+      }),
+    ).rejects.toThrow(/One-Device Law \(L3\)/i);
+
+    const connectedGmail = await adminHandlers.connectGmail(db as any, {
+      channelNumber: 1,
+      email: 'maya.lin@gmail.com',
+      appPassword: 'abcd efgh ijkl mnop',
+      proxyEndpoint: 'socks5://127.0.0.1:1081',
+      deviceId: '',
+      nowMs: now + 2000,
+    });
+    expect(connectedGmail.gmail.deviceId).toBe('and-ch0001');
+    expect(db.tables.characterDevices[0].proxyEndpoint).toBe('socks5://127.0.0.1:1081');
+    expect(db.tables.characterDevices[0].egressMode).toBe('socks5_tun2socks');
+
+    // 2. disconnectGmail clears matching proxyEndpoint and reverts egressMode to lte_modem_netns
+    await adminHandlers.disconnectGmail(db as any, {
+      channelNumber: 1,
+      mode: 'pool',
+      nowMs: now + 3000,
+    });
+    expect(db.tables.characterDevices[0].proxyEndpoint).toBeUndefined();
+    expect(db.tables.characterDevices[0].egressMode).toBe('lte_modem_netns');
+
+    // 3. connectEsim + disconnectEsim resets characterDevices carrier/ASN/modemSlot to defaults + modem-ch0001
+    await adminHandlers.connectEsim(db as any, {
+      channelNumber: 1,
+      carrier: 'US Mobile (Warp)',
+      phoneNumber: '+17045550244',
+      deviceId: 'usb-slot-7',
+      nowMs: now + 4000,
+    });
+    expect(db.tables.characterDevices[0].mccMnc).toBe('311480');
+    expect(db.tables.characterDevices[0].modemSlot).toBe('usb-slot-7');
+
+    await adminHandlers.disconnectEsim(db as any, {
+      channelNumber: 1,
+      mode: 'pool',
+      nowMs: now + 5000,
+    });
+    expect(db.tables.characterDevices[0].mccMnc).toBe('310260');
+    expect(db.tables.characterDevices[0].simOperatorName).toBe('T-Mobile');
+    expect(db.tables.characterDevices[0].expectedAsn).toBe('AS21928');
+    expect(db.tables.characterDevices[0].modemSlot).toBe('modem-ch0001');
+
+    // 4. overview blockedDevicesCount + listCharacters ip_locked / ip_unlocked / blocked / attention + device summary
+    const ov = await adminHandlers.overview(db as any, now + 6000);
+    expect((ov as any).blockedDevicesCount).toBe(1);
+    expect(ov.ipGeoLockedCount).toBe(1);
+
+    const lockedList = await adminHandlers.listCharacters(db as any, { filter: 'ip_locked' });
+    expect(lockedList.total).toBe(1);
+    expect(lockedList.items[0].channelNumber).toBe(1);
+    expect((lockedList.items[0] as any).device).toEqual({
+      deviceId: 'and-ch0001',
+      lockComplianceStatus: 'verified_locked',
+      powerState: 'booted',
+      maskedPinnedExitIp: '174.196.*.*',
+    });
+
+    const unlockedList = await adminHandlers.listCharacters(db as any, { filter: 'ip_unlocked' });
+    expect(unlockedList.total).toBe(1);
+    expect(unlockedList.items[0].channelNumber).toBe(2);
+
+    const blockedList = await adminHandlers.listCharacters(db as any, { filter: 'blocked' });
+    expect(blockedList.total).toBe(1);
+    expect(blockedList.items[0].channelNumber).toBe(109);
+    expect(blockedList.items[0].attention).toBe(true);
+
+    const attnList = await adminHandlers.listCharacters(db as any, { filter: 'attention' });
+    expect(attnList.items.some((i) => i.channelNumber === 109)).toBe(true);
+
+    // 5. exportBindings includes configured characterDevices (even when no eSIM/Gmail bound), GPS/calendar/handset fields, and masked/unmasked replyAllowlist
+    await db.patch(db.tables.townsfolk[0]._id, {
+      locationHistoryAttached: true,
+      lastGpsLat: 35.2301,
+      lastGpsLng: -80.8402,
+      lastGpsPlace: 'Tryon Studio',
+      googleCalendarId: 'https://aitown.tv/calendar/ch0001.ics',
+      androidDeviceAttached: true,
+      handsetModel: 'Google Pixel 7a',
+    });
+    await db.insert('characterReplyPolicies', {
+      hubSlug: 'charlotte-nc',
+      idx: 0,
+      channelNumber: 1,
+      allowlist: ['+17043429911', 'friend@gmail.com'],
+      updatedAt: now + 7000,
+      updatedBy: 'admin',
+    });
+
+    const exportedMasked = await adminHandlers.exportBindings(db as any, {
+      onlyConnected: true,
+      includeSecrets: false,
+      nowMs: now + 8000,
+    });
+    const ch1Export: any = exportedMasked.bindings.find((b) => b.channelNumber === 1);
+    expect(ch1Export).toBeDefined();
+    expect(ch1Export.locationHistoryAttached).toBe(true);
+    expect(ch1Export.lastGpsLat).toBe(35.2301);
+    expect(ch1Export.lastGpsPlace).toBe('Tryon Studio');
+    expect(ch1Export.googleCalendarId).toBe('https://aitown.tv/calendar/ch0001.ics');
+    expect(ch1Export.androidDeviceAttached).toBe(true);
+    expect(ch1Export.handsetModel).toBe('Google Pixel 7a');
+    expect(ch1Export.device?.deviceId).toBe('and-ch0001');
+    expect(ch1Export.device?.imei).toBeUndefined();
+    expect(ch1Export.replyAllowlist).toEqual(['+1 (704) ***-9911', 'fr***d@gmail.com']);
+
+    const auditCountBeforeExport = db.tables.adminAuditLog.length;
+    const exportedSecrets = await adminHandlers.exportBindings(db as any, {
+      onlyConnected: true,
+      includeSecrets: true,
+      nowMs: now + 8000,
+    });
+    const ch1Secret: any = exportedSecrets.bindings.find((b) => b.channelNumber === 1);
+    expect(ch1Secret.device?.imei).toBe('357729101234568');
+    expect(ch1Secret.replyAllowlist).toEqual(['+17043429911', 'friend@gmail.com']);
+    expect(db.tables.adminAuditLog.length).toBe(auditCountBeforeExport + 1);
+    expect(db.tables.adminAuditLog.at(-1)?.action).toBe('export_bindings_secrets');
+
+    // 6. adminHttp route table registers GET reply-allowlist, POST sms-recover, deviceId inbound, and offlineOnly vs live gmail/verify
+    const registered: Array<{ path: string; method: string; handler: any }> = [];
+    registerAdminHttpRoutes({
+      route: (spec: any) => registered.push(spec),
+    } as any);
+    expect(
+      registered.some((r) => r.path === '/admin-api/comms/reply-allowlist' && r.method === 'GET'),
+    ).toBe(true);
+    expect(
+      registered.some((r) => r.path === '/admin-api/comms/sms-recover' && r.method === 'POST'),
+    ).toBe(true);
+
+    const calls: Array<{ kind: string; args: any }> = [];
+    const fakeHttpCtx = {
+      runQuery: async (_fn: any, qArgs: any) => {
+        calls.push({ kind: 'query', args: qArgs });
+        return { ok: true };
+      },
+      runMutation: async (_fn: any, mArgs: any) => {
+        calls.push({ kind: 'mutation', args: mArgs });
+        return { ok: true, mode: 'offline' };
+      },
+      runAction: async (_fn: any, aArgs: any) => {
+        calls.push({ kind: 'action', args: aArgs });
+        return { ok: true, mode: 'live' };
+      },
+    };
+
+    const verifyRoute = registered.find(
+      (r) => r.path === '/admin-api/characters/gmail/verify' && r.method === 'POST',
+    )!;
+    const liveResp = await verifyRoute.handler._handler(
+      fakeHttpCtx,
+      new Request('https://aitown.tv/admin-api/characters/gmail/verify?ch=1', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer op-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      }),
+    );
+    expect(liveResp.status).toBe(200);
+    expect(calls.at(-1)?.kind).toBe('action');
+
+    const offlineResp = await verifyRoute.handler._handler(
+      fakeHttpCtx,
+      new Request('https://aitown.tv/admin-api/characters/gmail/verify?ch=1', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer op-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ offlineOnly: true }),
+      }),
+    );
+    expect(offlineResp.status).toBe(200);
+    expect(calls.at(-1)?.kind).toBe('mutation');
+
+    const exportRoute = registered.find((r) => r.path === '/admin-api/export' && r.method === 'GET')!;
+    await exportRoute.handler._handler(
+      fakeHttpCtx,
+      new Request('https://aitown.tv/admin-api/export?secrets=1', {
+        method: 'GET',
+        headers: { Authorization: 'Bearer op-tok' },
+      }),
+    );
+    expect(calls.at(-1)?.kind).toBe('mutation');
+
+    const bundleRoute = registered.find(
+      (r) => r.path === '/admin-api/devices/bundle' && r.method === 'GET',
+    )!;
+    await bundleRoute.handler._handler(
+      fakeHttpCtx,
+      new Request('https://aitown.tv/admin-api/devices/bundle?ch=1', {
+        method: 'GET',
+        headers: { Authorization: 'Bearer op-tok' },
+      }),
+    );
+    expect(calls.at(-1)?.kind).toBe('mutation');
+
+    const recoverRoute = registered.find(
+      (r) => r.path === '/admin-api/comms/sms-recover' && r.method === 'POST',
+    )!;
+    await recoverRoute.handler._handler(
+      fakeHttpCtx,
+      new Request('https://aitown.tv/admin-api/comms/sms-recover', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer op-tok', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ staleAfterMs: 120000, maxAttempts: 5 }),
+      }),
+    );
+    expect(calls.at(-1)?.args).toMatchObject({ staleAfterMs: 120000, maxAttempts: 5 });
   });
 });

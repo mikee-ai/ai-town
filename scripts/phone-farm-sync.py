@@ -4,22 +4,28 @@
 Bridges `phone-farm` (real MNO/MVNO SIM ledger via `sim-bank.py`, Postgres
 `accounts`/`persons`, and `sms-gateway.py` / `gammu` USB modems) to `aitown.tv`:
 
-  1. `status`          : Compare `aitown.tv` vault & SMS outbox metrics with local
-                         `phone-farm` SIM ledger / Postgres inventory (redacted).
-  2. `sync-identities` : Validate & push real SIMs (`sim-bank.py`, P11 non-VOIP)
-                         and warmed Gmail accounts (`accounts` + `persons`) into
-                         `POST /admin-api/pool/import` (`--dry-run` by default).
-  3. `pump-sms`        : Inspect (`--dry-run`) or claim (`--live`) queued SMS jobs
-                         from `/admin-api/comms/sms-claim`, send via `SmsGateway`
-                         (`sms-gateway.py` -> `gammu`), and ack `/admin-api/comms/sms-ack`.
-  4. `push-inbound`    : Forward an inbound modem SMS (`--payload-file`, `--stdin-json`,
-                         or `gammu-smsd` `SMS_1_NUMBER`/`SMS_1_TEXT` env) into
-                         `POST /admin-api/comms/inbound` so the character reacts live.
+  1. `status`            : Compare `aitown.tv` vault & SMS outbox metrics with local
+                           `phone-farm` SIM ledger / Postgres inventory (redacted).
+  2. `sync-identities`   : Validate & push real SIMs (`sim-bank.py`, P11 non-VOIP)
+                           and warmed Gmail accounts (`accounts` + `persons`) into
+                           `POST /admin-api/pool/import` (`--dry-run` by default).
+  3. `pump-sms`          : Inspect (`--dry-run`) or claim (`--live` / `PF_AITOWN_SMS_LIVE=1`)
+                           queued SMS jobs from `/admin-api/comms/sms-claim`, send via
+                           `SmsGateway` (`sms-gateway.py` -> `gammu`), and ack `/admin-api/comms/sms-ack`.
+  4. `sms-recover`       : Requeue stale `sending` SMS claims (`POST /admin-api/comms/sms-recover`).
+  5. `push-inbound`      : Forward an inbound modem SMS (`--payload-file`, `--stdin-json`,
+                           or multi-part `gammu-smsd` `DECODED_1_TEXT` / `SMS_1..N_TEXT` +
+                           `PHONE_ID` env) into `POST /admin-api/comms/inbound`.
+  6. `sync-world-events` : Pull character location visits for `--channels` and write
+                           idempotent JSONL / Postgres `world_events` bridge receipts.
+  7. `run-tick`          : Execute `status` + `sms-recover` + `pump-sms` +
+                           `sync-gps-fleet --apply` in one idempotent background sweep.
 
 Security invariants:
   - No secrets, DSNs, phone numbers, emails, or SMS bodies are accepted as raw CLI
     flags (`--token`, `--dsn`, `--from`, `--to`, `--body` are rejected); pass files,
     stdin JSON, or environment variables (`AITOWN_ADMIN_TOKEN`, `DATABASE_URL`).
+  - Token files (`--token-file` and `~/.aitown-admin-token`) enforce `0600` permissions.
   - Non-loopback plain `http://` base URLs are refused.
   - Prohibition P11 enforced via `sim-bank.py` & `sms-gateway.py` before network I/O.
   - All stdout and stderr JSON output is scrubbed of secrets, emails, and full phones.
@@ -28,6 +34,7 @@ Security invariants:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import os
@@ -92,6 +99,10 @@ FORBIDDEN_CLI_FLAGS = ("--token", "--dsn", "--password", "--from", "--to", "--bo
 
 class SyncBridgeError(RuntimeError):
     """Configuration, validation, P11, or HTTP bridge error."""
+
+
+class UnconfiguredTokenError(SyncBridgeError):
+    """Admin token is not yet provisioned on this host."""
 
 
 def mask_phone(raw: str | None) -> str:
@@ -231,6 +242,24 @@ def validate_base_url(raw_url: str) -> str:
     return raw_url.strip().rstrip("/")
 
 
+def _assert_secret_file_0600(path: Path, label: str = "Secret file") -> None:
+    mode = path.stat().st_mode & 0o077
+    if mode != 0:
+        raise SyncBridgeError(
+            f"{label} {path} must have 0600 permissions (got 0o{mode:03o} group/other)"
+        )
+
+
+def _assert_token_file_0600(path: Path) -> None:
+    _assert_secret_file_0600(path, "Token file")
+
+
+def _resolve_default_token_file(environ: Mapping[str, str] | None = None) -> Path:
+    if environ is not None and environ.get("HOME"):
+        return Path(str(environ["HOME"])) / ".aitown-admin-token"
+    return Path("~/.aitown-admin-token").expanduser()
+
+
 def load_admin_token(
     token_file: str | None = None,
     environ: Mapping[str, str] | None = None,
@@ -239,20 +268,23 @@ def load_admin_token(
     if token_file:
         path = Path(token_file).expanduser()
         if not path.is_file():
-            raise SyncBridgeError(f"Token file not found: {path}")
+            raise UnconfiguredTokenError(f"Token file not found: {path}")
+        _assert_token_file_0600(path)
         tok = path.read_text(encoding="utf-8").strip()
         if tok:
             return tok
+        raise UnconfiguredTokenError(f"Token file is empty: {path}")
     for env_key in ("AITOWN_ADMIN_TOKEN", "ADMIN_TOKEN"):
         val = str(env.get(env_key, "")).strip()
         if val:
             return val
-    default_file = Path("~/.aitown-admin-token").expanduser()
+    default_file = _resolve_default_token_file(environ)
     if default_file.is_file():
+        _assert_token_file_0600(default_file)
         tok = default_file.read_text(encoding="utf-8").strip()
         if tok:
             return tok
-    raise SyncBridgeError(
+    raise UnconfiguredTokenError(
         "Missing admin token: set AITOWN_ADMIN_TOKEN or create ~/.aitown-admin-token"
     )
 
@@ -263,11 +295,40 @@ def load_dsn(dsn_file: str | None = None, environ: Mapping[str, str] | None = No
         path = Path(dsn_file).expanduser()
         if not path.is_file():
             raise SyncBridgeError(f"DSN file not found: {path}")
+        _assert_secret_file_0600(path, "DSN file")
         val = path.read_text(encoding="utf-8").strip()
         if val:
             return val
     env_dsn = str(env.get("DATABASE_URL", "")).strip()
     return env_dsn or None
+
+
+def parse_channels_spec(raw_spec: str) -> list[int]:
+    if not raw_spec or not raw_spec.strip():
+        raise SyncBridgeError("Channel specification cannot be empty")
+    channels: set[int] = set()
+    for part in raw_spec.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            lo_s, hi_s = token.split("-", 1)
+            if not lo_s.strip().isdigit() or not hi_s.strip().isdigit():
+                raise SyncBridgeError(f"Invalid channel range {token!r}")
+            lo, hi = int(lo_s.strip()), int(hi_s.strip())
+            if lo < 1 or hi < lo or hi > 10_000:
+                raise SyncBridgeError(f"Out-of-bounds channel range {token!r}")
+            channels.update(range(lo, hi + 1))
+        else:
+            if not token.isdigit():
+                raise SyncBridgeError(f"Invalid channel number {token!r}")
+            ch = int(token)
+            if ch < 1 or ch > 10_000:
+                raise SyncBridgeError(f"Out-of-bounds channel number {ch}")
+            channels.add(ch)
+    if not channels:
+        raise SyncBridgeError("No valid channels parsed from specification")
+    return sorted(channels)
 
 
 class AitownAdminClient:
@@ -309,7 +370,7 @@ class AitownAdminClient:
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Accept": "application/json",
-            "User-Agent": "phone-farm-aitown-sync/1.1",
+            "User-Agent": "phone-farm-aitown-sync/1.2",
         }
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
@@ -542,6 +603,7 @@ def _normalize_account_row(row: Mapping[str, Any]) -> dict[str, Any] | None:
 def load_accounts_from_json(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         raise SyncBridgeError(f"Accounts JSON file not found: {path}")
+    _assert_secret_file_0600(path, "Accounts JSON file")
     raw = json.loads(path.read_text(encoding="utf-8"))
     rows = raw.get("accounts", raw.get("gmails", raw)) if isinstance(raw, dict) else raw
     if not isinstance(rows, list):
@@ -778,7 +840,8 @@ def cmd_pump_sms(
     gammurc_dir: str = "secrets",
     sender_fn: Any | None = None,
 ) -> dict[str, Any]:
-    if not live:
+    effective_live = bool(live) or os.environ.get("PF_AITOWN_SMS_LIVE", "").strip() == "1"
+    if not effective_live:
         outbox = client.request(
             "GET",
             "/admin-api/comms/sms-outbox",
@@ -880,6 +943,76 @@ def cmd_pump_sms(
     }
 
 
+def cmd_sms_recover(
+    client: AitownAdminClient,
+    *,
+    stale_after_ms: int = 300_000,
+    max_attempts: int = 3,
+) -> dict[str, Any]:
+    res = client.request(
+        "POST",
+        "/admin-api/comms/sms-recover",
+        payload={
+            "staleAfterMs": int(stale_after_ms),
+            "maxAttempts": int(max_attempts),
+        },
+    )
+    sms_requeued = int(
+        res.get("smsRequeued", res.get("requeuedCount", res.get("requeued", 0)))
+    )
+    sms_failed = int(res.get("smsFailed", 0))
+    gmail_retried = int(
+        res.get("gmailRetried", res.get("retriedEmailCount", res.get("retriedEmails", 0)))
+    )
+    gmail_failed = int(res.get("gmailFailed", 0))
+    failed_total = int(
+        res.get("failedCount", res.get("failed", sms_failed + gmail_failed))
+    )
+    scanned_total = int(
+        res.get(
+            "scannedCount",
+            res.get("scanned", sms_requeued + sms_failed + gmail_retried + gmail_failed),
+        )
+    )
+    return {
+        "ok": True,
+        "requeuedCount": sms_requeued,
+        "failedCount": failed_total,
+        "retriedEmailCount": gmail_retried,
+        "scannedCount": scanned_total,
+        "smsRequeued": sms_requeued,
+        "smsFailed": sms_failed,
+        "gmailRetried": gmail_retried,
+        "gmailFailed": gmail_failed,
+    }
+
+
+def extract_gammu_inbound_env(environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+    env = os.environ if environ is None else environ
+    decoded_1 = str(env.get("DECODED_1_TEXT") or "")
+    if decoded_1.strip():
+        body = decoded_1
+    else:
+        raw_parts = str(env.get("SMS_MESSAGES") or "").strip()
+        if raw_parts:
+            try:
+                part_count = max(1, min(int(raw_parts), 32))
+            except ValueError as exc:
+                raise SyncBridgeError(f"Invalid SMS_MESSAGES count: {raw_parts!r}") from exc
+        else:
+            part_count = 1
+        body = "".join(str(env.get(f"SMS_{i}_TEXT") or "") for i in range(1, part_count + 1))
+
+    device_id = str(env.get("PHONE_ID") or env.get("PF_MODEM_DEVICE_ID") or "").strip() or None
+    return {
+        "fromPhone": str(env.get("SMS_1_NUMBER") or ""),
+        "toPhone": env.get("PF_INBOUND_TO_PHONE") or None,
+        "body": body,
+        "externalId": env.get("SMS_1_REFERENCE") or None,
+        "deviceId": device_id,
+    }
+
+
 def cmd_push_inbound(
     client: AitownAdminClient,
     *,
@@ -888,6 +1021,7 @@ def cmd_push_inbound(
     to_phone: str | None = None,
     channel_number: int | None = None,
     external_id: str | None = None,
+    device_id: str | None = None,
 ) -> dict[str, Any]:
     clean_from = normalize_nanp_mobile(from_phone)
     clean_to = normalize_nanp_mobile(to_phone) if to_phone else None
@@ -903,6 +1037,8 @@ def cmd_push_inbound(
         payload["channelNumber"] = int(channel_number)
     if external_id:
         payload["externalId"] = external_id.strip()
+    if device_id and str(device_id).strip():
+        payload["deviceId"] = str(device_id).strip()
 
     res = client.request("POST", "/admin-api/comms/inbound", payload=payload)
     comm = res.get("comm") or {}
@@ -967,9 +1103,17 @@ def _render_aosp_mock_replay_script(
     character_name: str,
     fixes: Sequence[Mapping[str, Any]],
     serial_env: str = "PF_SERIAL_PHONE_1",
+    pace_sec: float = 0.0,
 ) -> str:
     if not re.match(r"^[A-Z0-9_]{3,64}$", serial_env):
         raise SyncBridgeError("serial_env must be an uppercase env var identifier")
+    if float(pace_sec) < 0 or float(pace_sec) > 3600:
+        raise SyncBridgeError("pace_sec must be between 0 and 3600 seconds")
+    pace_clean = (
+        str(int(pace_sec))
+        if float(pace_sec).is_integer()
+        else f"{round(float(pace_sec), 3):g}"
+    )
     lines = [
         "#!/usr/bin/env bash",
         f"# AI Town CH {channel_number:04d} ({character_name}) -> Android Google Location History replay",
@@ -990,6 +1134,8 @@ def _render_aosp_mock_replay_script(
         if ts > 0:
             line += f" --time {ts}"
         lines.append(line)
+        if float(pace_sec) > 0:
+            lines.append(f"sleep {pace_clean}")
     lines.append(
         f'echo "Replayed {len(fixes)} GPS fixes for CH {channel_number:04d} ({character_name})"'
     )
@@ -1004,6 +1150,7 @@ def cmd_pull_gps_track(
     fmt: str = "gpx",
     out_file: str | None = None,
     serial_env: str = "PF_SERIAL_PHONE_1",
+    pace_sec: float = 0.0,
 ) -> dict[str, Any]:
     loc_data = client.request(
         "GET",
@@ -1036,7 +1183,11 @@ def cmd_pull_gps_track(
         )
     elif clean_fmt == "android-replay":
         rendered = _render_aosp_mock_replay_script(
-            int(channel_number), char_name, all_fixes, serial_env=serial_env
+            int(channel_number),
+            char_name,
+            all_fixes,
+            serial_env=serial_env,
+            pace_sec=pace_sec,
         )
     else:
         raise SyncBridgeError("Unsupported format; expected timeline, gpx, or android-replay")
@@ -1055,6 +1206,7 @@ def cmd_pull_gps_track(
         "format": clean_fmt,
         "days": int(days),
         "fixCount": len(all_fixes),
+        "paceSec": float(pace_sec),
         "liveGps": {
             "lat": live_fix.get("lat"),
             "lng": live_fix.get("lng"),
@@ -1241,6 +1393,7 @@ def cmd_pull_camera_roll(
         "#!/usr/bin/env bash",
         f"# Push geotagged camera-roll stills for CH {int(channel_number):04d} to Android DCIM",
         "set -euo pipefail",
+        'cd "$(dirname "${BASH_SOURCE[0]}")"',
         f': "${{{serial_env}:?set {serial_env} to the target Android ADB serial}}"',
         f'adb -s "${{{serial_env}}}" shell mkdir -p /sdcard/DCIM/Camera',
     ]
@@ -1272,6 +1425,10 @@ def cmd_pull_camera_roll(
         )
         adb_lines.append(
             f'adb -s "${{{serial_env}}}" push "{out_path.name}" "/sdcard/DCIM/Camera/{fname}"'
+        )
+        adb_lines.append(
+            f'adb -s "${{{serial_env}}}" shell content call '
+            f'--uri content://media --method scan_file --arg "/sdcard/DCIM/Camera/{fname}" >/dev/null || true'
         )
         adb_lines.append(
             f'adb -s "${{{serial_env}}}" shell am broadcast '
@@ -1328,8 +1485,9 @@ def cmd_sync_gps_fleet(
     client: AitownAdminClient,
     *,
     apply: bool = False,
+    allow_env_live: bool = True,
 ) -> dict[str, Any]:
-    live = apply or os.environ.get("PF_AITOWN_LIVE", "").strip() == "1"
+    live = apply or (allow_env_live and os.environ.get("PF_AITOWN_LIVE", "").strip() == "1")
     if not live:
         overview = client.request("GET", "/admin-api/overview")
         return {
@@ -1360,6 +1518,278 @@ def cmd_sync_gps_fleet(
     }
 
 
+def _write_world_events_to_postgres(dsn: str, events_list: Sequence[Mapping[str, Any]]) -> int:
+    try:
+        import psycopg  # type: ignore
+    except ImportError as exc:
+        raise SyncBridgeError("psycopg is required to write world_events bridge rows") from exc
+
+    sql = """
+        INSERT INTO world_events (device_id, kind, payload, occurred_at)
+        SELECT %s, 'visit', %s::jsonb, %s::timestamptz
+        WHERE NOT EXISTS (
+            SELECT 1 FROM world_events
+            WHERE kind = 'visit'
+              AND device_id = %s
+              AND payload->>'event_key' = %s
+        )
+    """
+    inserted = 0
+    with psycopg.connect(dsn) as conn:
+        with conn.cursor() as cur:
+            for ev in events_list:
+                dev_id = str(ev["deviceId"])
+                ev_key = str(ev["eventKey"])
+                payload_json = json.dumps({**ev["payload"], "event_key": ev_key})
+                cur.execute(sql, (dev_id, payload_json, str(ev["occurredAt"]), dev_id, ev_key))
+                inserted += int(cur.rowcount or 0)
+        conn.commit()
+    return inserted
+
+
+def cmd_sync_world_events(
+    client: AitownAdminClient,
+    *,
+    channels_spec: str,
+    days: int = 1,
+    out_jsonl: str | None = None,
+    dsn: str | None = None,
+    apply: bool = False,
+    db_writer_fn: Any | None = None,
+) -> dict[str, Any]:
+    channels = parse_channels_spec(channels_spec)
+    bridged_events: list[dict[str, Any]] = []
+
+    for ch_num in channels:
+        loc_data = client.request(
+            "GET",
+            "/admin-api/location-history",
+            params={"ch": ch_num, "days": int(days)},
+        )
+        char_name = str(loc_data.get("characterName") or f"CH {ch_num}")
+        hub_slug = str(loc_data.get("hubSlug") or "") or None
+        dev_id = f"and-ch{ch_num:04d}"
+
+        raw_visits: list[Mapping[str, Any]] = []
+        for day_obj in loc_data.get("days") or []:
+            for v in day_obj.get("visits") or []:
+                if isinstance(v, Mapping):
+                    raw_visits.append(v)
+
+        if not raw_visits:
+            live_fix = loc_data.get("liveFix") or {}
+            if "lat" in live_fix and "lng" in live_fix and live_fix.get("placeName"):
+                raw_visits.append(
+                    {
+                        "placeId": re.sub(r"[^a-z0-9-]+", "-", str(live_fix["placeName"]).lower()).strip("-"),
+                        "placeName": live_fix["placeName"],
+                        "lat": live_fix["lat"],
+                        "lng": live_fix["lng"],
+                        "durationMinutes": 15,
+                        "startTimeIso": live_fix.get("timestampIso")
+                        or datetime.now(timezone.utc).isoformat(),
+                    }
+                )
+
+        for visit in raw_visits:
+            c_lat, c_lng = _validate_gps_pair(
+                float(visit["lat"]), float(visit["lng"]), hub_slug=hub_slug
+            )
+            place_id = str(
+                visit.get("placeId")
+                or re.sub(r"[^a-z0-9-]+", "-", str(visit.get("placeName") or "place").lower()).strip("-")
+                or f"place-ch{ch_num:04d}"
+            )
+            visited_at = str(
+                visit.get("startTimeIso")
+                or visit.get("timestampIso")
+                or datetime.now(timezone.utc).isoformat()
+            )
+            duration_s = max(0, int(round(float(visit.get("durationMinutes") or 0) * 60)))
+            ev_key = hashlib.sha256(
+                f"{ch_num}|{place_id}|{visited_at}".encode("utf-8")
+            ).hexdigest()[:20]
+
+            bridged_events.append(
+                {
+                    "eventKey": ev_key,
+                    "channelNumber": ch_num,
+                    "characterName": char_name,
+                    "hubSlug": hub_slug,
+                    "deviceId": dev_id,
+                    "kind": "visit",
+                    "occurredAt": visited_at,
+                    "payload": {
+                        "business_id": place_id,
+                        "place_name": str(visit.get("placeName") or place_id),
+                        "visited_at": visited_at,
+                        "source": "aitown_location_history",
+                        "duration_seconds": duration_s,
+                        "lat": c_lat,
+                        "lon": c_lng,
+                        "channel_number": ch_num,
+                        "hub_slug": hub_slug,
+                    },
+                }
+            )
+
+    jsonl_written = 0
+    receipt_target: Path | None = None
+    if out_jsonl:
+        receipt_target = Path(out_jsonl)
+    elif apply:
+        receipt_target = Path("var/aitown-world-events.jsonl")
+
+    if receipt_target is not None and (apply or out_jsonl is not None):
+        receipt_target.parent.mkdir(parents=True, exist_ok=True)
+        seen_keys: set[str] = set()
+        if receipt_target.is_file():
+            for line in receipt_target.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    existing = json.loads(line)
+                    if isinstance(existing, Mapping) and existing.get("eventKey"):
+                        seen_keys.add(str(existing["eventKey"]))
+                except json.JSONDecodeError:
+                    continue
+        new_rows = [ev for ev in bridged_events if ev["eventKey"] not in seen_keys]
+        if new_rows or not receipt_target.is_file():
+            fd = os.open(
+                str(receipt_target),
+                os.O_WRONLY | os.O_CREAT | os.O_APPEND,
+                0o600,
+            )
+            with os.fdopen(fd, "a", encoding="utf-8") as fh:
+                for ev in new_rows:
+                    fh.write(json.dumps(ev, sort_keys=True) + "\n")
+            os.chmod(receipt_target, 0o600)
+        jsonl_written = len(new_rows)
+
+    db_inserted = 0
+    if apply and (dsn or db_writer_fn is not None):
+        if db_writer_fn is not None:
+            db_inserted = int(db_writer_fn(bridged_events))
+        elif dsn:
+            db_inserted = _write_world_events_to_postgres(dsn, bridged_events)
+
+    return {
+        "ok": True,
+        "applied": bool(apply),
+        "channels": channels,
+        "visitsFound": len(bridged_events),
+        "jsonlReceipt": str(receipt_target) if receipt_target else None,
+        "jsonlWritten": jsonl_written,
+        "postgresInserted": db_inserted,
+    }
+
+
+def _load_fleet_sync_origins(path: Path) -> dict[str, int]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = data.get("byOrigin") if isinstance(data, Mapping) else None
+        if isinstance(raw, Mapping):
+            return {str(k): int(v) for k, v in list(raw.items())[-31:]}
+    except (OSError, ValueError, TypeError) as exc:
+        print(
+            f"[aitown_sync] ignoring unreadable fleet state {path}: {redact_error_text(str(exc))}",
+            file=sys.stderr,
+        )
+    return {}
+
+
+def _should_apply_fleet_sync(
+    origin: str,
+    state_file: str | Path | None,
+    interval_sec: int,
+) -> tuple[bool, int]:
+    if interval_sec <= 0 or not state_file:
+        return True, 0
+    now_s = int(datetime.now(timezone.utc).timestamp())
+    by_origin = _load_fleet_sync_origins(Path(state_file))
+    last_s = int(by_origin.get(origin) or 0)
+    age_s = now_s - last_s
+    if last_s > 0 and 0 <= age_s < interval_sec:
+        return False, max(1, interval_sec - age_s)
+    return True, 0
+
+
+def _record_fleet_sync(origin: str, state_file: str | Path | None) -> None:
+    if not state_file:
+        return
+    path = Path(state_file)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    by_origin = _load_fleet_sync_origins(path)
+    by_origin[origin] = int(datetime.now(timezone.utc).timestamp())
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"byOrigin": by_origin}, indent=2, sort_keys=True) + "\n")
+    os.chmod(path, 0o600)
+
+
+def cmd_run_tick(
+    client: AitownAdminClient,
+    *,
+    dsn: str | None = None,
+    sim_ledger_path: str | None = None,
+    device_id: str | None = None,
+    limit: int = 20,
+    live_sms: bool = False,
+    gammu_bin: str = "gammu",
+    gammurc_dir: str = "secrets",
+    sender_fn: Any | None = None,
+    dry_run: bool = False,
+    fleet_state_file: str | Path | None = "var/aitown-fleet-sync-state.json",
+    fleet_sync_interval_sec: int = 3600,
+) -> dict[str, Any]:
+    status_res = cmd_status(client, dsn=dsn, sim_ledger_path=sim_ledger_path)
+    try:
+        recover_res = cmd_sms_recover(client)
+    except SyncBridgeError as exc:
+        if "(404)" in str(exc):
+            recover_res = {
+                "ok": True,
+                "skipped": "not_deployed_404",
+                "requeuedCount": 0,
+                "failedCount": 0,
+            }
+        else:
+            raise
+    pump_res = cmd_pump_sms(
+        client,
+        device_id=device_id,
+        limit=limit,
+        live=live_sms,
+        sim_ledger_path=sim_ledger_path,
+        gammu_bin=gammu_bin,
+        gammurc_dir=gammurc_dir,
+        sender_fn=sender_fn,
+    )
+    origin_key = str(getattr(client, "base_url", "default"))
+    do_apply = not dry_run
+    retry_after = 0
+    if do_apply:
+        do_apply, retry_after = _should_apply_fleet_sync(
+            origin_key, fleet_state_file, int(fleet_sync_interval_sec)
+        )
+    gps_res = cmd_sync_gps_fleet(client, apply=do_apply, allow_env_live=False)
+    if do_apply and gps_res.get("applied"):
+        _record_fleet_sync(origin_key, fleet_state_file)
+    elif not dry_run and not do_apply:
+        gps_res["throttled"] = True
+        gps_res["nextFullSyncInSec"] = retry_after
+    return {
+        "ok": True,
+        "tickAt": datetime.now(timezone.utc).isoformat(),
+        "status": status_res,
+        "smsRecover": recover_res,
+        "pumpSms": pump_res,
+        "syncGpsFleet": gps_res,
+    }
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Sync phone-farm real SIMs & Gmails with aitown.tv and bridge Gammu SMS."
@@ -1372,7 +1802,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--token-file",
         default=None,
-        help="Path to file containing ADMIN_TOKEN (default: ~/.aitown-admin-token or AITOWN_ADMIN_TOKEN env)",
+        help="Path to 0600 file containing ADMIN_TOKEN (default: ~/.aitown-admin-token or AITOWN_ADMIN_TOKEN env)",
     )
     parser.add_argument(
         "--if-configured",
@@ -1407,17 +1837,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_pump.add_argument(
         "--live",
         action="store_true",
-        help="Claim outbox and invoke SmsGateway/Gammu modem (omit for read-only dry-run)",
+        help="Claim outbox and invoke SmsGateway/Gammu modem (or set PF_AITOWN_SMS_LIVE=1)",
     )
+
+    p_rec = sub.add_parser("sms-recover", help="Requeue stale sending SMS claims in aitown.tv outbox")
+    p_rec.add_argument("--stale-after-ms", type=int, default=300_000)
+    p_rec.add_argument("--max-attempts", type=int, default=3)
 
     p_in = sub.add_parser(
         "push-inbound",
-        help="Forward inbound modem SMS via --payload-file, --stdin-json, or gammu-smsd env",
+        help="Forward inbound modem SMS via --payload-file, --stdin-json, or multi-part gammu-smsd env",
     )
-    p_in.add_argument("--payload-file", default=None, help="JSON file with fromPhone, toPhone, body, externalId")
+    p_in.add_argument("--payload-file", default=None, help="JSON file with fromPhone, toPhone, body, externalId, deviceId")
     p_in.add_argument("--stdin-json", action="store_true", help="Read inbound JSON payload from stdin")
     p_in.add_argument("--channel", dest="channel_number", type=int, default=None)
     p_in.add_argument("--external-id", default=None)
+    p_in.add_argument("--device-id", default=None, help="Modem slot / deviceId override (defaults to PHONE_ID)")
 
     p_pull_gps = sub.add_parser(
         "pull-gps-track",
@@ -1433,6 +1868,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_pull_gps.add_argument("--out-file", default=None)
     p_pull_gps.add_argument("--serial-env", default="PF_SERIAL_PHONE_1")
+    p_pull_gps.add_argument(
+        "--pace-sec",
+        type=float,
+        default=0.0,
+        help="Optional sleep seconds between replayed GPS fixes (default: 0)",
+    )
 
     p_push_gps = sub.add_parser(
         "push-gps-fixes",
@@ -1468,6 +1909,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_fleet.add_argument("--apply", action="store_true")
 
+    p_we = sub.add_parser(
+        "sync-world-events",
+        help="Pull character location visits and write idempotent JSONL / Postgres bridge receipts",
+    )
+    p_we.add_argument("--channels", required=True, help="Channel list/ranges, e.g. 1-10,110")
+    p_we.add_argument("--days", type=int, default=1)
+    p_we.add_argument("--out-jsonl", default=None)
+    p_we.add_argument("--dsn-file", default=None)
+    p_we.add_argument("--apply", action="store_true")
+
+    p_tick = sub.add_parser(
+        "run-tick",
+        help="Execute status + sms-recover + pump-sms + sync-gps-fleet --apply in one idempotent sweep",
+    )
+    p_tick.add_argument("--dsn-file", default=None)
+    p_tick.add_argument("--sim-ledger", default=None)
+    p_tick.add_argument("--device-id", default=None)
+    p_tick.add_argument("--limit", type=int, default=20)
+    p_tick.add_argument("--gammu-bin", default="gammu")
+    p_tick.add_argument("--gammurc-dir", default="secrets")
+    p_tick.add_argument("--live-sms", action="store_true")
+    p_tick.add_argument("--dry-run", action="store_true")
+    p_tick.add_argument(
+        "--fleet-state-file",
+        default=os.environ.get("PF_AITOWN_FLEET_STATE_FILE", "var/aitown-fleet-sync-state.json"),
+    )
+    p_tick.add_argument(
+        "--fleet-sync-interval-sec",
+        type=int,
+        default=int(os.environ.get("PF_AITOWN_FLEET_SYNC_INTERVAL_SEC", "3600")),
+    )
+
     return parser
 
 
@@ -1493,7 +1966,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         try:
             token = load_admin_token(args.token_file)
-        except SyncBridgeError:
+        except UnconfiguredTokenError:
             if getattr(args, "if_configured", False):
                 print(json.dumps({"ok": True, "skipped": "unconfigured"}))
                 return 0
@@ -1524,18 +1997,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 gammu_bin=args.gammu_bin,
                 gammurc_dir=args.gammurc_dir,
             )
+        elif args.command == "sms-recover":
+            out = cmd_sms_recover(
+                client,
+                stale_after_ms=args.stale_after_ms,
+                max_attempts=args.max_attempts,
+            )
         elif args.command == "push-inbound":
             if args.payload_file:
                 in_data = json.loads(Path(args.payload_file).read_text(encoding="utf-8"))
             elif args.stdin_json:
                 in_data = json.loads(sys.stdin.read())
             else:
-                in_data = {
-                    "fromPhone": os.environ.get("SMS_1_NUMBER", ""),
-                    "toPhone": os.environ.get("PF_INBOUND_TO_PHONE"),
-                    "body": os.environ.get("SMS_1_TEXT", ""),
-                    "externalId": os.environ.get("SMS_1_REFERENCE"),
-                }
+                in_data = extract_gammu_inbound_env()
+            resolved_dev_id = (
+                args.device_id
+                or in_data.get("deviceId")
+                or os.environ.get("PHONE_ID")
+                or os.environ.get("PF_MODEM_DEVICE_ID")
+            )
             out = cmd_push_inbound(
                 client,
                 from_phone=str(in_data.get("fromPhone") or in_data.get("from") or ""),
@@ -1543,6 +2023,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 channel_number=args.channel_number or in_data.get("channelNumber"),
                 body=str(in_data.get("body") or ""),
                 external_id=args.external_id or in_data.get("externalId"),
+                device_id=resolved_dev_id,
             )
         elif args.command == "pull-gps-track":
             out = cmd_pull_gps_track(
@@ -1552,6 +2033,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 fmt=args.fmt,
                 out_file=args.out_file,
                 serial_env=args.serial_env,
+                pace_sec=args.pace_sec,
             )
         elif args.command == "push-gps-fixes":
             out = cmd_push_gps_fixes(
@@ -1582,6 +2064,29 @@ def main(argv: Sequence[str] | None = None) -> int:
             out = cmd_sync_gps_fleet(
                 client,
                 apply=bool(args.apply),
+            )
+        elif args.command == "sync-world-events":
+            out = cmd_sync_world_events(
+                client,
+                channels_spec=args.channels,
+                days=args.days,
+                out_jsonl=args.out_jsonl,
+                dsn=load_dsn(args.dsn_file),
+                apply=bool(args.apply),
+            )
+        elif args.command == "run-tick":
+            out = cmd_run_tick(
+                client,
+                dsn=load_dsn(args.dsn_file),
+                sim_ledger_path=args.sim_ledger,
+                device_id=args.device_id,
+                limit=args.limit,
+                live_sms=bool(args.live_sms),
+                gammu_bin=args.gammu_bin,
+                gammurc_dir=args.gammurc_dir,
+                dry_run=bool(args.dry_run),
+                fleet_state_file=args.fleet_state_file,
+                fleet_sync_interval_sec=args.fleet_sync_interval_sec,
             )
         else:
             raise SyncBridgeError(f"Unknown command {args.command}")

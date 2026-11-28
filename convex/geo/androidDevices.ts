@@ -2,6 +2,7 @@ import { v } from 'convex/values';
 import { api } from '../_generated/api';
 import {
   action,
+  internalMutation,
   internalQuery,
   mutation,
   query,
@@ -646,11 +647,12 @@ export const androidDevicesHandlers = {
   },
 
   async exportAdminDeviceBundle(
-    db: DatabaseReader,
+    db: DatabaseReader | DatabaseWriter,
     args: {
       channelNumber?: number;
       hubSlug?: string;
       idx?: number;
+      actor?: string;
       nowMs?: number;
     },
   ) {
@@ -684,6 +686,23 @@ export const androidDevicesHandlers = {
       liveLat: liveFix.lat,
       liveLng: liveFix.lng,
     });
+
+    if (typeof (db as any).insert === 'function') {
+      await writeAudit(db as DatabaseWriter, {
+        action: 'devices.export_bundle',
+        actor: args.actor ?? 'admin',
+        hubSlug: resident.hubSlug,
+        idx: resident.idx,
+        channelNumber: merged.channelNumber as number,
+        characterName: resident.name as string,
+        details: {
+          deviceId: merged.deviceId,
+          includeSecrets: true,
+          egressMode: merged.egressMode,
+        },
+        nowMs,
+      });
+    }
 
     return {
       channelNumber: merged.channelNumber as number,
@@ -811,7 +830,7 @@ export const recordDeviceSessionHeartbeat = mutation({
   },
 });
 
-export const exportAdminDeviceBundle = query({
+export const exportAdminDeviceBundle = mutation({
   args: {
     token: v.string(),
     channelNumber: v.optional(v.number()),
@@ -820,7 +839,10 @@ export const exportAdminDeviceBundle = query({
   },
   handler: async (ctx, args) => {
     requireAdminToken(args.token);
-    return androidDevicesHandlers.exportAdminDeviceBundle(ctx.db, args);
+    return androidDevicesHandlers.exportAdminDeviceBundle(ctx.db, {
+      ...args,
+      actor: 'admin',
+    });
   },
 });
 
@@ -921,5 +943,28 @@ export const getCharacterDeviceLockInternal = internalQuery({
       stickyIpCidr: dev.stickyIpCidr,
       egressMode: dev.egressMode,
     };
+  },
+});
+
+export const recordDeviceSessionHeartbeatInternal = internalMutation({
+  args: {
+    channelNumber: v.optional(v.number()),
+    hubSlug: v.optional(v.string()),
+    idx: v.optional(v.number()),
+    deviceId: v.string(),
+    observedIp: v.string(),
+    observedAsn: v.optional(v.string()),
+    lat: v.number(),
+    lng: v.number(),
+    ipRegionState: v.optional(v.string()),
+    timezone: v.optional(v.string()),
+    powerState: v.optional(v.string()),
+    actor: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    return androidDevicesHandlers.recordDeviceSessionHeartbeat(ctx.db, {
+      ...args,
+      actor: args.actor ?? 'socks5-exit-probe',
+    });
   },
 });

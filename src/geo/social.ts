@@ -15,7 +15,16 @@ export function resolveSocialUrl(network: string, handle: string, url?: string):
   const explicit = (url ?? '').trim();
   if (explicit) return /^https?:\/\//i.test(explicit) ? explicit : `https://${explicit}`;
   const h = handle.trim().replace(/^@+/, '');
+  if (!h) return null;
+  if (network === 'AITown') {
+    const m = h.match(/(?:^|\.)ch0*(\d{1,4})$/i);
+    return m ? `https://aitown.tv/?ch=${Number(m[1])}` : 'https://aitown.tv/';
+  }
+  if (network === 'iCal') {
+    const cleanIcs = h.endsWith('.ics') ? h : `${h}.ics`;
+    return `https://aitown.tv/calendar/${cleanIcs}`;
+  }
   const base = BASES[network];
-  if (!base || !h) return null;
+  if (!base) return null;
   return `${base}${h}`;
 }

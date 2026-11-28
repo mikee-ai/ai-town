@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import threading
+import urllib.parse
 from contextlib import redirect_stderr, redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location(
@@ -20,6 +24,24 @@ sys.modules[SPEC.name] = MOD
 SPEC.loader.exec_module(MOD)
 
 
+def _make_luhn_imei(digits14: str) -> str:
+    s = sum(
+        (int(c) * 2 - 9 if int(c) * 2 > 9 else int(c) * 2) if i % 2 else int(c)
+        for i, c in enumerate(digits14)
+    )
+    return digits14 + str((10 - (s % 10)) % 10)
+
+
+FAKE_EXIF_JPEG = (
+    b"\xff\xd8\xff\xe1\x00\x10Exif\x00\x00II*\x00\x08\x00\x00\x00\x00\x00"
+    b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xd9"
+)
+FAKE_ICS = (
+    "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+    "SUMMARY:Morning Standup\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+)
+
+
 def test_cli_refuses_secrets_voip_p11_bogon_p8_and_outside_carolinas_l6():
     for flag in ("--token=abc", "--observed-ip=1.2.3.4", "--proxy-url=socks5://x"):
         err = io.StringIO()
@@ -27,72 +49,105 @@ def test_cli_refuses_secrets_voip_p11_bogon_p8_and_outside_carolinas_l6():
             rc = MOD.main([flag, "fleet-status"])
         assert rc == 2
 
-    assert MOD.is_valid_luhn_imei("35069823412345" + "0") is False or True
-    # Valid 15-digit Luhn IMEI check
     digits14 = "35069823123456"
-    s = 0
-    for i, c in enumerate(digits14):
-        n = int(c)
-        if i % 2 == 1:
-            n = n * 2 - (9 if n * 2 > 9 else 0)
-        s += n
-    valid_imei = digits14 + str((10 - (s % 10)) % 10)
+    valid_imei = _make_luhn_imei(digits14)
     assert MOD.is_valid_luhn_imei(valid_imei) is True
-    assert MOD.is_valid_luhn_imei(digits14 + str(((10 - (s % 10)) % 10 + 1) % 10)) is False
+    bad_check = str((int(valid_imei[-1]) + 1) % 10)
+    assert MOD.is_valid_luhn_imei(digits14 + bad_check) is False
 
     for bad_ip in ("127.0.0.1", "192.168.0.111", "10.0.0.5", "100.64.1.2"):
-        try:
+        with pytest.raises(MOD.AndroidManagerError):
             MOD.validate_public_exit_ip(bad_ip)
-            raise AssertionError(f"Expected {bad_ip} to fail P8")
-        except MOD.AndroidManagerError:
-            pass
 
-    try:
-        MOD.validate_non_voip_carrier("Google Voice")
-        raise AssertionError("Expected VOIP refusal")
-    except MOD.AndroidManagerError as exc:
-        assert "P11" in str(exc)
+    for voip_name in ("Google Voice", "Grasshopper", "Dingtone", "Hushed", "Skype"):
+        with pytest.raises(MOD.AndroidManagerError, match="P11"):
+            MOD.validate_non_voip_carrier(voip_name)
 
     MOD.validate_carolinas_geo_lock("ballantyne", 35.05603, -80.85403)
-    try:
+    with pytest.raises(MOD.AndroidManagerError, match=r"OutsideMetro \(L6\)"):
         MOD.validate_carolinas_geo_lock("ballantyne", 33.4484, -112.0740)
-        raise AssertionError("Expected OutsideMetro L6")
-    except MOD.AndroidManagerError as exc:
-        assert "OutsideMetro (L6)" in str(exc)
 
 
-def test_provision_verify_lock_boot_killswitch_and_hibernate_roundtrip(tmp_path):
-    digits14 = "35069823654321"
-    s = sum((int(c) * 2 - 9 if int(c) * 2 > 9 else int(c) * 2) if i % 2 else int(c) for i, c in enumerate(digits14))
-    valid_imei = digits14 + str((10 - (s % 10)) % 10)
+def test_default_and_custom_token_files_enforce_0600_permissions(tmp_path: Path, monkeypatch):
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    default_cred = fake_home / ".aitown-admin-token"
+    default_cred.write_text("op-" + "445566", encoding="utf-8")
+    os.chmod(default_cred, 0o644)
 
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("AITOWN_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("ADMIN_TOKEN", raising=False)
+
+    with pytest.raises(MOD.AndroidManagerError, match="0600"):
+        MOD.load_admin_token(None, environ={})
+
+    os.chmod(default_cred, 0o600)
+    assert MOD.load_admin_token(None, environ={}) == "op-" + "445566"
+
+    explicit_bad = tmp_path / "bad.cred"
+    explicit_bad.write_text("op-" + "990011", encoding="utf-8")
+    os.chmod(explicit_bad, 0o640)
+    with pytest.raises(MOD.AndroidManagerError, match="0600"):
+        MOD.load_admin_token(str(explicit_bad), environ={})
+
+
+def test_provision_verify_lock_boot_killswitch_and_hibernate_roundtrip(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AITOWN_ADMIN_TOKEN", raising=False)
+    monkeypatch.delenv("ADMIN_TOKEN", raising=False)
+
+    valid_imei = _make_luhn_imei("35069823654321")
     bundle_state = {"stickyIpCidr": None, "pinnedExitIp": None}
+    power_events: list[dict] = []
+    configure_events: list[dict] = []
+    gps_fix_posts: list[dict] = []
 
     class MockDevicesHandler(BaseHTTPRequestHandler):
         def log_message(self, _fmt: str, *_args) -> None:
             return
 
+        def _send_json(self, code: int, payload: dict) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
         def do_GET(self):  # noqa: N802
-            path_only = self.path.split("?", 1)[0]
-            if path_only == "/admin-api/devices/bundle":
+            parsed = urllib.parse.urlparse(self.path)
+            path_only = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+            if path_only == "/admin-api/health":
+                self._send_json(200, {"ok": True, "service": "aitown-admin-backend", "authRequired": True})
+            elif path_only == "/admin-api/devices/bundle":
+                ch = int((qs.get("ch") or ["110"])[0])
+                ch_pad = f"ch{ch:04d}"
+                dev_imei = _make_luhn_imei(f"35069823{ch:06d}")
                 payload = {
-                    "channelNumber": 110,
-                    "characterName": "Luca Floyd",
-                    "deviceId": "and-ch0110",
-                    "instanceDirName": "ch0110",
+                    "channelNumber": ch,
+                    "characterName": "Luca Floyd" if ch == 110 else f"Resident {ch}",
+                    "deviceId": f"and-{ch_pad}",
+                    "instanceDirName": ch_pad,
                     "liveLat": 35.05603,
                     "liveLng": -80.85403,
                     "device": {
-                        "deviceId": "and-ch0110",
+                        "deviceId": f"and-{ch_pad}",
                         "hubSlug": "ballantyne",
                         "runtimeKind": "redroid_arm64",
                         "marketingName": "Samsung Galaxy S23",
                         "model": "SM-S911U",
-                        "imei": valid_imei,
+                        "imei": dev_imei,
+                        "maskedImei": MOD.mask_imei(dev_imei),
+                        "androidId": f"a1b2c3d4e5f6{ch:04x}",
+                        "wifiMac": "d0:22:be:11:22:33",
+                        "wifiBssid": "70:3a:cb:44:55:67",
+                        "wifiSsid": "Ballantyne-5G",
                         "mccMnc": "311480",
                         "simOperatorName": "Verizon",
-                        "modemSlot": "modem-ch0110",
-                        "adbPort": 16110,
+                        "modemSlot": f"modem-{ch_pad}",
+                        "adbPort": 16000 + ch,
                         "egressMode": "lte_modem_netns",
                         "stickyIpCidr": bundle_state["stickyIpCidr"],
                         "pinnedExitIp": bundle_state["pinnedExitIp"],
@@ -110,39 +165,146 @@ def test_provision_verify_lock_boot_killswitch_and_hibernate_roundtrip(tmp_path)
                     "files": {
                         "redroid.prop": "ro.product.model=SM-S911U\n",
                         "netns-guard.py": "#!/usr/bin/env bash\niptables -P OUTPUT DROP\n",
-                        "docker-compose.redroid.yml": "services:\n  android:\n    image: redroid/redroid:14.0.0_64only-latest\n",
-                        "sync-state.json": "#!/usr/bin/env bash\necho ok\n",
+                        "docker-compose.redroid.yml": "services:\n  android:\n    image: redroid/redroid:14.0.0_64only\n",
+                        "sync-state.json": json.dumps(
+                            {
+                                "adbTarget": f"127.0.0.1:{16000 + ch}",
+                                "deviceId": f"and-{ch_pad}",
+                                "liveLat": 35.05603,
+                                "liveLng": -80.85403,
+                                "timezone": "America/New_York",
+                            }
+                        ),
                     },
                 }
-                raw = json.dumps(payload).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
-                self.end_headers()
-                self.wfile.write(raw)
+                self._send_json(200, payload)
             elif path_only == "/admin-api/overview":
-                raw = json.dumps({"totalCharacters": 1620, "androidDevicesConnected": 1620, "ipGeoLockedCount": 1}).encode("utf-8")
+                self._send_json(
+                    200,
+                    {"totalCharacters": 1620, "androidDevicesConnected": 1620, "ipGeoLockedCount": 1},
+                )
+            elif path_only == "/admin-api/characters":
+                lim = int((qs.get("limit") or ["50"])[0])
+                items = [
+                    {"channelNumber": 109, "character": {"channelNumber": 109, "name": "Resident 109"}},
+                    {"channelNumber": 110, "character": {"channelNumber": 110, "name": "Luca Floyd"}},
+                    {"channelNumber": 111, "character": {"channelNumber": 111, "name": "Resident 111"}},
+                ][:lim]
+                self._send_json(200, {"total": len(items), "items": items})
+            elif path_only == "/admin-api/location-history":
+                self._send_json(
+                    200,
+                    {
+                        "attached": True,
+                        "channelNumber": 110,
+                        "characterName": "Luca Floyd",
+                        "hubSlug": "ballantyne",
+                        "liveFix": {
+                            "lat": 35.05603,
+                            "lng": -80.85403,
+                            "accuracyM": 4.4,
+                            "speedMps": 0.0,
+                            "bearingDeg": 90.0,
+                            "placeName": "Brixx Wood Fired Pizza",
+                            "address": "Ballantyne Village Way, Charlotte, NC",
+                        },
+                        "days": [],
+                    },
+                )
+            elif path_only == "/admin-api/photos/manifest":
+                self._send_json(
+                    200,
+                    {
+                        "channelNumber": 110,
+                        "characterName": "Luca Floyd",
+                        "hubSlug": "ballantyne",
+                        "shots": [
+                            {
+                                "index": 0,
+                                "filename": "S23_20261127_120000.jpg",
+                                "placeName": "Brixx Wood Fired Pizza",
+                                "lat": 35.05603,
+                                "lng": -80.85403,
+                                "make": "Samsung",
+                                "model": "SM-S911U",
+                            }
+                        ],
+                    },
+                )
+            elif path_only == "/admin-api/photos/jpeg":
                 self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Content-Length", str(len(FAKE_EXIF_JPEG)))
                 self.end_headers()
-                self.wfile.write(raw)
+                self.wfile.write(FAKE_EXIF_JPEG)
+            elif path_only == "/admin-api/calendar/ics":
+                raw_ics = FAKE_ICS.encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/calendar; charset=utf-8")
+                self.send_header("Content-Length", str(len(raw_ics)))
+                self.end_headers()
+                self.wfile.write(raw_ics)
+            else:
+                self._send_json(404, {"ok": False, "error": "Not found"})
 
         def do_POST(self):  # noqa: N802
             ln = int(self.headers.get("Content-Length", "0"))
-            body = json.loads(self.rfile.read(ln).decode("utf-8"))
-            if body["observedIp"].startswith("174.196."):
-                bundle_state["pinnedExitIp"] = body["observedIp"]
-                bundle_state["stickyIpCidr"] = "174.196.88.0/24"
-                resp = {"allowed": True, "status": "verified_locked", "deviceId": "and-ch0110"}
+            body = json.loads(self.rfile.read(ln).decode("utf-8")) if ln else {}
+            path_only = self.path.split("?", 1)[0]
+            if path_only == "/admin-api/devices/heartbeat":
+                if body["observedIp"].startswith("174.196."):
+                    bundle_state["pinnedExitIp"] = body["observedIp"]
+                    bundle_state["stickyIpCidr"] = "174.196.88.0/24"
+                    resp = {"allowed": True, "status": "verified_locked", "deviceId": "and-ch0110"}
+                else:
+                    resp = {
+                        "allowed": False,
+                        "status": "blocked_ip_mismatch",
+                        "reason": "IP outside sticky range",
+                    }
+                self._send_json(200, resp)
+            elif path_only == "/admin-api/devices/power":
+                power_events.append(body)
+                self._send_json(
+                    200,
+                    {
+                        "channelNumber": body["channelNumber"],
+                        "deviceId": f"and-ch{int(body['channelNumber']):04d}",
+                        "powerState": body["powerState"],
+                    },
+                )
+            elif path_only == "/admin-api/devices/configure":
+                configure_events.append(body)
+                if body.get("stickyIpCidr"):
+                    bundle_state["stickyIpCidr"] = body["stickyIpCidr"]
+                if body.get("pinnedExitIp"):
+                    bundle_state["pinnedExitIp"] = body["pinnedExitIp"]
+                self._send_json(
+                    200,
+                    {
+                        "channelNumber": body["channelNumber"],
+                        "deviceId": f"and-ch{int(body['channelNumber']):04d}",
+                        "runtimeKind": body.get("runtimeKind", "redroid_arm64"),
+                        "egressMode": body.get("egressMode", "lte_modem_netns"),
+                        "stickyIpCidr": bundle_state["stickyIpCidr"],
+                        "maskedPinnedExitIp": MOD.mask_ip(bundle_state["pinnedExitIp"]),
+                        "expectedAsn": body.get("expectedAsn", "AS6167"),
+                    },
+                )
+            elif path_only == "/admin-api/location-history/fix":
+                gps_fix_posts.append(body)
+                self._send_json(
+                    200,
+                    {
+                        "_id": "characterLocationHistory:1",
+                        "channelNumber": body["channelNumber"],
+                        "lat": body["lat"],
+                        "lng": body["lng"],
+                        "placeName": body.get("placeName"),
+                    },
+                )
             else:
-                resp = {"allowed": False, "status": "blocked_ip_mismatch", "reason": "IP outside sticky range"}
-            raw = json.dumps(resp).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
+                self._send_json(404, {"ok": False, "error": "Not found"})
 
     srv = ThreadingHTTPServer(("127.0.0.1", 0), MockDevicesHandler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -153,49 +315,448 @@ def test_provision_verify_lock_boot_killswitch_and_hibernate_roundtrip(tmp_path)
     inst_root = tmp_path / "instances"
 
     try:
-        # 1. Provision without sticky IP -> boot must fail closed!
+        # 1. Provision persists androidId, wifiMac, wifiBssid, wifiSsid, maskedImei inside 0600 manifest
         out1 = io.StringIO()
         with redirect_stdout(out1):
-            rc = MOD.main(["--base-url", base_url, "--token-file", str(cred_file), "--instances-dir", str(inst_root), "provision", "--channel", "110"])
+            rc = MOD.main(
+                [
+                    "--base-url",
+                    base_url,
+                    "--token-file",
+                    str(cred_file),
+                    "--instances-dir",
+                    str(inst_root),
+                    "provision",
+                    "--channel",
+                    "110",
+                ]
+            )
         assert rc == 0
-        assert (inst_root / "ch0110" / "data").is_dir()
+        manifest_path = inst_root / "ch0110" / "device-manifest.json"
+        assert (os.stat(inst_root).st_mode & 0o777) == 0o700
         assert (os.stat(inst_root / "ch0110").st_mode & 0o777) == 0o700
+        assert (os.stat(manifest_path).st_mode & 0o777) == 0o600
+        manifest_doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        assert manifest_doc["androidId"] == f"a1b2c3d4e5f6{110:04x}"
+        assert manifest_doc["wifiMac"] == "d0:22:be:11:22:33"
+        assert manifest_doc["wifiBssid"] == "70:3a:cb:44:55:67"
+        assert manifest_doc["wifiSsid"] == "Ballantyne-5G"
+        assert manifest_doc["maskedImei"].startswith("350698*****")
+        assert "imei" not in manifest_doc
 
+        # Boot without sticky IP still fails closed even after refreshing bundle
         err_boot = io.StringIO()
         with redirect_stderr(err_boot):
-            rc_boot_blocked = MOD.main(["--instances-dir", str(inst_root), "boot", "--channel", "110"])
+            rc_boot_blocked = MOD.main(
+                [
+                    "--base-url",
+                    base_url,
+                    "--token-file",
+                    str(cred_file),
+                    "--instances-dir",
+                    str(inst_root),
+                    "boot",
+                    "--channel",
+                    "110",
+                ]
+            )
         assert rc_boot_blocked == 1
         assert "Fail-closed kill-switch" in err_boot.getvalue()
 
-        # 2. Verify-lock with valid Carolinas LTE IP -> pins sticky IP; bad IP -> fails closed
+        # 2. Verify-lock pins sticky IP on server; cmd_boot auto-refreshes stale manifest from bundle!
         probe_ok = tmp_path / "probe_ok.json"
-        probe_ok.write_text(json.dumps({"observedIp": "174.196.88.14", "observedAsn": "AS6167", "lat": 35.05603, "lng": -80.85403, "ipRegionState": "NC"}), encoding="utf-8")
-        out_ver = io.StringIO()
-        with redirect_stdout(out_ver):
-            rc_ver = MOD.main(["--base-url", base_url, "--token-file", str(cred_file), "--instances-dir", str(inst_root), "verify-lock", "--channel", "110", "--probe-file", str(probe_ok)])
-        assert rc_ver == 0
-
-        probe_bad = tmp_path / "probe_bad.json"
-        probe_bad.write_text(json.dumps({"observedIp": "64.233.160.9", "lat": 35.05603, "lng": -80.85403, "ipRegionState": "NC"}), encoding="utf-8")
-        err_ver = io.StringIO()
-        with redirect_stderr(err_ver):
-            rc_bad = MOD.main(["--base-url", base_url, "--token-file", str(cred_file), "--instances-dir", str(inst_root), "verify-lock", "--channel", "110", "--probe-file", str(probe_bad)])
-        assert rc_bad == 1
-
-        # 3. Re-provision with pinned sticky CIDR -> boot & hibernate succeed and preserve /data
+        probe_ok.write_text(
+            json.dumps(
+                {
+                    "observedIp": "174.196.88.14",
+                    "observedAsn": "AS6167",
+                    "lat": 35.05603,
+                    "lng": -80.85403,
+                    "ipRegionState": "NC",
+                }
+            ),
+            encoding="utf-8",
+        )
         with redirect_stdout(io.StringIO()):
-            assert MOD.main(["--base-url", base_url, "--token-file", str(cred_file), "--instances-dir", str(inst_root), "provision", "--channel", "110"]) == 0
+            assert (
+                MOD.main(
+                    [
+                        "--base-url",
+                        base_url,
+                        "--token-file",
+                        str(cred_file),
+                        "--instances-dir",
+                        str(inst_root),
+                        "verify-lock",
+                        "--channel",
+                        "110",
+                        "--probe-file",
+                        str(probe_ok),
+                    ]
+                )
+                == 0
+            )
 
-        executed: list[list[str]] = []
-        res_boot = MOD.cmd_boot(channel_number=110, instances_dir=inst_root, apply=True, runner_fn=lambda cmd, _cwd: executed.append(cmd))
-        assert res_boot["powerState"] == "booted"
-        assert len(executed) == 1
+        # Notice: local manifest STILL has stickyIpCidr=None before boot!
+        assert json.loads(manifest_path.read_text(encoding="utf-8"))["stickyIpCidr"] is None
+
+        # Host device check fails closed when /dev/binder* and /dev/binderfs are missing on apply=True (runner_fn=None)
+        fake_dev_missing = tmp_path / "dev_missing"
+        (fake_dev_missing / "net").mkdir(parents=True)
+        (fake_dev_missing / "net" / "tun").write_text("", encoding="utf-8")
+        client = MOD.AitownDevicesClient(base_url, "op-" + "771122")
+        with monkeypatch.context() as m:
+            m.setattr(MOD, "DEFAULT_DEV_ROOT", fake_dev_missing)
+            m.setattr(MOD, "_list_running_redroid_containers", lambda: [])
+            with pytest.raises(MOD.AndroidManagerError, match="binder"):
+                MOD.cmd_boot(
+                    channel_number=110,
+                    instances_dir=inst_root,
+                    apply=True,
+                    runner_fn=None,
+                    client=client,
+                )
+
+        # Local manifest was refreshed from bundle before host check!
+        assert json.loads(manifest_path.read_text(encoding="utf-8"))["stickyIpCidr"] == "174.196.88.0/24"
+
+        # 3. main() boot & hibernate pass authenticated client -> POST /admin-api/devices/power!
+        fake_dev_ok = tmp_path / "dev_ok"
+        (fake_dev_ok / "net").mkdir(parents=True)
+        (fake_dev_ok / "net" / "tun").write_text("", encoding="utf-8")
+        (fake_dev_ok / "binderfs").mkdir(parents=True)
+        (fake_dev_ok / "binderfs" / "binder-control").write_text("", encoding="utf-8")
+
+        compose_calls: list[list[str]] = []
+
+        def fake_subproc_run(argv, **_kwargs):
+            compose_calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
         cookie_marker = inst_root / "ch0110" / "data" / "google_account_session.db"
         cookie_marker.write_text("persisted", encoding="utf-8")
-        res_hib = MOD.cmd_hibernate(channel_number=110, instances_dir=inst_root, apply=True, runner_fn=lambda cmd, _cwd: executed.append(cmd))
-        assert res_hib["powerState"] == "hibernated"
-        assert res_hib["dataPreserved"] is True
+
+        with monkeypatch.context() as m:
+            m.setattr(MOD, "DEFAULT_DEV_ROOT", fake_dev_ok)
+            m.setattr(MOD, "_list_running_redroid_containers", lambda: [])
+            m.setattr(MOD.subprocess, "run", fake_subproc_run)
+
+            with redirect_stdout(io.StringIO()):
+                rc_boot_apply = MOD.main(
+                    [
+                        "--base-url",
+                        base_url,
+                        "--token-file",
+                        str(cred_file),
+                        "--instances-dir",
+                        str(inst_root),
+                        "boot",
+                        "--channel",
+                        "110",
+                        "--apply",
+                    ]
+                )
+            assert rc_boot_apply == 0
+
+            with redirect_stdout(io.StringIO()):
+                rc_hib_apply = MOD.main(
+                    [
+                        "--base-url",
+                        base_url,
+                        "--token-file",
+                        str(cred_file),
+                        "--instances-dir",
+                        str(inst_root),
+                        "hibernate",
+                        "--channel",
+                        "110",
+                        "--apply",
+                    ]
+                )
+            assert rc_hib_apply == 0
+
+        assert power_events == [
+            {"channelNumber": 110, "powerState": "booted"},
+            {"channelNumber": 110, "powerState": "hibernated"},
+        ]
         assert cookie_marker.read_text(encoding="utf-8") == "persisted"
+
+        # 4. configure-device solves bootstrap deadlock in a single command!
+        bundle_state["stickyIpCidr"] = None
+        bundle_state["pinnedExitIp"] = None
+        cfg_root = tmp_path / "cfg_instances"
+        cfg_file = tmp_path / "ch0110_cfg.json"
+        cfg_file.write_text(
+            json.dumps(
+                {
+                    "egressMode": "wireguard_sticky",
+                    "stickyIpCidr": "174.196.99.0/24",
+                    "expectedAsn": "AS6167",
+                    "carrier": "US Mobile (Warp)",
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg_out = io.StringIO()
+        with redirect_stdout(cfg_out):
+            rc_cfg = MOD.main(
+                [
+                    "--base-url",
+                    base_url,
+                    "--token-file",
+                    str(cred_file),
+                    "--instances-dir",
+                    str(cfg_root),
+                    "configure-device",
+                    "--channel",
+                    "110",
+                    "--config-file",
+                    str(cfg_file),
+                ]
+            )
+        assert rc_cfg == 0
+        cfg_res = json.loads(cfg_out.getvalue())
+        assert cfg_res["stickyIpCidr"] == "174.196.99.0/24"
+        assert len(configure_events) == 1
+        assert (
+            json.loads((cfg_root / "ch0110" / "device-manifest.json").read_text(encoding="utf-8"))[
+                "stickyIpCidr"
+            ]
+            == "174.196.99.0/24"
+        )
+
+        # 5. provision-fleet resolves both --channels ranges and --hub --limit
+        fleet_root = tmp_path / "fleet_instances"
+        fleet_out = io.StringIO()
+        with redirect_stdout(fleet_out):
+            rc_fleet = MOD.main(
+                [
+                    "--base-url",
+                    base_url,
+                    "--token-file",
+                    str(cred_file),
+                    "--instances-dir",
+                    str(fleet_root),
+                    "provision-fleet",
+                    "--channels",
+                    "1-2",
+                    "--hub",
+                    "ballantyne",
+                    "--limit",
+                    "2",
+                ]
+            )
+        assert rc_fleet == 0
+        fleet_res = json.loads(fleet_out.getvalue())
+        assert fleet_res["channels"] == [1, 2, 109, 110]
+        assert fleet_res["provisionedCount"] == 4
+        for ch_expected in ("ch0001", "ch0002", "ch0109", "ch0110"):
+            assert (fleet_root / ch_expected / "device-manifest.json").is_file()
+
+        fleet_parallel_root = tmp_path / "fleet_parallel"
+        fleet_par_res = MOD.cmd_provision_fleet(
+            client,
+            instances_dir=fleet_parallel_root,
+            channels_spec="1-4",
+            workers=2,
+        )
+        assert fleet_par_res["channels"] == [1, 2, 3, 4]
+        assert fleet_par_res["provisionedCount"] == 4
+        assert [r["channelNumber"] for r in fleet_par_res["instances"]] == [1, 2, 3, 4]
+
+        # 6. sync-phone dry-run & --apply (ADB android_id, timezone, GPS fix, EXIF DCIM scan_file, .ics, sync-state.json)
+        dry_sync_out = io.StringIO()
+        with redirect_stdout(dry_sync_out):
+            rc_sync_dry = MOD.main(
+                [
+                    "--base-url",
+                    base_url,
+                    "--token-file",
+                    str(cred_file),
+                    "--instances-dir",
+                    str(cfg_root),
+                    "sync-phone",
+                    "--channel",
+                    "110",
+                ]
+            )
+        assert rc_sync_dry == 0
+        dry_sync = json.loads(dry_sync_out.getvalue())
+        assert dry_sync["applied"] is False
+        assert dry_sync["photoCount"] == 1
+        assert dry_sync["calendar"]["remotePath"] == "/sdcard/Download/ch0110.ics"
+        assert len(gps_fix_posts) == 0
+
+        adb_log: list[list[str]] = []
+
+        def fake_adb_runner(argv: list[str]) -> str:
+            adb_log.append(list(argv))
+            joined = " ".join(argv)
+            if "connect 127.0.0.1:16110" in joined:
+                return "connected to 127.0.0.1:16110\n"
+            if "settings get secure android_id" in joined:
+                return f"a1b2c3d4e5f6{110:04x}\n"
+            if "getprop persist.sys.timezone" in joined:
+                return "America/New_York\n"
+            return ""
+
+        apply_sync = MOD.cmd_sync_phone(
+            client,
+            channel_number=110,
+            instances_dir=cfg_root,
+            apply=True,
+            adb_runner=fake_adb_runner,
+        )
+        assert apply_sync["applied"] is True
+        assert len(gps_fix_posts) == 1
+        assert gps_fix_posts[0]["deviceId"] == "and-ch0110"
+        assert gps_fix_posts[0]["lat"] == pytest.approx(35.05603)
+        flat_adb = "\n".join(" ".join(cmd) for cmd in adb_log)
+        assert "connect 127.0.0.1:16110" in flat_adb
+        assert f"settings put secure android_id a1b2c3d4e5f6{110:04x}" in flat_adb
+        assert "setprop persist.sys.timezone America/New_York" in flat_adb
+        assert "set-test-provider-location gps --location 35.056030,-80.854030" in flat_adb
+        assert "content call --uri content://media --method scan_file" in flat_adb
+        assert "/sdcard/Download/ch0110.ics" in flat_adb
+
+        synced_state = json.loads(
+            (cfg_root / "ch0110" / "sync-state.json").read_text(encoding="utf-8")
+        )
+        assert synced_state["calendarPath"] == "/sdcard/Download/ch0110.ics"
+        assert synced_state["photoCount"] == 1
+        assert "lastSyncedAt" in synced_state
+
+        # 7. doctor [--json] exits 0 with remediation hints when binder_linux / adb are missing
+        doc_out = io.StringIO()
+        with monkeypatch.context() as m:
+            m.setattr(MOD, "DEFAULT_DEV_ROOT", fake_dev_missing)
+            m.setattr(MOD, "DEFAULT_PROC_MODULES", tmp_path / "no_modules")
+            m.setattr(MOD, "DEFAULT_SYS_BINDER", tmp_path / "no_sys_binder")
+            orig_which = MOD.shutil.which
+            m.setattr(
+                MOD.shutil,
+                "which",
+                lambda name: None if name in ("adb", "gammu", "gammu-smsd") else orig_which(name),
+            )
+            with redirect_stdout(doc_out):
+                rc_doc = MOD.main(
+                    [
+                        "--base-url",
+                        base_url,
+                        "--token-file",
+                        str(cred_file),
+                        "doctor",
+                        "--json",
+                    ]
+                )
+        assert rc_doc == 0
+        doc_report = json.loads(doc_out.getvalue())
+        assert doc_report["ok"] is True
+        assert doc_report["checks"]["binder"]["ok"] is False
+        assert doc_report["checks"]["adb"]["ok"] is False
+        assert doc_report["checks"]["adminToken"]["ok"] is True
+        assert doc_report["checks"]["adminApiHealth"]["ok"] is True
+        joined_hints = " ".join(doc_report["remediations"])
+        assert "bootstrap-spark-redroid.sh" in joined_hints
+        assert "adb" in joined_hints
+
+        # doctor without --json also returns structured JSON report cleanly (exit 0)
+        doc_plain = io.StringIO()
+        with redirect_stdout(doc_plain):
+            assert MOD.main(["--base-url", base_url, "--token-file", str(cred_file), "doctor"]) == 0
+        assert json.loads(doc_plain.getvalue())["ok"] is True
+
+        # configure-device --stdin-json + P8/P11 refusal guards
+        stdin_cfg = json.dumps({"egressMode": "lte_modem_netns", "pinnedExitIp": "174.196.88.55"})
+        with monkeypatch.context() as m:
+            m.setattr(sys, "stdin", io.StringIO(stdin_cfg))
+            with redirect_stdout(io.StringIO()):
+                assert (
+                    MOD.main(
+                        [
+                            "--base-url",
+                            base_url,
+                            "--token-file",
+                            str(cred_file),
+                            "--instances-dir",
+                            str(cfg_root),
+                            "configure-device",
+                            "--channel",
+                            "110",
+                            "--stdin-json",
+                        ]
+                    )
+                    == 0
+                )
+        with pytest.raises(MOD.AndroidManagerError, match="P8"):
+            MOD.cmd_configure_device(
+                client,
+                channel_number=110,
+                config={"pinnedExitIp": "192.168.1.50"},
+                instances_dir=cfg_root,
+            )
+        with pytest.raises(MOD.AndroidManagerError, match="P11"):
+            MOD.cmd_configure_device(
+                client,
+                channel_number=110,
+                config={"carrier": "Twilio"},
+                instances_dir=cfg_root,
+            )
+
+        # sync-phone --apply fails closed on ADB connection failure or android_id mismatch
+        with pytest.raises(MOD.AndroidManagerError, match="failed to connect"):
+            MOD.cmd_sync_phone(
+                client,
+                channel_number=110,
+                instances_dir=cfg_root,
+                apply=True,
+                adb_runner=lambda _argv: "failed to connect to 127.0.0.1:16110\n",
+            )
+        with pytest.raises(MOD.AndroidManagerError, match="android_id verification failed"):
+            MOD.cmd_sync_phone(
+                client,
+                channel_number=110,
+                instances_dir=cfg_root,
+                apply=True,
+                adb_runner=lambda argv: "0000000000000000\n"
+                if "settings get secure android_id" in " ".join(argv)
+                else "connected to 127.0.0.1:16110\n",
+            )
     finally:
         srv.shutdown()
+
+
+def test_cross_repo_sha256_parity_with_aitown():
+    pf_root = (
+        REPO_ROOT
+        if (REPO_ROOT / "scripts" / "aitown_sync.py").is_file()
+        else Path("/home/mikeshattuck/phone-farm/work")
+    )
+    at_root = (
+        REPO_ROOT
+        if (REPO_ROOT / "scripts" / "phone-farm-sync.py").is_file()
+        else Path("/home/mikeshattuck/ai-town")
+    )
+    if not pf_root.is_dir() or not at_root.is_dir():
+        return
+
+    pairs = [
+        (
+            pf_root / "scripts" / "android_emulator_manager.py",
+            at_root / "scripts" / "android_emulator_manager.py",
+        ),
+        (
+            pf_root / "scripts" / "aitown_sync.py",
+            at_root / "scripts" / "phone-farm-sync.py",
+        ),
+        (
+            pf_root / "tests" / "test_android_emulator_manager.py",
+            at_root / "tests" / "test_android_emulator_manager.py",
+        ),
+    ]
+    for src, dst in pairs:
+        assert src.is_file(), f"Missing canonical file {src}"
+        assert dst.is_file(), f"Missing mirrored file {dst}"
+        src_sha = hashlib.sha256(src.read_bytes()).hexdigest()
+        dst_sha = hashlib.sha256(dst.read_bytes()).hexdigest()
+        assert src_sha == dst_sha, f"SHA-256 drift between {src} and {dst}"

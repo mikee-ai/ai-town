@@ -1,12 +1,13 @@
 import { v } from 'convex/values';
 import { query } from '../_generated/server';
-import { dayOf, minuteOfDay } from './geometry';
+import { dayOf, formatTownTime, minuteOfDay } from './geometry';
+import { easternMinute } from './sim';
 
 /**
- * CS4 — "What's happening today": the viewer-facing mission ledger.
+ * CS4 - "What's happening today": the viewer-facing mission ledger.
  *
  * One read-only query that assembles the hub's live schedule card from rows that
- * already exist — no new tables, no LLM, nothing invented:
+ * already exist - no new tables, no LLM, nothing invented:
  *   - World Director storyline beats (geoStorylines.beats, fired as real
  *     `townEvents` rows with kind 'storyline'),
  *   - live attendance per beat venue (residentState.lastPlaceName),
@@ -107,7 +108,7 @@ export const today = query({
           status: beat.status,
           isLive,
           dueSimMinute: beat.simMinuteDue,
-          dueTime: `${formatTime(minuteOfDay(beat.simMinuteDue))}`,
+          dueTime: `${formatTownTime(minuteOfDay(beat.simMinuteDue))}`,
           day: Math.min(Math.max(day, 1), totalDays),
           totalDays,
           attendance: isLive && venue ? atVenue.get(venue) ?? 0 : 0,
@@ -144,17 +145,9 @@ export const today = query({
     return {
       hubSlug: args.hubSlug,
       hubName: hub.name,
-      simDay: dayOf(minuteOfDay(now / 60_000)),
+      simDay: dayOf(easternMinute(now)),
       beats,
       polls: pollRows,
     };
   },
 });
-
-function formatTime(minute: number): string {
-  const h24 = Math.floor(minute / 60);
-  const m = minute % 60;
-  const ampm = h24 >= 12 ? 'PM' : 'AM';
-  const h = h24 % 12 === 0 ? 12 : h24 % 12;
-  return `${h}:${String(m).padStart(2, '0')} ${ampm}`;
-}

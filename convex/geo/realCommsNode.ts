@@ -7,8 +7,15 @@ import { v } from 'convex/values';
 import { internal } from '../_generated/api';
 import { action, internalAction, type ActionCtx } from '../_generated/server';
 import { requireAdminToken } from './admin';
-import { parseSocks5Endpoint } from './androidDevicesLogic';
-import { normalizeGmailAddress } from './identityVault';
+import {
+  evaluateDeviceSessionGuard,
+  isDatacenterAsn,
+  isPublicAssignableIpv4,
+  maskIpAddress,
+  parseSocks5Endpoint,
+  type Socks5Endpoint,
+} from './androidDevicesLogic';
+import { generateTotpCode, normalizeGmailAddress } from './identityVault';
 import { chat, llmConfigured, parseJsonBlock } from './llm';
 
 const DEFAULT_SMTP_HOST = 'smtp.gmail.com';
@@ -16,6 +23,27 @@ const DEFAULT_SMTP_PORT = 465;
 const DEFAULT_IMAP_HOST = 'imap.gmail.com';
 const DEFAULT_IMAP_PORT = 993;
 const SOCKET_TIMEOUT_MS = 20_000;
+const SOCKS5_PROBE_CACHE_TTL_MS = 5 * 60 * 1000;
+
+let testTlsCaCertPem: string | undefined;
+
+export function setTestTlsCaCertForTests(caPem?: string): void {
+  testTlsCaCertPem = caPem;
+}
+
+interface CachedSocks5ExitProbe {
+  verifiedAt: number;
+  ip: string;
+  observedAsn?: string;
+  ipRegionState?: string;
+  timezone?: string;
+}
+
+const socks5ExitProbeCache = new Map<string, CachedSocks5ExitProbe>();
+
+export function clearSocks5ExitProbeCacheForTests(): void {
+  socks5ExitProbeCache.clear();
+}
 
 function buildXoauth2Payload(email: string, accessToken: string): string {
   return Buffer.from(`user=${email}\x01auth=Bearer ${accessToken}\x01\x01`, 'utf8').toString(
@@ -23,17 +51,20 @@ function buildXoauth2Payload(email: string, accessToken: string): string {
   );
 }
 
-async function resolveGmailAuth(gmail: {
-  email: string;
-  appPassword?: string;
-  password?: string;
-  oauthRefreshToken?: string;
-}): Promise<{ kind: 'plain'; secret: string } | { kind: 'xoauth2'; accessToken: string }> {
+async function resolveGmailAuth(
+  gmail: {
+    email: string;
+    appPassword?: string;
+    password?: string;
+    oauthRefreshToken?: string;
+  },
+  proxyEndpoint?: string,
+): Promise<{ kind: 'plain'; secret: string } | { kind: 'xoauth2'; accessToken: string }> {
   if (gmail.appPassword) {
     return { kind: 'plain', secret: gmail.appPassword };
   }
   if (gmail.oauthRefreshToken) {
-    const accessToken = await exchangeOauthRefreshToken(gmail.oauthRefreshToken);
+    const accessToken = await exchangeOauthRefreshToken(gmail.oauthRefreshToken, proxyEndpoint);
     return { kind: 'xoauth2', accessToken };
   }
   if (gmail.password) {
@@ -44,7 +75,16 @@ async function resolveGmailAuth(gmail: {
   );
 }
 
-async function exchangeOauthRefreshToken(refreshToken: string): Promise<string> {
+async function exchangeOauthRefreshToken(
+  refreshToken: string,
+  proxyEndpoint?: string,
+): Promise<string> {
+  const cleanProxy = proxyEndpoint?.trim() || undefined;
+  if (!cleanProxy && process.env.ALLOW_UNVERIFIED_GMAIL_EGRESS !== '1') {
+    throw new Error(
+      'Refusing unproxied OAuth token refresh (P8): configure a socks5://host:port proxyEndpoint so OAuth traffic uses the resident tunnel.',
+    );
+  }
   const clientId = process.env.GOOGLE_CLIENT_ID;
   const clientSecret = process.env.GOOGLE_CLIENT_SECRET;
   if (!clientId || !clientSecret) {
@@ -52,16 +92,95 @@ async function exchangeOauthRefreshToken(refreshToken: string): Promise<string> 
       'OAuth refresh token is stored, but GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET are not set; configure a 16-char Gmail App Password or OAuth client credentials.',
     );
   }
-  const body = new URLSearchParams({
+  const formBody = new URLSearchParams({
     client_id: clientId,
     client_secret: clientSecret,
     refresh_token: refreshToken,
     grant_type: 'refresh_token',
-  });
+  }).toString();
+
+  if (cleanProxy) {
+    const socks = parseSocks5Endpoint(cleanProxy);
+    if (!socks) {
+      throw new Error(
+        'Refusing direct OAuth TLS egress (P8): proxyEndpoint must be a valid socks5://host:port URL',
+      );
+    }
+    const oauthHost = process.env.GOOGLE_OAUTH_HOST || 'oauth2.googleapis.com';
+    const oauthPort = Number(process.env.GOOGLE_OAUTH_PORT || 443);
+    const rawTcp = await openSocks5Tunnel(socks, oauthHost, oauthPort);
+    const tlsSock = await new Promise<tls.TLSSocket>((resolve, reject) => {
+      const s: tls.TLSSocket = tls.connect(
+        {
+          socket: rawTcp,
+          servername: oauthHost,
+          minVersion: 'TLSv1.2',
+          ...(testTlsCaCertPem ? { ca: testTlsCaCertPem } : {}),
+        },
+        () => resolve(s),
+      );
+      s.once('error', reject);
+      s.setTimeout(SOCKET_TIMEOUT_MS, () => {
+        s.destroy(new Error('OAuth over SOCKS5 TLS timeout'));
+      });
+    });
+
+    const rawHttp = await new Promise<string>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      tlsSock.on('data', (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > 65_536) {
+          tlsSock.destroy(new Error('OAuth response exceeded 64 KiB cap'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      tlsSock.once('error', reject);
+      tlsSock.once('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      tlsSock.once('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+      const reqPayload = [
+        'POST /token HTTP/1.1',
+        `Host: ${oauthHost}`,
+        'Content-Type: application/x-www-form-urlencoded',
+        `Content-Length: ${Buffer.byteLength(formBody, 'utf8')}`,
+        'Accept: application/json',
+        'Connection: close',
+        '',
+        formBody,
+      ].join('\r\n');
+      tlsSock.write(reqPayload, 'utf8', (err) => {
+        if (err) reject(err);
+      });
+    }).finally(() => {
+      tlsSock.destroy();
+    });
+
+    const sepIdx = rawHttp.indexOf('\r\n\r\n');
+    if (sepIdx === -1) {
+      throw new Error('Malformed HTTP response from Google OAuth over SOCKS5');
+    }
+    const head = rawHttp.slice(0, sepIdx);
+    let respBody = rawHttp.slice(sepIdx + 4);
+    const statusMatch = head.match(/^HTTP\/1\.[01]\s+(\d{3})/i);
+    const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
+    if (statusCode !== 200) {
+      throw new Error(`Google OAuth token refresh failed (${statusCode || 'unknown'})`);
+    }
+    if (/^Transfer-Encoding:\s*chunked/im.test(head)) {
+      respBody = decodeChunkedHttpBody(respBody);
+    }
+    const parsed = JSON.parse(respBody.trim()) as { access_token?: string };
+    if (!parsed.access_token) {
+      throw new Error('Google OAuth token response missing access_token');
+    }
+    return parsed.access_token;
+  }
+
   const res = await fetch('https://oauth2.googleapis.com/token', {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: body.toString(),
+    body: formBody,
     signal: AbortSignal.timeout(15_000),
   });
   if (!res.ok) {
@@ -146,6 +265,7 @@ class TlsLineSession {
             socket: rawTcp,
             servername: host,
             minVersion: 'TLSv1.2',
+            ...(testTlsCaCertPem ? { ca: testTlsCaCertPem } : {}),
           },
           () => resolve(s),
         );
@@ -157,6 +277,12 @@ class TlsLineSession {
       return new TlsLineSession(socket);
     }
 
+    if (process.env.ALLOW_UNVERIFIED_GMAIL_EGRESS !== '1') {
+      throw new Error(
+        `Refusing unproxied TLS connection to ${host}:${port} (P8): configure a socks5://host:port proxyEndpoint`,
+      );
+    }
+
     const socket = await new Promise<tls.TLSSocket>((resolve, reject) => {
       const s: tls.TLSSocket = tls.connect(
         {
@@ -164,6 +290,7 @@ class TlsLineSession {
           port,
           servername: host,
           minVersion: 'TLSv1.2',
+          ...(testTlsCaCertPem ? { ca: testTlsCaCertPem } : {}),
         },
         () => resolve(s),
       );
@@ -245,9 +372,17 @@ class TlsLineSession {
 function readExactBytes(sock: net.Socket, count: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     let acc = Buffer.alloc(0);
+    let settled = false;
+    const cleanup = () => {
+      sock.off('data', onData);
+      sock.off('error', onErr);
+      sock.off('close', onClose);
+      sock.pause();
+    };
     const onData = (chunk: Buffer) => {
       acc = Buffer.concat([acc, chunk]);
       if (acc.length >= count) {
+        settled = true;
         cleanup();
         const needed = acc.subarray(0, count);
         const extra = acc.subarray(count);
@@ -256,21 +391,35 @@ function readExactBytes(sock: net.Socket, count: number): Promise<Buffer> {
       }
     };
     const onErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(err);
     };
     const onClose = () => {
+      if (settled) return;
+      settled = true;
       cleanup();
       reject(new Error('SOCKS5 socket closed during handshake'));
     };
-    const cleanup = () => {
-      sock.off('data', onData);
-      sock.off('error', onErr);
-      sock.off('close', onClose);
-    };
+    if (sock.readableLength > 0) {
+      const buffered = sock.read() as Buffer | null;
+      if (buffered) {
+        acc = Buffer.concat([acc, buffered]);
+        if (acc.length >= count) {
+          settled = true;
+          const needed = acc.subarray(0, count);
+          const extra = acc.subarray(count);
+          if (extra.length > 0) sock.unshift(extra);
+          resolve(needed);
+          return;
+        }
+      }
+    }
     sock.on('data', onData);
     sock.once('error', onErr);
     sock.once('close', onClose);
+    sock.resume();
   });
 }
 
@@ -356,9 +505,136 @@ async function openSocks5Tunnel(
   }
 }
 
-function assertCharacterSessionUnlocked(context: any): string | undefined {
+function decodeChunkedHttpBody(rawBody: string): string {
+  let idx = 0;
+  let out = '';
+  while (idx < rawBody.length) {
+    const lineEnd = rawBody.indexOf('\r\n', idx);
+    if (lineEnd === -1) break;
+    const sizeHex = rawBody.slice(idx, lineEnd).split(';')[0]?.trim() ?? '';
+    const chunkLen = parseInt(sizeHex, 16);
+    if (!Number.isFinite(chunkLen) || chunkLen <= 0) break;
+    const start = lineEnd + 2;
+    out += rawBody.slice(start, start + chunkLen);
+    idx = start + chunkLen + 2;
+  }
+  return out;
+}
+
+function normalizeIpinfoRegionState(rawRegion?: string): string | undefined {
+  if (!rawRegion || !rawRegion.trim()) return undefined;
+  const clean = rawRegion.trim();
+  const upper = clean.toUpperCase();
+  if (upper === 'NORTH CAROLINA' || upper === 'NC') return 'NC';
+  if (upper === 'SOUTH CAROLINA' || upper === 'SC') return 'SC';
+  return clean;
+}
+
+export async function probeSocks5ExitIdentity(socks: Socks5Endpoint): Promise<{
+  ip: string;
+  org?: string;
+  region?: string;
+  ipRegionState?: string;
+  observedAsn?: string;
+  timezone?: string;
+}> {
+  const rawTcp = await openSocks5Tunnel(socks, 'ipinfo.io', 443);
+  const tlsSock = await new Promise<tls.TLSSocket>((resolve, reject) => {
+    const s: tls.TLSSocket = tls.connect(
+      {
+        socket: rawTcp,
+        servername: 'ipinfo.io',
+        minVersion: 'TLSv1.2',
+        ...(testTlsCaCertPem ? { ca: testTlsCaCertPem } : {}),
+      },
+      () => resolve(s),
+    );
+    s.once('error', reject);
+    s.setTimeout(SOCKET_TIMEOUT_MS, () => {
+      s.destroy(new Error('SOCKS5 ipinfo TLS probe timeout'));
+    });
+  });
+
+  const rawHttp = await new Promise<string>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    tlsSock.on('data', (chunk: Buffer) => {
+      total += chunk.length;
+      if (total > 65_536) {
+        tlsSock.destroy(new Error('ipinfo response exceeded 64 KiB cap'));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    tlsSock.once('error', reject);
+    tlsSock.once('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    tlsSock.once('close', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    tlsSock.write(
+      'GET /json HTTP/1.1\r\nHost: ipinfo.io\r\nUser-Agent: aitown-netguard/1.0\r\nAccept: application/json\r\nConnection: close\r\n\r\n',
+      'utf8',
+      (err) => {
+        if (err) reject(err);
+      },
+    );
+  }).finally(() => {
+    tlsSock.destroy();
+  });
+
+  const sepIdx = rawHttp.indexOf('\r\n\r\n');
+  if (sepIdx === -1) {
+    throw new Error('Malformed HTTP response from ipinfo.io over SOCKS5');
+  }
+  const head = rawHttp.slice(0, sepIdx);
+  let body = rawHttp.slice(sepIdx + 4);
+  const statusMatch = head.match(/^HTTP\/1\.[01]\s+(\d{3})/i);
+  if (!statusMatch || Number(statusMatch[1]) !== 200) {
+    throw new Error(`SOCKS5 exit probe HTTP error (${statusMatch?.[1] ?? 'unknown'})`);
+  }
+  if (/^Transfer-Encoding:\s*chunked/im.test(head)) {
+    body = decodeChunkedHttpBody(body);
+  }
+
+  let parsed: { ip?: string; org?: string; region?: string; timezone?: string };
+  try {
+    parsed = JSON.parse(body.trim());
+  } catch {
+    throw new Error('Failed to parse JSON payload from ipinfo.io over SOCKS5');
+  }
+
+  const ip = String(parsed.ip ?? '').trim();
+  if (!ip) {
+    throw new Error('ipinfo.io SOCKS5 probe returned empty ip');
+  }
+  const org = typeof parsed.org === 'string' && parsed.org.trim() ? parsed.org.trim() : undefined;
+  const asnMatch = org?.match(/^(AS\d+)\b/i);
+  const observedAsn = asnMatch ? asnMatch[1].toUpperCase() : undefined;
+  const region =
+    typeof parsed.region === 'string' && parsed.region.trim() ? parsed.region.trim() : undefined;
+  const ipRegionState = normalizeIpinfoRegionState(region);
+  const timezone =
+    typeof parsed.timezone === 'string' && parsed.timezone.trim()
+      ? parsed.timezone.trim()
+      : undefined;
+
+  return {
+    ip,
+    org,
+    region,
+    ipRegionState,
+    observedAsn,
+    timezone,
+  };
+}
+
+export function assertCharacterSessionUnlocked(context: any): string | undefined {
   const dev = context?.device;
-  const proxyUrl = dev?.proxyEndpoint || context?.gmail?.proxyEndpoint || undefined;
+  const rawProxy = dev?.proxyEndpoint || context?.gmail?.proxyEndpoint || undefined;
+  const proxyUrl = typeof rawProxy === 'string' && rawProxy.trim() ? rawProxy.trim() : undefined;
+  if (proxyUrl && !parseSocks5Endpoint(proxyUrl)) {
+    throw new Error(
+      'Refusing direct TLS egress (P8): proxyEndpoint must be a valid socks5://host:port URL',
+    );
+  }
   if (dev) {
     if (context?.gmail?.deviceId && context.gmail.deviceId !== dev.deviceId) {
       throw new Error(
@@ -370,22 +646,124 @@ function assertCharacterSessionUnlocked(context: any): string | undefined {
         `Sticky IP / Geo-Fence guard blocked Gmail session for ${context.resident.name} (${dev.lockComplianceStatus}: ${dev.lastLockReason ?? 'lock violation'})`,
       );
     }
-    if (
-      !proxyUrl &&
-      dev.lockComplianceStatus !== 'verified_locked' &&
-      process.env.ALLOW_UNVERIFIED_GMAIL_EGRESS !== '1'
-    ) {
-      throw new Error(
-        `Fail-closed sticky-IP lock: configure a Carolinas socks5:// tunnel or verify ${dev.deviceId} sticky egress before server-side Gmail access`,
-      );
-    }
-    if (proxyUrl && context?.gmail?.oauthRefreshToken && !context?.gmail?.appPassword) {
-      throw new Error(
-        'Refusing direct OAuth token fetch while sticky SOCKS5 tunnel is active; configure a 16-char Gmail App Password so 100% of packets use the sticky tunnel',
-      );
-    }
+  }
+  if (!proxyUrl && process.env.ALLOW_UNVERIFIED_GMAIL_EGRESS !== '1') {
+    const targetLabel = dev?.deviceId ?? context?.resident?.name ?? 'resident';
+    throw new Error(
+      `Refusing unproxied server-side Gmail egress (P8): configure a socks5://host:port proxyEndpoint for ${targetLabel}`,
+    );
   }
   return proxyUrl;
+}
+
+async function verifyCharacterSocks5Egress(
+  ctx: ActionCtx,
+  context: any,
+): Promise<{ proxyEndpoint?: string; maskedExitIp?: string }> {
+  const proxyEndpoint = assertCharacterSessionUnlocked(context);
+  const dev = context?.device;
+  if (!proxyEndpoint || process.env.SKIP_SOCKS5_EXIT_PROBE === '1') {
+    return {
+      proxyEndpoint,
+      maskedExitIp: maskIpAddress(dev?.pinnedExitIp ?? dev?.lastObservedIp),
+    };
+  }
+
+  const socks = parseSocks5Endpoint(proxyEndpoint);
+  if (!socks) {
+    throw new Error('proxyEndpoint must be a valid socks5://host:port URL');
+  }
+
+  if (dev) {
+    const cacheKey = `${dev.deviceId}|${proxyEndpoint}`;
+    const now = Date.now();
+    const cached = socks5ExitProbeCache.get(cacheKey);
+    const guardDevice = {
+      deviceId: dev.deviceId as string,
+      pinnedExitIp: dev.pinnedExitIp as string | undefined,
+      stickyIpCidr: dev.stickyIpCidr as string | undefined,
+      expectedAsn: dev.expectedAsn as string | undefined,
+      timezone: (dev.timezone as string | undefined) ?? 'America/New_York',
+      geoLock: dev.geoLock,
+    };
+
+    if (cached && now - cached.verifiedAt < SOCKS5_PROBE_CACHE_TTL_MS) {
+      const recheck = evaluateDeviceSessionGuard(guardDevice, {
+        deviceId: dev.deviceId,
+        observedIp: cached.ip,
+        observedAsn: cached.observedAsn,
+        lat: dev.geoLock.homeLat,
+        lng: dev.geoLock.homeLng,
+        ipRegionState: cached.ipRegionState,
+        timezone: cached.timezone,
+      });
+      if (recheck.allowed) {
+        return {
+          proxyEndpoint,
+          maskedExitIp: maskIpAddress(cached.ip),
+        };
+      }
+      socks5ExitProbeCache.delete(cacheKey);
+    }
+
+    const probe = await probeSocks5ExitIdentity(socks);
+    const verdict = evaluateDeviceSessionGuard(guardDevice, {
+      deviceId: dev.deviceId,
+      observedIp: probe.ip,
+      observedAsn: probe.observedAsn,
+      lat: dev.geoLock.homeLat,
+      lng: dev.geoLock.homeLng,
+      ipRegionState: probe.ipRegionState,
+      timezone: probe.timezone,
+    });
+
+    await ctx.runMutation(internal.geo.androidDevices.recordDeviceSessionHeartbeatInternal, {
+      hubSlug: context.resident.hubSlug,
+      idx: context.resident.idx,
+      channelNumber: context.resident.channelNumber,
+      deviceId: dev.deviceId,
+      observedIp: probe.ip,
+      observedAsn: probe.observedAsn,
+      lat: dev.geoLock.homeLat,
+      lng: dev.geoLock.homeLng,
+      ipRegionState: probe.ipRegionState,
+      timezone: probe.timezone,
+      actor: 'socks5-exit-probe',
+    });
+
+    if (!verdict.allowed) {
+      socks5ExitProbeCache.delete(cacheKey);
+      throw new Error(`SOCKS5 exit guard refused Gmail session (${verdict.status}): ${verdict.reason}`);
+    }
+
+    socks5ExitProbeCache.set(cacheKey, {
+      verifiedAt: now,
+      ip: probe.ip,
+      observedAsn: probe.observedAsn,
+      ipRegionState: probe.ipRegionState,
+      timezone: probe.timezone,
+    });
+    return {
+      proxyEndpoint,
+      maskedExitIp: maskIpAddress(probe.ip),
+    };
+  }
+
+  const probe = await probeSocks5ExitIdentity(socks);
+  if (!isPublicAssignableIpv4(probe.ip) || isDatacenterAsn(probe.observedAsn)) {
+    throw new Error(
+      `SOCKS5 exit guard refused non-residential or bogon exit (${maskIpAddress(probe.ip) ?? 'invalid'} ${probe.observedAsn ?? ''})`.trim(),
+    );
+  }
+  if (probe.ipRegionState && probe.ipRegionState !== 'NC' && probe.ipRegionState !== 'SC') {
+    throw new Error(
+      `SOCKS5 exit guard refused non-Carolinas region (${probe.ipRegionState})`,
+    );
+  }
+  return {
+    proxyEndpoint,
+    maskedExitIp: maskIpAddress(probe.ip),
+  };
 }
 
 async function sendViaSmtps(opts: {
@@ -633,8 +1011,8 @@ export const sendCharacterGmail = action({
       };
     }
 
-    const proxyEndpoint = assertCharacterSessionUnlocked(context);
-    const secretAuth = await resolveGmailAuth(context.gmail);
+    const { proxyEndpoint } = await verifyCharacterSocks5Egress(ctx, context);
+    const secretAuth = await resolveGmailAuth(context.gmail, proxyEndpoint);
 
     try {
       const sent = await sendViaSmtps({
@@ -697,8 +1075,8 @@ async function pollSingleGmailContext(
   const markSeen = opts.markSeen !== false;
   const host = process.env.GMAIL_IMAP_HOST || DEFAULT_IMAP_HOST;
   const port = Number(process.env.GMAIL_IMAP_PORT || DEFAULT_IMAP_PORT);
-  const proxyEndpoint = assertCharacterSessionUnlocked(context);
-  const secretAuth = await resolveGmailAuth(context.gmail);
+  const { proxyEndpoint } = await verifyCharacterSocks5Egress(ctx, context);
+  const secretAuth = await resolveGmailAuth(context.gmail, proxyEndpoint);
 
   const session = await TlsLineSession.connect(host, port, proxyEndpoint);
   try {
@@ -915,37 +1293,47 @@ export const draftInboundReplyInternal = internalAction({
 
     // If sender was allowlisted on Gmail (`status === 'approved'`), dispatch via SMTPS immediately
     if (record.channel === 'gmail' && record.status === 'approved') {
-      await dispatchApprovedGmailById(ctx, record._id);
+      await runDispatchApprovedGmailById(ctx, record._id);
     }
 
     return { drafted: true, commId: record._id, status: record.status };
   },
 });
 
-async function dispatchApprovedGmailById(ctx: ActionCtx, commId: string) {
-  const draft: any = await ctx.runQuery(
-    internal.geo.realComms.getApprovedReplyDispatchContextInternal,
+async function runDispatchApprovedGmailById(ctx: ActionCtx, commId: string) {
+  const claim: any = await ctx.runMutation(
+    internal.geo.realComms.claimApprovedGmailForSendInternal,
     { commId },
   );
-  if (!draft || draft.channel !== 'gmail') {
-    throw new Error(`Gmail reply draft not found: ${commId}`);
+  if (!claim.claimed) {
+    return {
+      skipped: true,
+      status: claim.status,
+      comm: claim.comm,
+    };
   }
   const context: any = await ctx.runQuery(
     internal.geo.realComms.getCharacterCommsContextInternal,
-    { hubSlug: draft.hubSlug, idx: draft.idx },
+    { hubSlug: claim.hubSlug, idx: claim.idx },
   );
   if (!context.gmail) {
-    throw new Error(`No active Gmail connected to ${draft.characterName}`);
+    const missingMsg = `No active Gmail connected to ${claim.characterName}`;
+    await ctx.runMutation(internal.geo.realComms.finalizeApprovedGmailSendInternal, {
+      commId,
+      status: 'failed',
+      error: missingMsg.slice(0, 280),
+    });
+    throw new Error(missingMsg);
   }
-  const proxyEndpoint = assertCharacterSessionUnlocked(context);
-  const secretAuth = await resolveGmailAuth(context.gmail);
   try {
+    const { proxyEndpoint } = await verifyCharacterSocks5Egress(ctx, context);
+    const secretAuth = await resolveGmailAuth(context.gmail, proxyEndpoint);
     const sent = await sendViaSmtps({
       fromName: context.resident.name,
       fromEmail: context.gmail.email,
-      toEmail: draft.peerAddress,
-      subject: draft.subject || `Re: Note from ${context.resident.name}`,
-      body: draft.body,
+      toEmail: claim.peerAddress,
+      subject: claim.subject || `Re: Note from ${context.resident.name}`,
+      body: claim.body,
       secretAuth,
       proxyEndpoint,
     });
@@ -970,6 +1358,172 @@ async function dispatchApprovedGmailById(ctx: ActionCtx, commId: string) {
   }
 }
 
+export const dispatchApprovedGmailById = internalAction({
+  args: { commId: v.string() },
+  handler: async (ctx, args): Promise<any> => {
+    return runDispatchApprovedGmailById(ctx, args.commId);
+  },
+});
+
+export const testGmailConnection = action({
+  args: {
+    token: v.string(),
+    channelNumber: v.optional(v.number()),
+    hubSlug: v.optional(v.string()),
+    idx: v.optional(v.number()),
+    includeSecrets: v.optional(v.boolean()),
+  },
+  handler: async (
+    ctx,
+    args,
+  ): Promise<{
+    ok: boolean;
+    email: string;
+    unseenCount: number;
+    latencyMs: number;
+    verificationState: string;
+    maskedExitIp: string | undefined;
+    totp: { code: string; periodSeconds: number; remainingSeconds: number } | null;
+  }> => {
+    requireAdminToken(args.token);
+    const context: any = await ctx.runQuery(
+      internal.geo.realComms.getCharacterCommsContextInternal,
+      {
+        channelNumber: args.channelNumber,
+        hubSlug: args.hubSlug,
+        idx: args.idx,
+      },
+    );
+    if (!context.gmail) {
+      throw new Error(`No active Gmail account connected to ${context.resident.name}`);
+    }
+
+    const startedAt = Date.now();
+    const totp =
+      args.includeSecrets && context.gmail.totpSecret
+        ? generateTotpCode(context.gmail.totpSecret)
+        : null;
+    const { proxyEndpoint, maskedExitIp } = await verifyCharacterSocks5Egress(ctx, context);
+    const imapHost = process.env.GMAIL_IMAP_HOST || DEFAULT_IMAP_HOST;
+    const imapPort = Number(process.env.GMAIL_IMAP_PORT || DEFAULT_IMAP_PORT);
+    const smtpHost = process.env.GMAIL_SMTP_HOST || DEFAULT_SMTP_HOST;
+    const smtpPort = Number(process.env.GMAIL_SMTP_PORT || DEFAULT_SMTP_PORT);
+
+    try {
+      const secretAuth = await resolveGmailAuth(context.gmail, proxyEndpoint);
+
+      let unseenCount = 0;
+      const imapSession = await TlsLineSession.connect(imapHost, imapPort, proxyEndpoint);
+      try {
+        const greeting = await imapSession.readLine();
+        if (!greeting.startsWith('* OK')) {
+          throw new Error('IMAP server did not return * OK greeting');
+        }
+        if (secretAuth.kind === 'xoauth2') {
+          await imapSession.writeLine(
+            `A001 AUTHENTICATE XOAUTH2 ${buildXoauth2Payload(context.gmail.email, secretAuth.accessToken)}`,
+          );
+        } else {
+          await imapSession.writeLine(
+            `A001 LOGIN ${quoteImapString(context.gmail.email)} ${quoteImapString(secretAuth.secret)}`,
+          );
+        }
+        const authRes = await imapSession.readUntilImapTag('A001');
+        if (authRes.status !== 'OK') {
+          throw new Error('Gmail IMAP authentication failed');
+        }
+        await imapSession.writeLine('A002 SELECT INBOX');
+        const selRes = await imapSession.readUntilImapTag('A002');
+        if (selRes.status !== 'OK') {
+          throw new Error('Gmail IMAP SELECT INBOX failed');
+        }
+        await imapSession.writeLine('A003 UID SEARCH UNSEEN');
+        const searchRes = await imapSession.readUntilImapTag('A003');
+        if (searchRes.status === 'OK') {
+          const searchLine = searchRes.raw.match(/^\*\s+SEARCH(?:\s+([0-9\s]+))?$/m);
+          const uids = searchLine?.[1]
+            ? searchLine[1]
+                .trim()
+                .split(/\s+/)
+                .filter((u) => /^\d+$/.test(u))
+            : [];
+          unseenCount = uids.length;
+        }
+        await imapSession.writeLine('A004 LOGOUT').catch(() => undefined);
+      } finally {
+        imapSession.close();
+      }
+
+      const smtpSession = await TlsLineSession.connect(smtpHost, smtpPort, proxyEndpoint);
+      try {
+        const smtpGreet = await smtpSession.readSmtpResponse();
+        if (smtpGreet.code !== 220) {
+          throw new Error(`Gmail SMTP greeting rejected (${smtpGreet.code})`);
+        }
+        await smtpSession.writeLine('EHLO aitown.tv');
+        const ehlo = await smtpSession.readSmtpResponse();
+        if (ehlo.code !== 250) {
+          throw new Error(`Gmail SMTP EHLO failed (${ehlo.code})`);
+        }
+        if (secretAuth.kind === 'xoauth2') {
+          await smtpSession.writeLine(
+            `AUTH XOAUTH2 ${buildXoauth2Payload(context.gmail.email, secretAuth.accessToken)}`,
+          );
+        } else {
+          const plain = Buffer.from(
+            `\x00${context.gmail.email}\x00${secretAuth.secret}`,
+            'utf8',
+          ).toString('base64');
+          await smtpSession.writeLine(`AUTH PLAIN ${plain}`);
+        }
+        const smtpAuth = await smtpSession.readSmtpResponse();
+        if (smtpAuth.code !== 235) {
+          throw new Error(`Gmail SMTP authentication failed (${smtpAuth.code})`);
+        }
+        await smtpSession.writeLine('QUIT').catch(() => undefined);
+      } finally {
+        smtpSession.close();
+      }
+
+      const latencyMs = Math.max(1, Date.now() - startedAt);
+      await ctx.runMutation(internal.geo.realComms.recordLiveGmailVerificationInternal, {
+        gmailId: context.gmail._id,
+        hubSlug: context.resident.hubSlug,
+        idx: context.resident.idx,
+        channelNumber: context.resident.channelNumber,
+        characterName: context.resident.name,
+        email: context.gmail.email,
+        verificationState: 'live_verified',
+        maskedExitIp,
+      });
+
+      return {
+        ok: true,
+        email: context.gmail.email,
+        unseenCount,
+        latencyMs,
+        verificationState: 'live_verified',
+        maskedExitIp,
+        totp,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      await ctx.runMutation(internal.geo.realComms.recordLiveGmailVerificationInternal, {
+        gmailId: context.gmail._id,
+        hubSlug: context.resident.hubSlug,
+        idx: context.resident.idx,
+        channelNumber: context.resident.channelNumber,
+        characterName: context.resident.name,
+        email: context.gmail.email,
+        verificationState: 'live_auth_failed',
+        maskedExitIp,
+        error: msg.slice(0, 240),
+      });
+      throw new Error(msg);
+    }
+  },
+});
+
 export const approveAndSendCharacterReply = action({
   args: {
     token: v.string(),
@@ -991,7 +1545,7 @@ export const approveAndSendCharacterReply = action({
     if (approved.channel === 'sms') {
       return { channel: 'sms', status: approved.status, comm: approved };
     }
-    const sentComm = await dispatchApprovedGmailById(ctx, approved._id);
+    const sentComm = await runDispatchApprovedGmailById(ctx, approved._id);
     return { channel: 'gmail', status: 'sent', comm: sentComm };
   },
 });

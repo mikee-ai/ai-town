@@ -73,11 +73,11 @@ function parseChannelFromUrl(url) {
 function buildMetaTags(ch, meta, origin) {
   const chPad = String(ch).padStart(4, '0');
   const title = meta
-    ? `${meta.name} (CH ${chPad}) — ${meta.activity} in ${meta.townName} | AI Town TV`
+    ? `${meta.name} (CH ${chPad}) - ${meta.activity} in ${meta.townName} | AI Town TV`
     : `CH ${chPad} Live | AI Town TV · Carolinas`;
   const desc = meta
     ? `${meta.name} (${meta.age}, ${meta.role}) is currently ${meta.activity} at ${meta.location} in ${meta.townName}${meta.weather ? ` (${meta.weather})` : ''}. Watch live on AI Town TV.`
-    : `Watch Channel ${chPad} live on AI Town TV · Carolinas — 1,620 autonomous AI residents.`;
+    : `Watch Channel ${chPad} live on AI Town TV · Carolinas - 1,620 autonomous AI residents.`;
   const pageUrl = `${origin}/?ch=${ch}`;
   const ogImage = `${origin}/og-card/${ch}.png?v=${Math.floor(Date.now() / 300000)}`;
 
@@ -199,6 +199,7 @@ async function readBoundedBody(req, maxBytes) {
 
 export function createAitownServer(options = {}) {
   const root = resolve(options.root ?? process.argv[2] ?? 'dist');
+  const adminProxyTimeoutMs = options.adminProxyTimeoutMs ?? 90_000;
   const convexHttpUrl = String(
     options.convexHttpUrl ?? process.env.CONVEX_HTTP_URL ?? 'http://127.0.0.1:3211',
   ).replace(/\/$/, '');
@@ -214,6 +215,7 @@ export function createAitownServer(options = {}) {
   const fileCache = new Map();
   const pngCache = new Map();
   let cachedIndexHtml = null;
+  let cachedIndexMtimeMs = -1;
 
   async function faceDataUri(ch) {
     try {
@@ -380,7 +382,7 @@ export function createAitownServer(options = {}) {
         method: req.method ?? 'GET',
         headers: forwardHeaders,
         body: bodyBuf && bodyBuf.length > 0 ? bodyBuf : undefined,
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(adminProxyTimeoutMs),
       });
       const outBuf = Buffer.from(await upstreamRes.arrayBuffer());
       res.writeHead(upstreamRes.status, {
@@ -516,12 +518,28 @@ export function createAitownServer(options = {}) {
           return;
         }
       } catch {
-        /* fall through to SPA fallback */
+        const reqExt = extname(path).toLowerCase();
+        if (
+          path.startsWith('/assets/') ||
+          ['.js', '.mjs', '.css', '.wasm', '.map'].includes(reqExt)
+        ) {
+          res.writeHead(404, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+          });
+          res.end('Not Found');
+          return;
+        }
       }
 
       const ch = parseChannelFromUrl(url);
       if (ch) {
-        if (!cachedIndexHtml) cachedIndexHtml = await readFile(indexPath, 'utf-8');
+        const idxStat = await stat(indexPath);
+        if (!cachedIndexHtml || cachedIndexMtimeMs !== idxStat.mtimeMs) {
+          cachedIndexHtml = await readFile(indexPath, 'utf-8');
+          cachedIndexMtimeMs = idxStat.mtimeMs;
+        }
         let html = cachedIndexHtml;
         const meta = await fetchChannelMeta(ch);
         const tags = buildMetaTags(ch, meta, origin);

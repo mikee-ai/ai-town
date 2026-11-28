@@ -2,7 +2,7 @@ import { defineTable } from 'convex/server';
 import { v } from 'convex/values';
 
 /**
- * AI Town · Carolinas — Living Simulation & Truman-Show TV Schema.
+ * AI Town · Carolinas - Living Simulation & Truman-Show TV Schema.
  */
 
 export const geoPlace = v.object({
@@ -298,7 +298,7 @@ export const geoTables = {
     .index('hub', ['hubSlug', 'activeUntil'])
     .index('recent', ['createdAt']),
 
-  /** C1 — One TV episode title per channel-day (season S1, episode = town day). */
+  /** C1 - One TV episode title per channel-day (season S1, episode = town day). */
   geoEpisodes: defineTable({
     hubSlug: v.string(),
     idx: v.number(),
@@ -310,7 +310,7 @@ export const geoTables = {
     .index('episode', ['hubSlug', 'idx', 'day'])
     .index('recent', ['createdAt']),
 
-  /** C2 — Individual live viewer tab sessions (one per browser tab). */
+  /** C2 - Individual live viewer tab sessions (one per browser tab). */
   geoViewSessions: defineTable({
     sessionId: v.string(),
     channelNumber: v.number(),
@@ -322,7 +322,7 @@ export const geoTables = {
     .index('channel', ['channelNumber', 'lastSeenAt'])
     .index('stale', ['lastSeenAt']),
 
-  /** C2 — Aggregate + peak viewership per channel (decayed/updated by tick). */
+  /** C2 - Aggregate + peak viewership per channel (decayed/updated by tick). */
   geoViewership: defineTable({
     hubSlug: v.string(),
     idx: v.number(),
@@ -334,7 +334,7 @@ export const geoTables = {
     .index('channel', ['channelNumber'])
     .index('viewers', ['viewers']),
 
-  /** D1 — Public viewer comments & reactions on channels (no auth, rate-limited). */
+  /** D1 - Public viewer comments & reactions on channels (no auth, rate-limited). */
   geoViewerChat: defineTable({
     channelNumber: v.number(),
     hubSlug: v.string(),
@@ -348,7 +348,7 @@ export const geoTables = {
     .index('channel', ['channelNumber', 'createdAt'])
     .index('session', ['sessionId', 'createdAt']),
 
-  /** E1 — World Director storylines: multi-day, multi-resident scripted arcs. */
+  /** E1 - World Director storylines: multi-day, multi-resident scripted arcs. */
   geoStorylines: defineTable({
     hubSlug: v.union(v.string(), v.null()), // null = town-wide network storyline
     hubName: v.string(),
@@ -378,7 +378,7 @@ export const geoTables = {
     .index('active', ['phase', 'activeUntil'])
     .index('hub', ['hubSlug', 'phase']),
 
-  /** D3 — Town polls: audience votes steer the show (producer nudge on close). */
+  /** D3 - Town polls: audience votes steer the show (producer nudge on close). */
   geoPolls: defineTable({
     hubSlug: v.string(),
     question: v.string(),
@@ -394,7 +394,7 @@ export const geoTables = {
     .index('hub', ['hubSlug', 'activeUntil'])
     .index('open', ['activeUntil']),
 
-  /** B3 — Personal storylines: romance/career/rivalry/family arcs with staged beats. */
+  /** B3 - Personal storylines: romance/career/rivalry/family arcs with staged beats. */
   geoArcs: defineTable({
     hubSlug: v.string(),
     hubName: v.string(),
@@ -419,7 +419,7 @@ export const geoTables = {
     .index('residentB', ['hubSlug', 'bIdx', 'status'])
     .index('due', ['status', 'lastAdvancedAt']),
 
-  /** D2 — Watch parties: shareable co-viewing rooms (host channel propagates to guests). */
+  /** D2 - Watch parties: shareable co-viewing rooms (host channel propagates to guests). */
   geoWatchParties: defineTable({
     code: v.string(),
     hostSessionId: v.string(),
@@ -473,6 +473,7 @@ export const geoTables = {
     .index('channel', ['channelNumber'])
     .index('phone', ['phoneNumber'])
     .index('iccid', ['iccid'])
+    .index('deviceId', ['deviceId'])
     .index('status', ['status', 'updatedAt']),
 
   /**
@@ -551,6 +552,8 @@ export const geoTables = {
     autoDrafted: v.optional(v.boolean()),
     approvedBy: v.optional(v.string()),
     approvedAt: v.optional(v.number()),
+    attempts: v.optional(v.number()),
+    claimedAt: v.optional(v.number()),
     error: v.optional(v.string()),
     createdAt: v.number(),
     updatedAt: v.number(),
@@ -671,6 +674,7 @@ export const geoTables = {
     .index('character', ['hubSlug', 'idx'])
     .index('channel', ['channelNumber'])
     .index('deviceId', ['deviceId'])
+    .index('modemSlot', ['modemSlot'])
     .index('imei', ['imei'])
     .index('lockStatus', ['lockComplianceStatus', 'updatedAt']),
 };

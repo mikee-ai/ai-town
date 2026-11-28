@@ -67,6 +67,36 @@ const pollCharacterGmailInboxRef = makeFunctionReference<
   { email: string; ingested: number; unseenTotal: number }
 >('geo/realCommsNode:pollCharacterGmailInbox');
 
+type GmailLiveTestResult = {
+  ok?: boolean;
+  email?: string;
+  verificationState?: string;
+  latencyMs?: number;
+  totalLatencyMs?: number;
+  imapLatencyMs?: number;
+  smtpLatencyMs?: number;
+  unseenCount?: number;
+  unseenTotal?: number;
+  maskedExitIp?: string;
+  exitIp?: string;
+  imap?: { latencyMs?: number; unseenCount?: number; unseenTotal?: number };
+  smtp?: { latencyMs?: number };
+  exit?: { maskedIp?: string; maskedExitIp?: string };
+  totp?: { code: string; periodSeconds: number; remainingSeconds: number } | null;
+};
+
+const testGmailConnectionRef = makeFunctionReference<
+  'action',
+  {
+    token: string;
+    channelNumber?: number;
+    hubSlug?: string;
+    idx?: number;
+    includeSecrets?: boolean;
+  },
+  GmailLiveTestResult
+>('geo/realCommsNode:testGmailConnection');
+
 type RecordedGpsFixView = {
   _id: string;
   lat: number;
@@ -132,6 +162,27 @@ const rejectCharacterReplyRef = makeFunctionReference<
   { token: string; commId: string; reason?: string },
   CommHistoryItem
 >('geo/realComms:rejectCharacterReply');
+
+const getCharacterReplyAllowlistRef = makeFunctionReference<
+  'query',
+  { token: string; channelNumber?: number; hubSlug?: string; idx?: number; includeSecrets?: boolean },
+  {
+    channelNumber: number;
+    count: number;
+    maskedAllowlist: string[];
+    allowlist?: string[];
+  }
+>('geo/realComms:getCharacterReplyAllowlist');
+
+const setCharacterReplyAllowlistRef = makeFunctionReference<
+  'mutation',
+  { token: string; channelNumber?: number; hubSlug?: string; idx?: number; allowlist: string[] },
+  {
+    channelNumber: number;
+    allowlistCount: number;
+    maskedAllowlist: string[];
+  }
+>('geo/realComms:setCharacterReplyAllowlist');
 
 const getAdminCharacterCameraRollRef = makeFunctionReference<
   'query',
@@ -236,8 +287,14 @@ const configureCharacterDeviceRef = makeFunctionReference<
   AdminCharacterDeviceView
 >('geo/androidDevices:configureCharacterDevice');
 
+const exportBindingsWithSecretsRef = makeFunctionReference<
+  'mutation',
+  { token: string; hubSlug?: string; onlyConnected?: boolean },
+  any
+>('geo/admin:exportBindingsWithSecrets');
+
 const exportAdminDeviceBundleRef = makeFunctionReference<
-  'query',
+  'mutation',
   { token: string; channelNumber: number },
   {
     channelNumber: number;
@@ -279,16 +336,66 @@ type RosterFilter =
   | 'missing_esim'
   | 'missing_gmail'
   | 'unconnected'
-  | 'attention';
+  | 'attention'
+  | 'ip_locked'
+  | 'ip_unlocked'
+  | 'blocked';
+
+type ReplyEditEntry = {
+  subject: string;
+  body: string;
+  subjectEdited: boolean;
+  bodyEdited: boolean;
+};
+
+function maskIpv4Display(ip?: string): string | undefined {
+  if (!ip) return undefined;
+  const trimmed = ip.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.includes('*') || trimmed.includes('x')) return trimmed;
+  const parts = trimmed.split('.');
+  if (parts.length === 4) return `${parts[0]}.${parts[1]}.${parts[2]}.xxx`;
+  return '***';
+}
 
 const PAGE_SIZE = 50;
+
+function parseCsvRow(line: string): string[] {
+  const cells: string[] = [];
+  let cur = '';
+  let inQuotes = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (line[i + 1] === '"') {
+          cur += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        cur += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ',') {
+      cells.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  cells.push(cur.trim());
+  return cells;
+}
 
 function parseCsvLines(text: string): string[][] {
   return text
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line && !line.startsWith('#'))
-    .map((line) => line.split(',').map((cell) => cell.trim()));
+    .map(parseCsvRow);
 }
 
 function triggerBrowserDownload(blob: Blob, filename: string): void {
@@ -329,9 +436,8 @@ export default function AdminConsole({
   const [showGpsImportModal, setShowGpsImportModal] = useState(false);
   const [showApiModal, setShowApiModal] = useState(false);
   const [selectedDayIdx, setSelectedDayIdx] = useState<number>(6);
-  const [replyEdits, setReplyEdits] = useState<Record<string, { subject: string; body: string }>>(
-    {},
-  );
+  const [replyEdits, setReplyEdits] = useState<Record<string, ReplyEditEntry>>({});
+  const [allowlistDraft, setAllowlistDraft] = useState('');
   const [flash, setFlash] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
 
@@ -399,7 +505,17 @@ export default function AdminConsole({
       ? {
           token,
           limit: 25,
-          includeSecrets: true,
+          includeSecrets: revealSecrets,
+        }
+      : 'skip',
+  );
+  const replyAllowlist = useQuery(
+    getCharacterReplyAllowlistRef,
+    unlocked
+      ? {
+          token,
+          channelNumber: selectedCh,
+          includeSecrets: revealSecrets,
         }
       : 'skip',
   );
@@ -434,16 +550,18 @@ export default function AdminConsole({
   const queueSmsMut = useMutation(queueCharacterSmsRef);
   const sendGmailAct = useAction(sendCharacterGmailRef);
   const pollGmailAct = useAction(pollCharacterGmailInboxRef);
+  const testGmailAct = useAction(testGmailConnectionRef);
   const importLocHistoryMut = useMutation(importLocationHistoryRef);
   const attachAllLocHistoryAct = useAction(attachAllLocationHistoryRef);
   const approveReplyAct = useAction(approveAndSendCharacterReplyRef);
   const rejectReplyMut = useMutation(rejectCharacterReplyRef);
+  const setReplyAllowlistMut = useMutation(setCharacterReplyAllowlistRef);
   const attachAllCalendarsAct = useAction(attachAllCalendarsRef);
   const configureDeviceMut = useMutation(configureCharacterDeviceRef);
   const attachAllDevicesAct = useAction(attachAllCharacterDevicesRef);
   const recordDeviceHeartbeatMut = useMutation(recordDeviceSessionHeartbeatRef);
 
-  // Selected character form state — eSIM
+  // Selected character form state - eSIM
   const [esimForm, setEsimForm] = useState({
     carrier: '',
     phoneNumber: '',
@@ -461,7 +579,7 @@ export default function AdminConsole({
     reassign: false,
   });
 
-  // Selected character form state — Gmail
+  // Selected character form state - Gmail
   const [gmailForm, setGmailForm] = useState({
     email: '',
     warmupStatus: 'active',
@@ -507,6 +625,7 @@ export default function AdminConsole({
     setSelectedDayIdx(6);
     setEmailDraft({ toEmail: '', subject: '', body: '', prompt: '' });
     setSmsDraft({ toPhone: '', body: '' });
+    setAllowlistDraft('');
   }, [selectedCh]);
 
   // Populate forms when detail changes
@@ -578,7 +697,7 @@ export default function AdminConsole({
 
   useEffect(() => {
     setServerTotp(null);
-  }, [selectedCh]);
+  }, [selectedCh, revealSecrets]);
 
   useEffect(() => {
     if (!detail?.gmail?.hasTotpSecret && !gmailForm.totpSecret.trim()) return;
@@ -737,8 +856,12 @@ export default function AdminConsole({
     setBusyAction('verify');
     setFlash(null);
     try {
-      const res = await verifyGmailMut({ token, channelNumber: selectedCh });
-      if (res.totp) {
+      const res = await verifyGmailMut({
+        token,
+        channelNumber: selectedCh,
+        includeSecrets: revealSecrets,
+      });
+      if (revealSecrets && res.totp) {
         setServerTotp({
           code: res.totp.code,
           remainingSeconds: res.totp.remainingSeconds,
@@ -748,6 +871,58 @@ export default function AdminConsole({
       setFlash({
         kind: 'ok',
         text: `Verified ${res.email}: state = ${res.verificationState}.`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleTestLiveGmail() {
+    setBusyAction('gmail-live-test');
+    setFlash(null);
+    const startedAt = Date.now();
+    try {
+      const res = await testGmailAct({
+        token,
+        channelNumber: selectedCh,
+        includeSecrets: revealSecrets,
+      });
+      if (revealSecrets && res?.totp) {
+        setServerTotp({
+          code: res.totp.code,
+          remainingSeconds: res.totp.remainingSeconds,
+          fetchedAt: Date.now(),
+        });
+      }
+      const emailLabel = res?.email ?? detail?.gmail?.email ?? formatCh(selectedCh);
+      const latencyMs =
+        res?.latencyMs ??
+        res?.totalLatencyMs ??
+        (typeof res?.imapLatencyMs === 'number'
+          ? res.imapLatencyMs + (res?.smtpLatencyMs ?? 0)
+          : undefined) ??
+        (typeof res?.imap?.latencyMs === 'number'
+          ? res.imap.latencyMs + (res?.smtp?.latencyMs ?? 0)
+          : undefined) ??
+        Math.max(1, Date.now() - startedAt);
+      const unseen =
+        res?.unseenCount ??
+        res?.unseenTotal ??
+        res?.imap?.unseenCount ??
+        res?.imap?.unseenTotal ??
+        0;
+      const exitLabel =
+        res?.maskedExitIp ??
+        res?.exit?.maskedExitIp ??
+        res?.exit?.maskedIp ??
+        maskIpv4Display(res?.exitIp) ??
+        androidDevice?.device.maskedPinnedExitIp ??
+        'tunnel';
+      setFlash({
+        kind: 'ok',
+        text: `Live IMAPS/SMTPS verified for ${emailLabel} in ${latencyMs}ms (${unseen} unseen in inbox · exit IP ${exitLabel}).`,
       });
     } catch (err) {
       setFlash({ kind: 'err', text: formatErr(err) });
@@ -787,12 +962,18 @@ export default function AdminConsole({
     setBusyAction('export');
     setFlash(null);
     try {
-      const bundle = await convex.query(api.geo.admin.exportBindings, {
-        token,
-        hubSlug: hubFilter || undefined,
-        onlyConnected: true,
-        includeSecrets: withSecrets,
-      });
+      const bundle = withSecrets
+        ? await convex.mutation(exportBindingsWithSecretsRef, {
+            token,
+            hubSlug: hubFilter || undefined,
+            onlyConnected: true,
+          })
+        : await convex.query(api.geo.admin.exportBindings, {
+            token,
+            hubSlug: hubFilter || undefined,
+            onlyConnected: true,
+            includeSecrets: false,
+          });
       const blob = new Blob([JSON.stringify(bundle, null, 2)], {
         type: 'application/json',
       });
@@ -1056,7 +1237,7 @@ export default function AdminConsole({
     setBusyAction('dev-bundle');
     setFlash(null);
     try {
-      const bundle = await convex.query(exportAdminDeviceBundleRef, {
+      const bundle = await convex.mutation(exportAdminDeviceBundleRef, {
         token,
         channelNumber: selectedCh,
       });
@@ -1119,22 +1300,108 @@ export default function AdminConsole({
     }
   }
 
-  async function handleApproveReply(draft: CommHistoryItem) {
-    setBusyAction(`approve-${draft._id}`);
+  async function handleAddAllowlistSender(e: React.FormEvent) {
+    e.preventDefault();
+    const candidate = allowlistDraft.trim();
+    if (!candidate) return;
+    setBusyAction('allowlist-add');
+    setFlash(null);
+    try {
+      const existing =
+        revealSecrets && replyAllowlist?.allowlist
+          ? replyAllowlist.allowlist
+          : ((
+              await convex.query(getCharacterReplyAllowlistRef, {
+                token,
+                channelNumber: selectedCh,
+                includeSecrets: true,
+              })
+            ).allowlist ?? []);
+      const res = await setReplyAllowlistMut({
+        token,
+        channelNumber: selectedCh,
+        allowlist: [...existing, candidate],
+      });
+      setAllowlistDraft('');
+      setFlash({
+        kind: 'ok',
+        text: `Updated ${formatCh(selectedCh)} auto-reply allowlist (${res.allowlistCount} trusted senders).`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleRemoveAllowlistSender(sender: string) {
+    if (!revealSecrets || !replyAllowlist?.allowlist) return;
+    setBusyAction(`allowlist-rm-${sender}`);
+    setFlash(null);
+    try {
+      const next = replyAllowlist.allowlist.filter((item) => item !== sender);
+      const res = await setReplyAllowlistMut({
+        token,
+        channelNumber: selectedCh,
+        allowlist: next,
+      });
+      setFlash({
+        kind: 'ok',
+        text: `Removed trusted sender from ${formatCh(selectedCh)} allowlist (${res.allowlistCount} remaining).`,
+      });
+    } catch (err) {
+      setFlash({ kind: 'err', text: formatErr(err) });
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleApproveReply(draft: CommHistoryItem, addSenderToAllowlist = false) {
+    setBusyAction(addSenderToAllowlist ? `approve-allow-${draft._id}` : `approve-${draft._id}`);
     setFlash(null);
     try {
       const edited = replyEdits[draft._id];
-      const nextBody = edited ? edited.body.trim() : draft.body;
-      const nextSubject =
-        draft.channel === 'gmail'
-          ? (edited ? edited.subject.trim() : draft.subject) || undefined
-          : undefined;
-      const res = await approveReplyAct({
+      const operatorEditedBody = Boolean(edited?.bodyEdited);
+      const operatorEditedSubject = Boolean(edited?.subjectEdited);
+      const approveArgs: { token: string; commId: string; subject?: string; body?: string } = {
         token,
         commId: draft._id,
-        subject: nextSubject,
-        body: nextBody,
-      });
+      };
+      if (operatorEditedBody) {
+        approveArgs.body = edited!.body.trim();
+      } else if (revealSecrets) {
+        approveArgs.body = draft.body;
+      }
+      if (draft.channel === 'gmail') {
+        if (operatorEditedSubject && (revealSecrets || operatorEditedBody)) {
+          approveArgs.subject = edited!.subject.trim() || undefined;
+        } else if (revealSecrets) {
+          approveArgs.subject = draft.subject || undefined;
+        }
+      }
+      const res = await approveReplyAct(approveArgs);
+
+      let allowlistedCh: number | null = null;
+      if (addSenderToAllowlist && revealSecrets && draft.peerAddress) {
+        const targetCh = draft.channelNumber ?? selectedCh;
+        const currentList =
+          targetCh === selectedCh && replyAllowlist?.allowlist
+            ? replyAllowlist.allowlist
+            : ((
+                await convex.query(getCharacterReplyAllowlistRef, {
+                  token,
+                  channelNumber: targetCh,
+                  includeSecrets: true,
+                })
+              ).allowlist ?? []);
+        await setReplyAllowlistMut({
+          token,
+          channelNumber: targetCh,
+          allowlist: [...currentList, draft.peerAddress],
+        });
+        allowlistedCh = targetCh;
+      }
+
       setReplyEdits((prev) => {
         const copy = { ...prev };
         delete copy[draft._id];
@@ -1142,8 +1409,9 @@ export default function AdminConsole({
       });
       setFlash({
         kind: 'ok',
-        text:
-          res.channel === 'sms'
+        text: allowlistedCh
+          ? `Approved ${res.channel === 'sms' ? 'SMS' : 'Gmail'} reply and added ${draft.maskedPeerAddress} to ${formatCh(allowlistedCh)} allowlist.`
+          : res.channel === 'sms'
             ? 'Approved SMS reply and moved to Gammu outbox queue.'
             : 'Approved and sent real Gmail reply via SMTPS.',
       });
@@ -1275,6 +1543,11 @@ export default function AdminConsole({
               {overview ? overview.androidDevicesConnected : '...'}
               <span className="sub">/ {overview ? overview.totalCharacters : '...'}</span>
               <span className="sub">· {overview ? overview.ipGeoLockedCount : 0} verified</span>
+              {((overview as any)?.blockedDevicesCount ?? 0) > 0 ? (
+                <span className="sub" style={{ color: '#f08c7a' }}>
+                  · {(overview as any).blockedDevicesCount} blocked
+                </span>
+              ) : null}
             </span>
           </div>
           <div className="adm-kpi accent">
@@ -1396,7 +1669,7 @@ export default function AdminConsole({
               </option>
               {(overview?.byHub ?? []).map((h) => (
                 <option key={h.slug} value={h.slug}>
-                  {h.name}, {h.state} — {h.fullyConnected}/{h.total} paired ({h.esimConnected} eSIM ·{' '}
+                  {h.name}, {h.state} - {h.fullyConnected}/{h.total} paired ({h.esimConnected} eSIM ·{' '}
                   {h.gmailConnected} Gmail)
                 </option>
               ))}
@@ -1410,6 +1683,9 @@ export default function AdminConsole({
                   ['missing_gmail', 'No Gmail'],
                   ['unconnected', 'Unconnected'],
                   ['attention', 'Attention'],
+                  ['ip_locked', 'IP Locked'],
+                  ['ip_unlocked', 'IP Pending'],
+                  ['blocked', 'Blocked'],
                 ] as [RosterFilter, string][]
               ).map(([key, label]) => (
                 <button
@@ -1492,11 +1768,29 @@ export default function AdminConsole({
                               ? 'Attached'
                               : 'Pending'}
                         </span>
-                        {item.character.androidDeviceAttached ? (
-                          <span className="adm-badge ok mono">
-                            Phone · {item.character.handsetModel ?? 'Android 14'}
-                          </span>
-                        ) : null}
+                        {(() => {
+                          const devStatus = String((item as any).device?.lockComplianceStatus ?? '');
+                          const hasPhone =
+                            item.character.androidDeviceAttached || Boolean((item as any).device);
+                          if (!hasPhone) return null;
+                          const phoneTone =
+                            devStatus === 'verified_locked'
+                              ? 'ok'
+                              : devStatus.startsWith('blocked_')
+                                ? 'err'
+                                : 'warn';
+                          const phoneLabel =
+                            devStatus === 'verified_locked'
+                              ? 'Locked'
+                              : devStatus.startsWith('blocked_')
+                                ? 'Blocked'
+                                : 'Pending';
+                          return (
+                            <span className={`adm-badge ${phoneTone} mono`}>
+                              Phone · {item.character.handsetModel ?? 'Android 14'} · {phoneLabel}
+                            </span>
+                          );
+                        })()}
                       </div>
                     </div>
                   </button>
@@ -1653,20 +1947,20 @@ export default function AdminConsole({
                         </div>
                         <div className="adm-kv">
                           <span className="k">ICCID</span>
-                          <span className="v mono">{detail.esim.maskedIccid ?? '—'}</span>
+                          <span className="v mono">{detail.esim.maskedIccid ?? '-'}</span>
                         </div>
                         <div className="adm-kv">
                           <span className="k">LPA Profile</span>
-                          <span className="v mono">{detail.esim.maskedLpaUri ?? '—'}</span>
+                          <span className="v mono">{detail.esim.maskedLpaUri ?? '-'}</span>
                         </div>
                         <div className="adm-kv">
                           <span className="k">Device / Slot</span>
-                          <span className="v mono">{detail.esim.deviceId ?? '—'}</span>
+                          <span className="v mono">{detail.esim.deviceId ?? '-'}</span>
                         </div>
                         <div className="adm-kv">
                           <span className="k">Plan / Refill</span>
                           <span className="v">
-                            {detail.esim.planName ?? '—'}
+                            {detail.esim.planName ?? '-'}
                             {detail.esim.refillIntervalDays
                               ? ` · every ${detail.esim.refillIntervalDays}d`
                               : ''}
@@ -1937,7 +2231,7 @@ export default function AdminConsole({
                           </div>
                         ) : (
                           <div className="geo-hint" style={{ margin: 0 }}>
-                            TOTP seed stored — generate current 6-digit code on demand
+                            TOTP seed stored - generate current 6-digit code on demand
                           </div>
                         )}
                       </div>
@@ -2013,17 +2307,25 @@ export default function AdminConsole({
                         </div>
                         <div className="adm-kv">
                           <span className="k">Recovery Phone</span>
-                          <span className="v mono">{detail.gmail.maskedRecoveryPhone ?? '—'}</span>
+                          <span className="v mono">{detail.gmail.maskedRecoveryPhone ?? '-'}</span>
                         </div>
                         <div className="adm-kv">
                           <span className="k">Recovery Email</span>
-                          <span className="v mono">{detail.gmail.maskedRecoveryEmail ?? '—'}</span>
+                          <span className="v mono">{detail.gmail.maskedRecoveryEmail ?? '-'}</span>
                         </div>
                         <div className="adm-kv">
                           <span className="k">Readiness / Proxy</span>
                           <span className="v mono">
                             {detail.gmail.verificationState ?? 'unverified'}
-                            {detail.gmail.proxyEndpoint ? ` · ${detail.gmail.proxyEndpoint}` : ''}
+                            {(revealSecrets
+                              ? detail.gmail.proxyEndpoint
+                              : detail.gmail.maskedProxyEndpoint)
+                              ? ` · ${
+                                  revealSecrets
+                                    ? detail.gmail.proxyEndpoint
+                                    : detail.gmail.maskedProxyEndpoint
+                                }`
+                              : ''}
                           </span>
                         </div>
                         <div className="adm-kv">
@@ -2046,10 +2348,20 @@ export default function AdminConsole({
                         <button
                           type="button"
                           className="geo-btn"
-                          disabled={busyAction === 'verify'}
+                          disabled={busyAction !== null}
                           onClick={handleVerifyGmail}
                         >
                           Verify Readiness
+                        </button>
+                        <button
+                          type="button"
+                          className="geo-btn"
+                          disabled={busyAction !== null}
+                          onClick={handleTestLiveGmail}
+                        >
+                          {busyAction === 'gmail-live-test'
+                            ? 'Testing IMAPS/SMTPS...'
+                            : 'Test Live IMAPS/SMTPS'}
                         </button>
                         <button
                           type="button"
@@ -2188,7 +2500,7 @@ export default function AdminConsole({
                           onChange={(e) =>
                             setGmailForm({ ...gmailForm, deviceId: e.target.value })
                           }
-                          placeholder="pixel7-slot04"
+                          placeholder="and-ch0110 (auto-bound)"
                         />
                       </div>
                       <div className="adm-field">
@@ -2266,10 +2578,20 @@ export default function AdminConsole({
                             <button
                               type="button"
                               className="geo-btn"
-                              disabled={busyAction === 'verify'}
+                              disabled={busyAction !== null}
                               onClick={handleVerifyGmail}
                             >
                               Verify Readiness
+                            </button>
+                            <button
+                              type="button"
+                              className="geo-btn"
+                              disabled={busyAction !== null}
+                              onClick={handleTestLiveGmail}
+                            >
+                              {busyAction === 'gmail-live-test'
+                                ? 'Testing IMAPS/SMTPS...'
+                                : 'Test Live IMAPS/SMTPS'}
                             </button>
                             <button
                               type="button"
@@ -2735,7 +3057,7 @@ export default function AdminConsole({
                           placeholder={
                             androidDevice.device.maskedProxyEndpoint
                               ? `${androidDevice.device.maskedProxyEndpoint} (configured)`
-                              : 'socks5://127.0.0.1:1080'
+                              : 'socks5://198.51.100.10:1080'
                           }
                         />
                       </div>
@@ -3079,6 +3401,96 @@ export default function AdminConsole({
                   </form>
                 </div>
 
+                {/* Auto-Reply Allowlist (US-007) */}
+                <div className="adm-comms-pane">
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <div>
+                      <b style={{ fontSize: 12.5 }}>Auto-Reply Allowlist (US-007)</b>
+                      <div className="geo-hint" style={{ margin: 0 }}>
+                        Trusted +1 mobile numbers and authenticated email senders bypass manual hold
+                        for {formatCh(selectedCh)}.
+                      </div>
+                    </div>
+                    <span className="adm-badge mono">
+                      {replyAllowlist?.count ?? 0} trusted
+                    </span>
+                  </div>
+
+                  {(replyAllowlist?.count ?? 0) === 0 ? (
+                    <div className="geo-hint" style={{ margin: 0 }}>
+                      No allowlisted senders yet. Inbound replies require operator approval by
+                      default.
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                      {(revealSecrets && replyAllowlist?.allowlist
+                        ? replyAllowlist.allowlist
+                        : replyAllowlist?.maskedAllowlist ?? []
+                      ).map((entry, idx) => (
+                        <span
+                          key={`${entry}-${idx}`}
+                          className="adm-badge ok mono"
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            textTransform: 'none',
+                            fontSize: 11,
+                          }}
+                        >
+                          <span>{entry}</span>
+                          {revealSecrets && replyAllowlist?.allowlist ? (
+                            <button
+                              type="button"
+                              className="adm-btn-danger"
+                              style={{ padding: '1px 5px', fontSize: 10 }}
+                              disabled={busyAction !== null}
+                              aria-label={`Remove trusted sender ${entry}`}
+                              onClick={() => handleRemoveAllowlistSender(entry)}
+                            >
+                              Remove
+                            </button>
+                          ) : null}
+                        </span>
+                      ))}
+                      {!revealSecrets ? (
+                        <span className="geo-hint" style={{ margin: 0 }}>
+                          Reveal secrets to view full addresses or remove entries.
+                        </span>
+                      ) : null}
+                    </div>
+                  )}
+
+                  <form
+                    onSubmit={handleAddAllowlistSender}
+                    style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}
+                  >
+                    <input
+                      aria-label={`Trusted sender for ${formatCh(selectedCh)}`}
+                      className="adm-input mono"
+                      style={{ flex: '1 1 220px' }}
+                      value={allowlistDraft}
+                      onChange={(e) => setAllowlistDraft(e.target.value)}
+                      placeholder="+17045550199 or trusted@domain.com"
+                    />
+                    <button
+                      type="submit"
+                      className="geo-btn active"
+                      disabled={busyAction !== null || !allowlistDraft.trim()}
+                    >
+                      {busyAction === 'allowlist-add' ? 'Adding...' : 'Add Trusted Sender'}
+                    </button>
+                  </form>
+                </div>
+
                 {pendingReplies && pendingReplies.items.length > 0 ? (
                   <div
                     style={{
@@ -3096,10 +3508,15 @@ export default function AdminConsole({
                     </div>
                     {pendingReplies.items.map((draft) => {
                       const chLabel = `CH ${String(draft.channelNumber ?? selectedCh).padStart(4, '0')}`;
-                      const editState = replyEdits[draft._id] ?? {
+                      const editState: ReplyEditEntry = replyEdits[draft._id] ?? {
                         subject: draft.subject ?? '',
                         body: draft.body,
+                        subjectEdited: false,
+                        bodyEdited: false,
                       };
+                      const canApproveBody = editState.bodyEdited
+                        ? Boolean(editState.body.trim())
+                        : Boolean(draft.body.trim());
                       return (
                         <div key={draft._id} className="adm-comm-row">
                           <div className="adm-comm-meta">
@@ -3109,13 +3526,13 @@ export default function AdminConsole({
                                 ? draft.peerAddress
                                 : draft.maskedPeerAddress}
                             </span>
-                            <div style={{ display: 'flex', gap: 6 }}>
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                               <button
                                 type="button"
                                 className="geo-btn active"
-                                disabled={busyAction !== null || !editState.body.trim()}
+                                disabled={busyAction !== null || !canApproveBody}
                                 aria-label={`Approve ${draft.channel} reply for ${chLabel}`}
-                                onClick={() => handleApproveReply(draft)}
+                                onClick={() => handleApproveReply(draft, false)}
                               >
                                 {busyAction === `approve-${draft._id}`
                                   ? 'Sending...'
@@ -3123,6 +3540,19 @@ export default function AdminConsole({
                                     ? 'Approve & Queue SMS'
                                     : 'Approve & Send Email'}
                               </button>
+                              {revealSecrets && draft.peerAddress ? (
+                                <button
+                                  type="button"
+                                  className="geo-btn"
+                                  disabled={busyAction !== null || !canApproveBody}
+                                  aria-label={`Approve and allowlist ${draft.channel} sender for ${chLabel}`}
+                                  onClick={() => handleApproveReply(draft, true)}
+                                >
+                                  {busyAction === `approve-allow-${draft._id}`
+                                    ? 'Allowlisting...'
+                                    : 'Approve & Allowlist'}
+                                </button>
+                              ) : null}
                               <button
                                 type="button"
                                 className="adm-btn-danger"
@@ -3140,10 +3570,18 @@ export default function AdminConsole({
                               aria-label={`Subject for ${chLabel} reply`}
                               value={editState.subject}
                               onChange={(e) =>
-                                setReplyEdits((prev) => ({
-                                  ...prev,
-                                  [draft._id]: { ...editState, subject: e.target.value },
-                                }))
+                                setReplyEdits((prev) => {
+                                  const cur = prev[draft._id];
+                                  return {
+                                    ...prev,
+                                    [draft._id]: {
+                                      subject: e.target.value,
+                                      body: cur ? cur.body : draft.body,
+                                      subjectEdited: true,
+                                      bodyEdited: cur?.bodyEdited ?? false,
+                                    },
+                                  };
+                                })
                               }
                             />
                           ) : null}
@@ -3154,10 +3592,18 @@ export default function AdminConsole({
                             aria-label={`Reply body for ${chLabel}`}
                             value={editState.body}
                             onChange={(e) =>
-                              setReplyEdits((prev) => ({
-                                ...prev,
-                                [draft._id]: { ...editState, body: e.target.value },
-                              }))
+                              setReplyEdits((prev) => {
+                                const cur = prev[draft._id];
+                                return {
+                                  ...prev,
+                                  [draft._id]: {
+                                    subject: cur ? cur.subject : (draft.subject ?? ''),
+                                    body: e.target.value,
+                                    subjectEdited: cur?.subjectEdited ?? false,
+                                    bodyEdited: true,
+                                  },
+                                };
+                              })
                             }
                           />
                         </div>
@@ -3581,7 +4027,7 @@ function BulkImportModal({
       ? `{\n  "esims": [\n    { "carrier": "US Mobile (Warp)", "phoneNumber": "+17045550244", "iccid": "89014103211118910720", "lpaUri": "LPA:1$rsp.truphone.com$MATCH-01", "channelNumber": 110 }\n  ],\n  "gmails": [\n    { "email": "resident.ch110@gmail.com", "password": "...", "totpSecret": "JBSWY3DPEHPK3PXP", "channelNumber": 110 }\n  ]\n}`
       : format === 'esim_csv'
         ? `# carrier,phoneNumber,iccid,lpaUri,deviceId,channelNumber(optional)\nUS Mobile (Warp),+17045550244,89014103211118910720,LPA:1$rsp.truphone.com$MATCH1,pixel7-01,110`
-        : `# email,password,appPassword,totpSecret,recoveryEmail,channelNumber(optional)\nresident.ch110@gmail.com,Pass123,abcd efgh ijkl mnop,JBSWY3DPEHPK3PXP,ops@mikee.ai,110`;
+        : `# email,password,appPassword,totpSecret,recoveryEmail,channelNumber(optional)\nresident.ch110@gmail.com,Pass123,abcd efgh ijkl mnop,JBSWY3DPEHPK3PXP,recovery.ch110@example.com,110`;
 
   return (
     <div className="adm-modal-scrim" onClick={onClose}>
@@ -3660,40 +4106,90 @@ function ApiReferenceModal({
   onClose: () => void;
 }) {
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://aitown.tv';
-  const snippet = `# 1. Fleet overview
+  const chPad = String(selectedCh).padStart(4, '0');
+  const snippet = `# 1. Health, fleet overview, roster, pool & bindings export
+curl -sS "${origin}/admin-api/health"
 curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/overview"
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/characters?filter=ip_locked&limit=50"
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/characters/detail?ch=${selectedCh}"
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/pool"
+curl -sS -X POST "${origin}/admin-api/pool/import" -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"esims":[],"gmails":[]}'
+curl -sS -X POST "${origin}/admin-api/pool/assign" -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"channelNumber":${selectedCh},"autoPick":true}'
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/export?onlyConnected=1"
 
-# 2. Connect real eSIM to CH ${selectedCh}
+# 2. Connect/disconnect real eSIM & Gmail + live IMAPS/SMTPS verification + TOTP for CH ${selectedCh}
 curl -sS -X POST "${origin}/admin-api/characters/esim" \\
-  -H "Authorization: Bearer $ADMIN_TOKEN" \\
-  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
   -d '{"channelNumber":${selectedCh},"carrier":"US Mobile (Warp)","phoneNumber":"+17045550244","lpaUri":"LPA:1$rsp.truphone.com$MATCH"}'
-
-# 3. Connect real Gmail + TOTP seed to CH ${selectedCh}
+curl -sS -X POST "${origin}/admin-api/characters/esim/disconnect?ch=${selectedCh}" -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"mode":"pool"}'
+curl -sS -X DELETE "${origin}/admin-api/characters/esim?ch=${selectedCh}" -H "Authorization: Bearer $ADMIN_TOKEN"
 curl -sS -X POST "${origin}/admin-api/characters/gmail" \\
-  -H "Authorization: Bearer $ADMIN_TOKEN" \\
-  -H "Content-Type: application/json" \\
-  -d '{"channelNumber":${selectedCh},"email":"resident@gmail.com","totpSecret":"JBSWY3DPEHPK3PXP"}'
-
-# 4. Generate live 6-digit RFC 6238 2FA code for CH ${selectedCh}
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
+  -d '{"channelNumber":${selectedCh},"email":"resident@gmail.com","appPassword":"abcd efgh ijkl mnop","totpSecret":"JBSWY3DPEHPK3PXP","proxyEndpoint":"socks5://198.51.100.10:1080"}'
+curl -sS -X POST "${origin}/admin-api/characters/gmail/disconnect?ch=${selectedCh}" -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"mode":"pool"}'
+curl -sS -X DELETE "${origin}/admin-api/characters/gmail?ch=${selectedCh}" -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -sS -X POST "${origin}/admin-api/characters/gmail/verify?ch=${selectedCh}" -H "Authorization: Bearer $ADMIN_TOKEN"
 curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/characters/totp?ch=${selectedCh}"
 
-# 5. Send real Gmail (SMTPS) or poll inbox (IMAPS) for CH ${selectedCh}
+# 3. Dedicated 1:1 Android phone, power state, sticky-IP/geo-fence lock & Redroid kill-switch bundle
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/devices?ch=${selectedCh}"
+curl -sS -X POST "${origin}/admin-api/devices/configure" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
+  -d '{"channelNumber":${selectedCh},"runtimeKind":"redroid_arm64","egressMode":"socks5_tun2socks","proxyEndpoint":"socks5://198.51.100.10:1080"}'
+curl -sS -X POST "${origin}/admin-api/devices/heartbeat" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
+  -d '{"channelNumber":${selectedCh},"deviceId":"and-ch${chPad}","observedIp":"174.196.88.14","lat":35.2271,"lng":-80.8431,"ipRegionState":"NC","timezone":"America/New_York"}'
+curl -sS -X POST "${origin}/admin-api/devices/power" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
+  -d '{"channelNumber":${selectedCh},"powerState":"booted"}'
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/devices/bundle?ch=${selectedCh}" -o and-ch${chPad}-bundle.json
+curl -sS -X POST "${origin}/admin-api/devices/attach-all" -H "Authorization: Bearer $ADMIN_TOKEN"
+
+# 4. Calendar (.ics) feeds & EXIF-geotagged camera-roll stills
+curl -sS "${origin}/calendar/ch${chPad}.ics" -o ch${chPad}.ics
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/calendar/ics?ch=${selectedCh}&days=7" -o ch${chPad}-admin.ics
+curl -sS -X POST "${origin}/admin-api/calendar/attach-all" -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/photos/manifest?ch=${selectedCh}&count=5"
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/photos/jpeg?ch=${selectedCh}&index=0" -o shot0.jpg
+
+# 5. Real Gmail SMTPS/IMAPS, Gammu SMS outbox, inbound webhooks & US-007 reply allowlist
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/comms/history?ch=${selectedCh}&limit=20"
 curl -sS -X POST "${origin}/admin-api/comms/email/send" \\
   -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
   -d '{"channelNumber":${selectedCh},"toEmail":"peer@domain.com","subject":"Hello","body":"Hi from AI Town"}'
 curl -sS -X POST "${origin}/admin-api/comms/email/poll?ch=${selectedCh}" -H "Authorization: Bearer $ADMIN_TOKEN"
-
-# 6. Queue real SMS & claim outbox from phone-farm Gammu bridge
 curl -sS -X POST "${origin}/admin-api/comms/sms/send" \\
   -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
   -d '{"channelNumber":${selectedCh},"toPhone":"+17043429911","body":"On my way"}'
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/comms/sms-outbox?limit=20"
 curl -sS -X POST "${origin}/admin-api/comms/sms-claim" -H "Authorization: Bearer $ADMIN_TOKEN"
+curl -sS -X POST "${origin}/admin-api/comms/sms-ack" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"commId":"<commId>","status":"sent","externalId":"gammu-1"}'
+curl -sS -X POST "${origin}/admin-api/comms/sms-recover" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"staleAfterMs":300000,"maxAttempts":3}'
+curl -sS -X POST "${origin}/admin-api/comms/inbound" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
+  -d '{"channel":"sms","channelNumber":${selectedCh},"fromAddress":"+17045550199","body":"Running 5 min late"}'
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/comms/pending-replies?ch=${selectedCh}"
+curl -sS -X POST "${origin}/admin-api/comms/approve-reply" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"commId":"<commId>"}'
+curl -sS -X POST "${origin}/admin-api/comms/reject-reply" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"commId":"<commId>","reason":"declined"}'
+curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/comms/reply-allowlist?ch=${selectedCh}"
+curl -sS -X POST "${origin}/admin-api/comms/reply-allowlist" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
+  -d '{"channelNumber":${selectedCh},"allowlist":["+17045550199","trusted@domain.com"]}'
 
-# 7. Fetch 7-day Google Location History (Timeline.json or GPX 1.1) & sync all 1,620 characters
+# 6. Google Location History (Timeline.json / GPX 1.1), live ADB GPS fixes & Takeout import
 curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/location-history?ch=${selectedCh}&days=7"
 curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/location-history/export?ch=${selectedCh}&format=timeline" -o Timeline.json
 curl -sS -H "Authorization: Bearer $ADMIN_TOKEN" "${origin}/admin-api/location-history/export?ch=${selectedCh}&format=gpx" -o track.gpx
+curl -sS -X POST "${origin}/admin-api/location-history/fix" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
+  -d '{"channelNumber":${selectedCh},"deviceId":"and-ch${chPad}","lat":35.2271,"lng":-80.8431,"accuracyM":6,"source":"phone_farm_gps"}'
+curl -sS -X POST "${origin}/admin-api/location-history/import" \\
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" \\
+  -d '{"channelNumber":${selectedCh},"source":"google_takeout","fixes":[{"lat":35.2271,"lng":-80.8431,"timestampMs":1764262800000}]}'
 curl -sS -X POST "${origin}/admin-api/location-history/attach-all" -H "Authorization: Bearer $ADMIN_TOKEN"`;
 
   return (

@@ -32,32 +32,32 @@ crons.interval('enrich resident personas', { minutes: 10 }, internal.geo.life.en
 // Daily paginated stats recount so geo/queries:stats stays O(1) and accurate.
 crons.daily('recount town stats', { hourUTC: 4, minuteUTC: 35 }, internal.geo.sim.recountStats, {});
 
-// C1 — hourly sweep: generate missing episode titles for currently-watched channels.
+// C1 - hourly sweep: generate missing episode titles for currently-watched channels.
 crons.interval('episode sweep', { minutes: 60 }, internal.geo.showbiz.sweepEpisodes, {});
 
-// C2 — viewership decay: recount live sessions + prune stale ones every 45s.
+// C2 - viewership decay: recount live sessions + prune stale ones every 45s.
 crons.interval('viewership decay', { seconds: 45 }, internal.geo.viewers.decayViewership, {});
 
-// B1 — "Reflections on yesterday": rotate 1 resident per ~15 min tick (paced for macmini proxy).
+// B1 - "Reflections on yesterday": rotate 1 resident per ~15 min tick (paced for macmini proxy).
 crons.interval('yesterday reflections', { minutes: 15 }, internal.geo.reflect.reflectTick, {});
 
-// B2 — evolving life goals: evolve ONE resident's goal per ~10 min tick.
+// B2 - evolving life goals: evolve ONE resident's goal per ~10 min tick.
 crons.interval('evolve life goals', { minutes: 10 }, internal.geo.life.evolveGoalTick, {});
 
-// E1 — World Director storylines: advance due beats every 30 min.
+// E1 - World Director storylines: advance due beats every 30 min.
 crons.interval('world director storylines', { minutes: 30 }, internal.geo.director.tick, {});
 
-// D3 — town polls: close expired polls (applies winning option as producer nudge) + daily auto-seed.
+// D3 - town polls: close expired polls (applies winning option as producer nudge) + daily auto-seed.
 crons.interval('close town polls', { minutes: 10 }, internal.geo.polls.closeExpiredPolls, {});
 crons.daily('seed town polls', { hourUTC: 8, minuteUTC: 30 }, internal.geo.polls.seedDailyPolls, {});
 
-// B5 — nightly diary consolidation: ≤10/hub/night rotating subset, dedupe-guarded.
+// B5 - nightly diary consolidation: ≤10/hub/night rotating subset, dedupe-guarded.
 crons.daily('nightly diaries', { hourUTC: 8, minuteUTC: 30 }, internal.geo.nightdiary.nightDiaryTick, {});
 
-// B3 — advance resident story arcs (romance/career/rivalry/family beats).
+// B3 - advance resident story arcs (romance/career/rivalry/family beats).
 crons.interval('story arcs', { minutes: 20 }, internal.geo.arc.tick, {});
 
-// D2 — prune expired watch parties (20-min idle TTL, 4h lifetime cap).
+// D2 - prune expired watch parties (20-min idle TTL, 4h lifetime cap).
 crons.interval('prune watch parties', { minutes: 10 }, internal.geo.parties.pruneParties, {});
 
 // Google Location History: rotate across hubs every 5 min, refreshing live GPS fixes & Timeline checkpoints.
@@ -73,6 +73,22 @@ crons.interval(
   'poll connected character gmails',
   { minutes: 5 },
   internal.geo.realCommsNode.pollConnectedGmailsTick,
+  {},
+);
+
+// Stale SMS outbox & approved Gmail reply recovery every 5 min.
+crons.interval(
+  'recover stale comms',
+  { minutes: 5 },
+  internal.geo.realComms.recoverStaleCommsTick,
+  {},
+);
+
+// Daily retention sweep: prune characterLocationHistory rows older than 30 days.
+crons.daily(
+  'prune old location history',
+  { hourUTC: 4, minuteUTC: 50 },
+  internal.geo.locationHistory.pruneOldLocationHistoryTick,
   {},
 );
 

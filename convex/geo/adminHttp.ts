@@ -306,10 +306,27 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
     handler: withAdminAuth(async (ctx, req, token, url) => {
       const loc = parseLocatorFromUrl(url);
       const body = await parseJsonBody(req);
-      return ctx.runMutation(api.geo.admin.verifyGmailConnection, {
+      const target = {
+        channelNumber:
+          typeof body.channelNumber === 'number' ? body.channelNumber : loc.channelNumber,
+        hubSlug: typeof body.hubSlug === 'string' ? body.hubSlug : loc.hubSlug,
+        idx: typeof body.idx === 'number' ? body.idx : loc.idx,
+      };
+      const secretsParam =
+        url.searchParams.get('secrets') ?? url.searchParams.get('includeSecrets');
+      const includeSecrets =
+        body.includeSecrets === true || secretsParam === '1' || secretsParam === 'true';
+      if (body.offlineOnly === true) {
+        return ctx.runMutation(api.geo.admin.verifyGmailConnection, {
+          token,
+          ...target,
+          includeSecrets,
+        });
+      }
+      return ctx.runAction(api.geo.realCommsNode.testGmailConnection, {
         token,
-        ...loc,
-        ...(body as any),
+        ...target,
+        includeSecrets,
       });
     }),
   });
@@ -352,15 +369,24 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
     handler: withAdminAuth((ctx, _req, token, url) => {
       const hubSlug = url.searchParams.get('hub') ?? url.searchParams.get('hubSlug') ?? undefined;
       const onlyConnectedParam = url.searchParams.get('onlyConnected');
+      const onlyConnected =
+        onlyConnectedParam === null
+          ? true
+          : onlyConnectedParam !== '0' && onlyConnectedParam !== 'false';
       const secretsParam = url.searchParams.get('secrets') ?? url.searchParams.get('includeSecrets');
+      const includeSecrets = secretsParam === '1' || secretsParam === 'true';
+      if (includeSecrets) {
+        return ctx.runMutation(api.geo.admin.exportBindingsWithSecrets, {
+          token,
+          hubSlug: hubSlug || undefined,
+          onlyConnected,
+        });
+      }
       return ctx.runQuery(api.geo.admin.exportBindings, {
         token,
         hubSlug: hubSlug || undefined,
-        onlyConnected:
-          onlyConnectedParam === null
-            ? true
-            : onlyConnectedParam !== '0' && onlyConnectedParam !== 'false',
-        includeSecrets: secretsParam === '1' || secretsParam === 'true',
+        onlyConnected,
+        includeSecrets: false,
       });
     }),
   });
@@ -441,15 +467,39 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
   });
 
   http.route({
+    path: '/admin-api/comms/sms-recover',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation(api.geo.realComms.recoverStaleComms, {
+        token,
+        staleAfterMs:
+          body.staleAfterMs !== undefined && body.staleAfterMs !== null
+            ? Number(body.staleAfterMs)
+            : undefined,
+        maxAttempts:
+          body.maxAttempts !== undefined && body.maxAttempts !== null
+            ? Number(body.maxAttempts)
+            : undefined,
+      });
+    }),
+  });
+
+  http.route({
     path: '/admin-api/comms/inbound',
     method: 'POST',
     handler: withAdminAuth(async (ctx, req, token, url) => {
       const loc = parseLocatorFromUrl(url);
       const body = await parseJsonBody(req);
+      const deviceId =
+        typeof body.deviceId === 'string' && body.deviceId.trim()
+          ? body.deviceId.trim()
+          : url.searchParams.get('deviceId')?.trim() || undefined;
       return ctx.runMutation(api.geo.realComms.ingestInboundComm, {
         token,
         ...loc,
         ...(body as any),
+        ...(deviceId ? { deviceId } : {}),
       });
     }),
   });
@@ -525,6 +575,20 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
         token,
         commId: String(body.commId ?? ''),
         reason: typeof body.reason === 'string' ? body.reason : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/reply-allowlist',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const secretsParam = url.searchParams.get('secrets') ?? url.searchParams.get('includeSecrets');
+      return ctx.runQuery(api.geo.realComms.getCharacterReplyAllowlist, {
+        token,
+        ...loc,
+        includeSecrets: secretsParam === '1' || secretsParam === 'true',
       });
     }),
   });
@@ -787,7 +851,7 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
     method: 'GET',
     handler: withAdminAuth((ctx, _req, token, url) => {
       const loc = parseLocatorFromUrl(url);
-      return ctx.runQuery(api.geo.androidDevices.exportAdminDeviceBundle, {
+      return ctx.runMutation(api.geo.androidDevices.exportAdminDeviceBundle, {
         token,
         ...loc,
       });

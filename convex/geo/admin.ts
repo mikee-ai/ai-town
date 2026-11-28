@@ -23,6 +23,8 @@ import {
 } from './identityVault';
 import { computeLiveGpsFix } from './locationHistoryLogic';
 import {
+  maskIpAddress,
+  maskProxyEndpoint,
   parseSocks5Endpoint,
   resolveCarrierTelephony,
   sanitizeSlotIdentifier,
@@ -31,7 +33,7 @@ import { formatAdminDeviceView } from './androidDevices';
 import { easternMinute } from './sim';
 
 /**
- * AI Town · Carolinas — Character Identity Vault & Admin Backend.
+ * AI Town · Carolinas - Character Identity Vault & Admin Backend.
  *
  * Connects each of the 1,620 residents to:
  *   1. A real MNO/MVNO eSIM (`characterEsims`: NANP E.164 mobile line, ICCID,
@@ -164,7 +166,15 @@ function isEsimRecycleRisk(doc: any, nowMs: number): boolean {
   return false;
 }
 
-function needsAttention(esim: any | undefined, gmail: any | undefined, nowMs: number): boolean {
+function needsAttention(
+  esim: any | undefined,
+  gmail: any | undefined,
+  nowMs: number,
+  dev?: any,
+): boolean {
+  if (dev && String(dev.lockComplianceStatus ?? '').startsWith('blocked_')) {
+    return true;
+  }
   if (esim && (esim.status === 'suspended' || isEsimRecycleRisk(esim, nowMs))) {
     return true;
   }
@@ -177,6 +187,33 @@ function needsAttention(esim: any | undefined, gmail: any | undefined, nowMs: nu
     return true;
   }
   return false;
+}
+
+function isDeviceConfigured(dev: any): boolean {
+  if (!dev) return false;
+  const chPad = String(dev.channelNumber ?? 0).padStart(4, '0');
+  const defaultModemSlot = `modem-ch${chPad}`;
+  return Boolean(
+    dev.pinnedExitIp ||
+      dev.stickyIpCidr ||
+      dev.proxyEndpoint ||
+      dev.lastObservedIp ||
+      (dev.lockComplianceStatus && dev.lockComplianceStatus !== 'pending_egress') ||
+      (dev.powerState && dev.powerState !== 'hibernated') ||
+      (dev.runtimeKind && dev.runtimeKind !== 'redroid_arm64') ||
+      (dev.egressMode && dev.egressMode !== 'lte_modem_netns') ||
+      (dev.modemSlot && dev.modemSlot !== defaultModemSlot),
+  );
+}
+
+function formatCharacterListDevice(dev: any) {
+  if (!dev) return null;
+  return {
+    deviceId: dev.deviceId as string,
+    lockComplianceStatus: dev.lockComplianceStatus as string,
+    powerState: dev.powerState as string,
+    maskedPinnedExitIp: maskIpAddress(dev.pinnedExitIp),
+  };
 }
 
 export interface EsimView {
@@ -262,7 +299,7 @@ export interface GmailView {
   localGuideLevel: number | undefined;
   warmupStatus: GmailWarmupStatus;
   challengeCount: number;
-  proxyEndpoint: string | undefined;
+  maskedProxyEndpoint: string | undefined;
   deviceId: string | undefined;
   lastVerifiedAt: number | undefined;
   verificationState: string | undefined;
@@ -270,6 +307,7 @@ export interface GmailView {
   lastInboxPollStatus: string | undefined;
   notes: string | undefined;
   updatedAt: number;
+  proxyEndpoint?: string;
   password?: string;
   appPassword?: string;
   totpSecret?: string;
@@ -298,7 +336,7 @@ export function formatGmailView(doc: any, includeSecrets = false): GmailView | n
     localGuideLevel: doc.localGuideLevel as number | undefined,
     warmupStatus: doc.warmupStatus as GmailWarmupStatus,
     challengeCount: doc.challengeCount as number,
-    proxyEndpoint: doc.proxyEndpoint as string | undefined,
+    maskedProxyEndpoint: maskProxyEndpoint(doc.proxyEndpoint),
     deviceId: doc.deviceId as string | undefined,
     lastVerifiedAt: doc.lastVerifiedAt as number | undefined,
     verificationState: doc.verificationState as string | undefined,
@@ -310,6 +348,7 @@ export function formatGmailView(doc: any, includeSecrets = false): GmailView | n
   if (!includeSecrets) return base;
   return {
     ...base,
+    proxyEndpoint: doc.proxyEndpoint as string | undefined,
     password: doc.password as string | undefined,
     appPassword: doc.appPassword as string | undefined,
     totpSecret: doc.totpSecret as string | undefined,
@@ -398,6 +437,56 @@ export async function writeAudit(
   });
 }
 
+async function resetDetachedEsimOnDevice(
+  db: DatabaseWriter,
+  hubSlug: string,
+  idx: number,
+  fallbackChNum: number | undefined,
+  actor: string | undefined,
+  nowMs: number,
+): Promise<void> {
+  const dev = await db
+    .query('characterDevices')
+    .withIndex('character', (q) => q.eq('hubSlug', hubSlug).eq('idx', idx))
+    .first();
+  if (!dev) return;
+  const defaultTel = resolveCarrierTelephony(undefined);
+  const chPad = String(dev.channelNumber ?? fallbackChNum ?? 1).padStart(4, '0');
+  await db.patch(dev._id, {
+    mccMnc: defaultTel.mccMnc,
+    simOperatorName: defaultTel.operatorAlpha,
+    expectedAsn: defaultTel.defaultAsn,
+    modemSlot: `modem-ch${chPad}`,
+    updatedAt: nowMs,
+    updatedBy: actor ?? 'admin',
+  });
+}
+
+async function resetDetachedGmailOnDevice(
+  db: DatabaseWriter,
+  hubSlug: string,
+  idx: number,
+  detachedProxyEndpoints: Array<string | undefined>,
+  actor: string | undefined,
+  nowMs: number,
+): Promise<void> {
+  const matchingSet = new Set(
+    detachedProxyEndpoints.map((p) => p?.trim()).filter((p): p is string => Boolean(p)),
+  );
+  if (!matchingSet.size) return;
+  const dev = await db
+    .query('characterDevices')
+    .withIndex('character', (q) => q.eq('hubSlug', hubSlug).eq('idx', idx))
+    .first();
+  if (!dev || !dev.proxyEndpoint || !matchingSet.has(dev.proxyEndpoint.trim())) return;
+  await db.patch(dev._id, {
+    proxyEndpoint: undefined,
+    egressMode: dev.egressMode === 'socks5_tun2socks' ? 'lte_modem_netns' : dev.egressMode,
+    updatedAt: nowMs,
+    updatedBy: actor ?? 'admin',
+  });
+}
+
 async function detachPreviousCharacterEsim(
   db: DatabaseWriter,
   esimDoc: any,
@@ -415,6 +504,14 @@ async function detachPreviousCharacterEsim(
       profileUpdatedBy: 'admin',
     });
   }
+  await resetDetachedEsimOnDevice(
+    db,
+    esimDoc.hubSlug,
+    esimDoc.idx,
+    prevResident?.channelNumber ?? esimDoc.channelNumber,
+    'admin',
+    nowMs,
+  );
 }
 
 async function detachPreviousCharacterGmail(
@@ -434,6 +531,14 @@ async function detachPreviousCharacterGmail(
       profileUpdatedBy: 'admin',
     });
   }
+  await resetDetachedGmailOnDevice(
+    db,
+    gmailDoc.hubSlug,
+    gmailDoc.idx,
+    [gmailDoc.proxyEndpoint],
+    'admin',
+    nowMs,
+  );
 }
 
 function computeGmailVerificationState(doc: {
@@ -453,7 +558,7 @@ function computeGmailVerificationState(doc: {
 
 export const adminHandlers = {
   async overview(db: DatabaseReader, nowMs: number = Date.now()) {
-    const [hubs, esims, gmails, pendingReplies, lockedDevices] = await Promise.all([
+    const [hubs, esims, gmails, pendingReplies, allDevices] = await Promise.all([
       db.query('hubs').collect(),
       db.query('characterEsims').collect(),
       db.query('characterGmails').collect(),
@@ -461,11 +566,15 @@ export const adminHandlers = {
         .query('characterComms')
         .withIndex('statusTime', (q) => q.eq('status', 'pending_approval'))
         .collect(),
-      db
-        .query('characterDevices')
-        .withIndex('lockStatus', (q) => q.eq('lockComplianceStatus', 'verified_locked'))
-        .collect(),
+      db.query('characterDevices').collect(),
     ]);
+
+    let ipGeoLockedCount = 0;
+    let blockedDevicesCount = 0;
+    for (const d of allDevices) {
+      if (d.lockComplianceStatus === 'verified_locked') ipGeoLockedCount++;
+      else if (String(d.lockComplianceStatus ?? '').startsWith('blocked_')) blockedDevicesCount++;
+    }
 
     const sortedHubs = [...hubs].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
     const totalCharacters = sortedHubs.reduce((sum, h) => sum + (h.agentCount ?? 0), 0);
@@ -561,7 +670,8 @@ export const adminHandlers = {
       locationHistoryConnected,
       calendarConnected,
       androidDevicesConnected,
-      ipGeoLockedCount: lockedDevices.length,
+      ipGeoLockedCount,
+      blockedDevicesCount,
       pendingRepliesCount: pendingReplies.length,
       esimPoolUnassigned,
       gmailPoolUnassigned,
@@ -588,9 +698,10 @@ export const adminHandlers = {
     const filter = (args.filter ?? 'all').trim().toLowerCase();
     const qRaw = (args.search ?? '').trim().toLowerCase();
 
-    const [esims, gmails, hubs] = await Promise.all([
+    const [esims, gmails, devices, hubs] = await Promise.all([
       db.query('characterEsims').collect(),
       db.query('characterGmails').collect(),
+      db.query('characterDevices').collect(),
       db.query('hubs').collect(),
     ]);
     const hubBySlug = new Map(hubs.map((h) => [h.slug, h]));
@@ -606,6 +717,12 @@ export const adminHandlers = {
     for (const g of gmails) {
       if (isGmailBound(g)) {
         gmailByKey.set(charKey(g.hubSlug!, g.idx!), g);
+      }
+    }
+    const deviceByKey = new Map<string, any>();
+    for (const d of devices) {
+      if (d.hubSlug !== undefined && d.idx !== undefined) {
+        deviceByKey.set(charKey(d.hubSlug, d.idx), d);
       }
     }
 
@@ -627,13 +744,15 @@ export const adminHandlers = {
             const key = charKey(r.hubSlug, r.idx);
             const esim = esimByKey.get(key);
             const gmail = gmailByKey.get(key);
+            const dev = deviceByKey.get(key);
             return {
               character: formatCharacterSummary(r, hubBySlug.get(r.hubSlug), simMin),
               channelNumber: r.channelNumber,
               esim: formatEsimView(esim, false),
               gmail: formatGmailView(gmail, false),
+              device: formatCharacterListDevice(dev),
               fullyConnected: Boolean(esim && gmail),
-              attention: needsAttention(esim, gmail, nowMs),
+              attention: needsAttention(esim, gmail, nowMs, dev),
             };
           }),
         };
@@ -646,18 +765,35 @@ export const adminHandlers = {
         .query('townsfolk')
         .withIndex('hub', (q) => q.eq('hubSlug', args.hubSlug!))
         .collect();
-    } else if (!qRaw && (filter === 'fully_connected' || filter === 'attention')) {
+    } else if (
+      !qRaw &&
+      (filter === 'fully_connected' ||
+        filter === 'attention' ||
+        filter === 'ip_locked' ||
+        filter === 'blocked')
+    ) {
       const candidateKeys = new Set<string>();
       if (filter === 'fully_connected') {
         for (const k of esimByKey.keys()) {
           if (gmailByKey.has(k)) candidateKeys.add(k);
         }
+      } else if (filter === 'ip_locked') {
+        for (const [k, d] of deviceByKey.entries()) {
+          if (d.lockComplianceStatus === 'verified_locked') candidateKeys.add(k);
+        }
+      } else if (filter === 'blocked') {
+        for (const [k, d] of deviceByKey.entries()) {
+          if (String(d.lockComplianceStatus ?? '').startsWith('blocked_')) candidateKeys.add(k);
+        }
       } else {
         for (const [k, e] of esimByKey.entries()) {
-          if (needsAttention(e, gmailByKey.get(k), nowMs)) candidateKeys.add(k);
+          if (needsAttention(e, gmailByKey.get(k), nowMs, deviceByKey.get(k))) candidateKeys.add(k);
         }
         for (const [k, g] of gmailByKey.entries()) {
-          if (needsAttention(esimByKey.get(k), g, nowMs)) candidateKeys.add(k);
+          if (needsAttention(esimByKey.get(k), g, nowMs, deviceByKey.get(k))) candidateKeys.add(k);
+        }
+        for (const [k, d] of deviceByKey.entries()) {
+          if (needsAttention(esimByKey.get(k), gmailByKey.get(k), nowMs, d)) candidateKeys.add(k);
         }
       }
       const docs = await Promise.all(
@@ -681,6 +817,7 @@ export const adminHandlers = {
       channelNumber: number | undefined;
       esim: ReturnType<typeof formatEsimView>;
       gmail: ReturnType<typeof formatGmailView>;
+      device: ReturnType<typeof formatCharacterListDevice>;
       fullyConnected: boolean;
       attention: boolean;
     }> = [];
@@ -693,16 +830,21 @@ export const adminHandlers = {
       const key = charKey(r.hubSlug, r.idx);
       const esim = esimByKey.get(key);
       const gmail = gmailByKey.get(key);
+      const dev = deviceByKey.get(key);
       const hasEsim = Boolean(esim);
       const hasGmail = Boolean(gmail);
       const full = hasEsim && hasGmail;
-      const attn = needsAttention(esim, gmail, nowMs);
+      const attn = needsAttention(esim, gmail, nowMs, dev);
+      const lockStatus = String(dev?.lockComplianceStatus ?? 'pending_egress');
 
       if (filter === 'fully_connected' && !full) continue;
       if (filter === 'missing_esim' && hasEsim) continue;
       if (filter === 'missing_gmail' && hasGmail) continue;
       if (filter === 'unconnected' && (hasEsim || hasGmail)) continue;
       if (filter === 'attention' && !attn) continue;
+      if (filter === 'ip_locked' && lockStatus !== 'verified_locked') continue;
+      if (filter === 'ip_unlocked' && lockStatus !== 'pending_egress') continue;
+      if (filter === 'blocked' && !lockStatus.startsWith('blocked_')) continue;
 
       if (qRaw) {
         if (exactChNum !== null) {
@@ -724,6 +866,8 @@ export const adminHandlers = {
             gmail?.email,
             gmail?.inboxKey,
             gmail?.deviceId,
+            dev?.deviceId,
+            dev?.modemSlot,
           ]
             .filter(Boolean)
             .join(' ')
@@ -741,6 +885,7 @@ export const adminHandlers = {
         channelNumber: r.channelNumber,
         esim: formatEsimView(esim, false),
         gmail: formatGmailView(gmail, false),
+        device: formatCharacterListDevice(dev),
         fullyConnected: full,
         attention: attn,
       });
@@ -1145,6 +1290,15 @@ export const adminHandlers = {
       profileUpdatedBy: 'admin',
     });
 
+    await resetDetachedEsimOnDevice(
+      db,
+      resident.hubSlug,
+      resident.idx,
+      resident.channelNumber,
+      args.actor,
+      nowMs,
+    );
+
     await writeAudit(db, {
       action: 'disconnect_esim',
       actor: args.actor,
@@ -1323,6 +1477,22 @@ export const adminHandlers = {
       throw new Error('proxyEndpoint must be a valid socks5://host:port URL');
     }
 
+    const existingDevice = await db
+      .query('characterDevices')
+      .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+      .first();
+
+    const explicitDeviceId = cleanOptionalText(args.deviceId, 80);
+    if (existingDevice && explicitDeviceId && explicitDeviceId !== existingDevice.deviceId) {
+      throw new Error(
+        `One-Device Law (L3): Gmail deviceId "${explicitDeviceId}" mismatches character handset "${existingDevice.deviceId}"`,
+      );
+    }
+    const resolvedDeviceId =
+      explicitDeviceId ??
+      existingDevice?.deviceId ??
+      (args.deviceId === '' ? undefined : reusableRecord?.deviceId);
+
     const recordPayload = {
       hubSlug: resident.hubSlug,
       idx: resident.idx,
@@ -1349,10 +1519,7 @@ export const adminHandlers = {
           ? Math.max(0, Math.floor(args.challengeCount))
           : reusableRecord?.challengeCount ?? 0,
       proxyEndpoint: resolvedProxyEndpoint,
-      deviceId:
-        args.deviceId === ''
-          ? undefined
-          : cleanOptionalText(args.deviceId, 80) ?? reusableRecord?.deviceId,
+      deviceId: resolvedDeviceId,
       lastVerifiedAt: reusableRecord?.lastVerifiedAt,
       verificationState,
       notes:
@@ -1381,19 +1548,17 @@ export const adminHandlers = {
       profileUpdatedBy: 'admin',
     });
 
-    if (resolvedProxyEndpoint !== undefined || args.proxyEndpoint === '') {
-      const existingDevice = await db
-        .query('characterDevices')
-        .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
-        .first();
-      if (existingDevice) {
-        await db.patch(existingDevice._id, {
-          proxyEndpoint: resolvedProxyEndpoint,
-          egressMode: resolvedProxyEndpoint ? 'socks5_tun2socks' : existingDevice.egressMode,
-          updatedAt: nowMs,
-          updatedBy: args.actor ?? 'admin',
-        });
-      }
+    if (existingDevice && (resolvedProxyEndpoint !== undefined || args.proxyEndpoint === '')) {
+      await db.patch(existingDevice._id, {
+        proxyEndpoint: resolvedProxyEndpoint,
+        egressMode: resolvedProxyEndpoint
+          ? 'socks5_tun2socks'
+          : existingDevice.egressMode === 'socks5_tun2socks'
+            ? 'lte_modem_netns'
+            : existingDevice.egressMode,
+        updatedAt: nowMs,
+        updatedBy: args.actor ?? 'admin',
+      });
     }
 
     await writeAudit(db, {
@@ -1465,6 +1630,15 @@ export const adminHandlers = {
       profileUpdatedBy: 'admin',
     });
 
+    await resetDetachedGmailOnDevice(
+      db,
+      resident.hubSlug,
+      resident.idx,
+      rows.map((r) => r.proxyEndpoint as string | undefined),
+      args.actor,
+      nowMs,
+    );
+
     await writeAudit(db, {
       action: 'disconnect_gmail',
       actor: args.actor,
@@ -1485,7 +1659,7 @@ export const adminHandlers = {
 
   async verifyGmailConnection(
     db: DatabaseWriter,
-    args: CharacterLocator & { actor?: string; nowMs?: number },
+    args: CharacterLocator & { includeSecrets?: boolean; actor?: string; nowMs?: number },
   ) {
     const nowMs = args.nowMs ?? Date.now();
     const resident = await resolveResident(db, args);
@@ -1498,9 +1672,10 @@ export const adminHandlers = {
       throw new Error(`No Gmail account connected to ${resident.name}`);
     }
 
-    let totp: { code: string; periodSeconds: number; remainingSeconds: number } | null = null;
+    let generatedTotp: { code: string; periodSeconds: number; remainingSeconds: number } | null =
+      null;
     if (activeGmail.totpSecret) {
-      totp = generateTotpCode(activeGmail.totpSecret, nowMs);
+      generatedTotp = generateTotpCode(activeGmail.totpSecret, nowMs);
     }
 
     const verificationState = computeGmailVerificationState(activeGmail);
@@ -1509,7 +1684,7 @@ export const adminHandlers = {
       hasPassword: Boolean(activeGmail.password),
       hasAppPassword: Boolean(activeGmail.appPassword),
       hasTotpSecret: Boolean(activeGmail.totpSecret),
-      totpCodeGenerated: Boolean(totp?.code),
+      totpCodeGenerated: Boolean(generatedTotp?.code),
       hasOauthRefreshToken: Boolean(activeGmail.oauthRefreshToken),
       hasRecoveryPhone: Boolean(activeGmail.recoveryPhone),
       hasRecoveryEmail: Boolean(activeGmail.recoveryEmail),
@@ -1532,7 +1707,7 @@ export const adminHandlers = {
       details: {
         email: activeGmail.email,
         verificationState,
-        totpReady: Boolean(totp),
+        totpReady: Boolean(generatedTotp),
       },
       nowMs,
     });
@@ -1543,7 +1718,7 @@ export const adminHandlers = {
       verificationState,
       verifiedAt: nowMs,
       checks,
-      totp,
+      totp: args.includeSecrets ? generatedTotp : null,
     };
   },
 
@@ -1922,11 +2097,12 @@ export const adminHandlers = {
   },
 
   async exportBindings(
-    db: DatabaseReader,
+    db: DatabaseReader | DatabaseWriter,
     args: {
       hubSlug?: string;
       onlyConnected?: boolean;
       includeSecrets?: boolean;
+      actor?: string;
       nowMs?: number;
     },
   ) {
@@ -1934,9 +2110,11 @@ export const adminHandlers = {
     const onlyConnected = args.onlyConnected !== false;
     const includeSecrets = Boolean(args.includeSecrets);
 
-    const [esims, gmails, hubs] = await Promise.all([
+    const [esims, gmails, devices, replyPolicies, hubs] = await Promise.all([
       db.query('characterEsims').collect(),
       db.query('characterGmails').collect(),
+      db.query('characterDevices').collect(),
+      db.query('characterReplyPolicies').collect(),
       db.query('hubs').collect(),
     ]);
     const hubBySlug = new Map(hubs.map((h) => [h.slug, h]));
@@ -1954,10 +2132,31 @@ export const adminHandlers = {
         gmailByKey.set(charKey(g.hubSlug!, g.idx!), g);
       }
     }
+    const deviceByKey = new Map<string, any>();
+    const configuredDeviceKeys = new Set<string>();
+    for (const d of devices) {
+      if (d.hubSlug !== undefined && d.idx !== undefined && (!args.hubSlug || d.hubSlug === args.hubSlug)) {
+        const key = charKey(d.hubSlug, d.idx);
+        deviceByKey.set(key, d);
+        if (isDeviceConfigured(d)) {
+          configuredDeviceKeys.add(key);
+        }
+      }
+    }
+    const policyByKey = new Map<string, any>();
+    for (const p of replyPolicies) {
+      if (p.hubSlug !== undefined && p.idx !== undefined && (!args.hubSlug || p.hubSlug === args.hubSlug)) {
+        policyByKey.set(charKey(p.hubSlug, p.idx), p);
+      }
+    }
 
     let residents: any[];
     if (onlyConnected) {
-      const keys = new Set<string>([...esimByKey.keys(), ...gmailByKey.keys()]);
+      const keys = new Set<string>([
+        ...esimByKey.keys(),
+        ...gmailByKey.keys(),
+        ...configuredDeviceKeys,
+      ]);
       const docs = await Promise.all(
         [...keys].map((k) => {
           const [hubSlug, idxStr] = k.split(':');
@@ -1979,12 +2178,28 @@ export const adminHandlers = {
 
     residents.sort((a, b) => (a.channelNumber ?? 999999) - (b.channelNumber ?? 999999));
 
+    if (includeSecrets && typeof (db as any).insert === 'function') {
+      await writeAudit(db as DatabaseWriter, {
+        action: 'export_bindings_secrets',
+        actor: args.actor ?? 'admin',
+        hubSlug: args.hubSlug,
+        details: {
+          count: residents.length,
+          onlyConnected,
+          includeSecrets: true,
+        },
+        nowMs,
+      });
+    }
+
     return {
       exportedAt: nowMs,
       includeSecrets,
       count: residents.length,
       bindings: residents.map((r) => {
         const key = charKey(r.hubSlug, r.idx);
+        const summary = formatCharacterSummary(r, hubBySlug.get(r.hubSlug), simMin);
+        const rawAllowlist: string[] = policyByKey.get(key)?.allowlist ?? [];
         return {
           channelNumber: r.channelNumber,
           hubSlug: r.hubSlug,
@@ -1992,8 +2207,21 @@ export const adminHandlers = {
           idx: r.idx,
           name: r.name,
           role: r.role,
+          locationHistoryAttached: summary.locationHistoryAttached,
+          lastGpsLat: summary.lastGpsLat,
+          lastGpsLng: summary.lastGpsLng,
+          lastGpsPlace: summary.lastGpsPlace,
+          googleCalendarId: r.googleCalendarId as string | undefined,
+          androidDeviceAttached: summary.androidDeviceAttached,
+          handsetModel: summary.handsetModel,
           esim: formatEsimView(esimByKey.get(key), includeSecrets),
           gmail: formatGmailView(gmailByKey.get(key), includeSecrets),
+          device: formatAdminDeviceView(deviceByKey.get(key), includeSecrets),
+          replyAllowlist: includeSecrets
+            ? rawAllowlist
+            : rawAllowlist.map(
+                (entry) => (entry.includes('@') ? maskEmail(entry) : maskPhone(entry)) ?? '***',
+              ),
         };
       }),
     };
@@ -2208,6 +2436,7 @@ export const verifyGmailConnection = mutation({
     channelNumber: v.optional(v.number()),
     hubSlug: v.optional(v.string()),
     idx: v.optional(v.number()),
+    includeSecrets: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     requireAdminToken(args.token);
@@ -2305,6 +2534,29 @@ export const exportBindings = query({
   },
   handler: async (ctx, args) => {
     requireAdminToken(args.token);
-    return adminHandlers.exportBindings(ctx.db, args);
+    if (args.includeSecrets) {
+      throw new Error('Unmasked secret export requires audited exportBindingsWithSecrets mutation');
+    }
+    return adminHandlers.exportBindings(ctx.db, {
+      ...args,
+      includeSecrets: false,
+    });
+  },
+});
+
+export const exportBindingsWithSecrets = mutation({
+  args: {
+    token: v.string(),
+    hubSlug: v.optional(v.string()),
+    onlyConnected: v.optional(v.boolean()),
+  },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token);
+    return adminHandlers.exportBindings(ctx.db, {
+      hubSlug: args.hubSlug,
+      onlyConnected: args.onlyConnected,
+      includeSecrets: true,
+      actor: 'admin',
+    });
   },
 });

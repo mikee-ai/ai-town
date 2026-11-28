@@ -366,7 +366,41 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
       nowMs,
     });
 
-    // 1. IMAPS background poll selector picks due active Gmail with credentials
+    // Fail-closed (P8): without a provisioned characterDevices row + socks5:// tunnel, poll queue returns 0
+    const dueWithoutDevice = await realCommsHandlers.listGmailAccountsDueForPoll(db, {
+      nowMs: nowMs + 500,
+      minIntervalMs: 240_000,
+      limit: 3,
+    });
+    expect(dueWithoutDevice).toHaveLength(0);
+
+    await db.insert('characterDevices', {
+      hubSlug: 'charlotte',
+      idx: 1,
+      channelNumber: 110,
+      deviceId: 'and-ch0110',
+      runtimeKind: 'redroid_arm64',
+      powerState: 'booted',
+      modemSlot: 'phone-1',
+      proxyEndpoint: 'socks5://198.51.100.10:1080',
+      lockComplianceStatus: 'verified_locked',
+      timezone: 'America/New_York',
+      geoLock: {
+        hubSlug: 'charlotte',
+        state: 'NC',
+        latMin: 34.9,
+        latMax: 35.42,
+        lngMin: -81.08,
+        lngMax: -80.62,
+        homeLat: 35.227,
+        homeLng: -80.843,
+      },
+      createdAt: nowMs,
+      updatedAt: nowMs,
+      updatedBy: 'admin',
+    });
+
+    // 1. IMAPS background poll selector picks due active Gmail with provisioned SOCKS5 tunnel
     const dueInitial = await realCommsHandlers.listGmailAccountsDueForPoll(db, {
       nowMs: nowMs + 1000,
       minIntervalMs: 240_000,
@@ -523,5 +557,524 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
       limit: 3,
     });
     expect(dueWhenChallenged).toHaveLength(0);
+  });
+
+  test('FG-2: falls back SMS deviceId to modemSlot/deviceId, routes inbound by deviceId, tracks claim attempts, and recovers stale comms', async () => {
+    const db = createSeededDb() as any;
+    const nowMs = 1_760_020_000_000;
+    const scheduled: any[] = [];
+    const fakeScheduler = {
+      runAfter: async (delayMs: number, fn: any, args: any) => {
+        scheduled.push({ delayMs, fn, args });
+      },
+    };
+
+    await db.insert('characterDevices', {
+      hubSlug: 'charlotte',
+      idx: 1,
+      channelNumber: 110,
+      deviceId: 'and-ch0110',
+      runtimeKind: 'redroid_arm64',
+      powerState: 'booted',
+      modemSlot: 'modem-ch0110',
+      lockComplianceStatus: 'verified_locked',
+      timezone: 'America/New_York',
+      geoLock: {
+        hubSlug: 'charlotte',
+        state: 'NC',
+        latMin: 34.9,
+        latMax: 35.42,
+        lngMin: -81.08,
+        lngMax: -80.62,
+        homeLat: 35.227,
+        homeLng: -80.843,
+      },
+      createdAt: nowMs,
+      updatedAt: nowMs,
+      updatedBy: 'admin',
+    });
+
+    // Connect eSIM WITHOUT explicit deviceId -> should fall back to characterDevices.modemSlot
+    await adminHandlers.connectEsim(db, {
+      channelNumber: 110,
+      carrier: 'Tello',
+      phoneNumber: '+17043428819',
+      status: 'active',
+      nowMs,
+    });
+
+    const queuedSms = await realCommsHandlers.queueCharacterSms(db, {
+      channelNumber: 110,
+      toPhone: '+17043429911',
+      body: 'Testing modemSlot fallback.',
+      nowMs: nowMs + 1000,
+    });
+    expect(queuedSms.deviceId).toBe('modem-ch0110');
+
+    // Inbound SMS routed purely by gammu-smsd PHONE_ID (`deviceId: 'modem-ch0110'`), omitting channelNumber & toAddress
+    const inboundByModem = await realCommsHandlers.ingestInboundComm(db, fakeScheduler, {
+      channel: 'sms',
+      deviceId: 'modem-ch0110',
+      fromAddress: '+17043427711',
+      body: 'Inbound via gammu PHONE_ID!',
+      externalId: 'gammu-phoneid-1',
+      nowMs: nowMs + 2000,
+    });
+    expect(inboundByModem.deduplicated).toBe(false);
+    expect(inboundByModem.comm.channelNumber).toBe(110);
+
+    const draftReply = await realCommsHandlers.recordAutoReplyDraft(db, {
+      inboundCommId: inboundByModem.comm._id,
+      body: 'Got your text on my modem!',
+      nowMs: nowMs + 3000,
+    });
+    expect(draftReply.deviceId).toBe('modem-ch0110');
+    const approvedReply = await realCommsHandlers.approveCharacterReply(db, {
+      commId: draftReply._id,
+      nowMs: nowMs + 4000,
+    });
+    expect(approvedReply.deviceId).toBe('modem-ch0110');
+
+    // Claiming outbox tracks attempts & claimedAt; stuck sending > 5m shows up in stuckSendingCount & recovers up to 3 attempts
+    const claim1 = await realCommsHandlers.claimSmsOutbox(db, {
+      deviceId: 'modem-ch0110',
+      limit: 1,
+      nowMs: nowMs + 5000,
+    });
+    expect(claim1.count).toBe(1);
+    const smsDocId = claim1.items[0].commId;
+    const rawAfterClaim1 = await db.get(smsDocId);
+    expect(rawAfterClaim1.attempts).toBe(1);
+    expect(rawAfterClaim1.claimedAt).toBe(nowMs + 5000);
+
+    const outboxStuckView = await (realCommsHandlers.listSmsOutbox as any)(db, {
+      deviceId: 'modem-ch0110',
+      nowMs: nowMs + 310_000,
+    });
+    expect(outboxStuckView.stuckSendingCount).toBe(1);
+
+    // Recovery #1 (attempts=1 < 3 -> requeued)
+    const rec1 = await (realCommsHandlers as any).recoverStaleComms(db, fakeScheduler, {
+      nowMs: nowMs + 310_000,
+    });
+    expect(rec1.smsRequeued).toBe(1);
+    expect((await db.get(smsDocId)).status).toBe('queued');
+
+    // Claim #2 & #3 -> after 3rd stuck attempt, recoverStaleComms marks failed
+    await realCommsHandlers.claimSmsOutbox(db, { deviceId: 'modem-ch0110', limit: 1, nowMs: nowMs + 320_000 });
+    await (realCommsHandlers as any).recoverStaleComms(db, fakeScheduler, { nowMs: nowMs + 630_000 });
+    await realCommsHandlers.claimSmsOutbox(db, { deviceId: 'modem-ch0110', limit: 1, nowMs: nowMs + 640_000 });
+    expect((await db.get(smsDocId)).attempts).toBe(3);
+
+    const recFail = await (realCommsHandlers as any).recoverStaleComms(db, fakeScheduler, {
+      nowMs: nowMs + 950_000,
+    });
+    expect(recFail.smsFailed).toBe(1);
+    expect((await db.get(smsDocId)).status).toBe('failed');
+
+    // Stranded 'approved' Gmail reply retries up to 3 attempts via scheduler, then marks failed
+    const strandedGmailId = await db.insert('characterComms', {
+      hubSlug: 'charlotte',
+      idx: 1,
+      channelNumber: 110,
+      characterName: 'Elena Vance',
+      direction: 'outbound',
+      channel: 'gmail',
+      peerAddress: 'friend@example.org',
+      subject: 'Re: Hi',
+      body: 'Checking in.',
+      status: 'approved',
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    });
+    scheduled.length = 0;
+
+    const gRec1 = await (realCommsHandlers as any).recoverStaleComms(db, fakeScheduler, {
+      nowMs: nowMs + 305_000,
+    });
+    expect(gRec1.gmailRetried).toBe(1);
+    expect(scheduled).toHaveLength(1);
+    expect(scheduled[0].args).toEqual({ commId: strandedGmailId });
+
+    await (realCommsHandlers as any).recoverStaleComms(db, fakeScheduler, { nowMs: nowMs + 610_000 });
+    await (realCommsHandlers as any).recoverStaleComms(db, fakeScheduler, { nowMs: nowMs + 915_000 });
+    const gRecFail = await (realCommsHandlers as any).recoverStaleComms(db, fakeScheduler, {
+      nowMs: nowMs + 1_220_000,
+    });
+    expect(gRecFail.gmailFailed).toBe(1);
+    expect(gRecFail.failedCount).toBe(1);
+    expect(gRecFail.scannedCount).toBeGreaterThanOrEqual(1);
+    expect((await db.get(strandedGmailId)).status).toBe('failed');
+
+    // Atomic claimApprovedGmailForSend prevents duplicate concurrent SMTPS dispatches
+    const dupGuardGmailId = await db.insert('characterComms', {
+      hubSlug: 'charlotte',
+      idx: 1,
+      channelNumber: 110,
+      characterName: 'Elena Vance',
+      direction: 'outbound',
+      channel: 'gmail',
+      peerAddress: 'friend@example.org',
+      subject: 'Re: Once only',
+      body: 'Idempotent send.',
+      status: 'approved',
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    });
+    const firstClaim = await (realCommsHandlers as any).claimApprovedGmailForSend(db, {
+      commId: dupGuardGmailId,
+      nowMs: nowMs + 1_230_000,
+    });
+    expect(firstClaim.claimed).toBe(true);
+    const secondClaim = await (realCommsHandlers as any).claimApprovedGmailForSend(db, {
+      commId: dupGuardGmailId,
+      nowMs: nowMs + 1_230_100,
+    });
+    expect(secondClaim.claimed).toBe(false);
+    expect(secondClaim.status).toBe('sending');
+
+    // Stale 'sending' Gmail respects custom maxAttempts=1 -> marks failed immediately
+    const customMaxRes = await (realCommsHandlers as any).recoverStaleComms(db, fakeScheduler, {
+      nowMs: nowMs + 1_600_000,
+      maxAttempts: 1,
+    });
+    expect(customMaxRes.gmailFailed).toBe(1);
+    expect(customMaxRes.failedCount).toBe(1);
+    expect((await db.get(dupGuardGmailId)).status).toBe('failed');
+  });
+
+  test('FG-2: realCommsNode enforces socks5:// proxy (P8), probes SOCKS5 exit IP with 5m cache, and runs live testGmailConnection', async () => {
+    const { execFileSync } = await import('node:child_process');
+    const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const net = await import('node:net');
+    const tls = await import('node:tls');
+
+    const realCommsNode: any = await import('./realCommsNode');
+    expect(typeof realCommsNode.probeSocks5ExitIdentity).toBe('function');
+    expect(typeof realCommsNode.testGmailConnection).toBe('function');
+
+    // Generate ephemeral self-signed TLS keypair for local offline mock ipinfo/IMAPS/SMTPS servers
+    const certDir = mkdtempSync(join(tmpdir(), 'fg2-tls-'));
+    const keyPath = join(certDir, 'key.pem');
+    const certPath = join(certDir, 'cert.pem');
+    execFileSync(
+      'openssl',
+      [
+        'req',
+        '-x509',
+        '-newkey',
+        'ec',
+        '-pkeyopt',
+        'ec_paramgen_curve:prime256v1',
+        '-nodes',
+        '-keyout',
+        keyPath,
+        '-out',
+        certPath,
+        '-days',
+        '1',
+        '-subj',
+        '/CN=localhost',
+        '-addext',
+        'subjectAltName=DNS:ipinfo.io,DNS:imap.gmail.com,DNS:smtp.gmail.com,IP:127.0.0.1',
+      ],
+      { stdio: 'ignore' },
+    );
+    const keyPem = readFileSync(keyPath, 'utf8');
+    const certPem = readFileSync(certPath, 'utf8');
+
+    let ipinfoPayload = {
+      ip: '174.196.42.88',
+      org: 'AS6167 Cellco Partnership DBA Verizon Wireless',
+      region: 'North Carolina',
+      timezone: 'America/New_York',
+    };
+    let ipinfoHits = 0;
+    let smtpAuthShouldFail = false;
+
+    const ipinfoServer = tls.createServer({ key: keyPem, cert: certPem }, (sock) => {
+      ipinfoHits++;
+      sock.once('data', () => {
+        const body = JSON.stringify(ipinfoPayload);
+        sock.end(
+          `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: close\r\n\r\n${body}`,
+        );
+      });
+    });
+
+    const imapServer = tls.createServer({ key: keyPem, cert: certPem }, (sock) => {
+      sock.setEncoding('utf8');
+      sock.write('* OK Gimap ready\r\n');
+      let buf = '';
+      sock.on('data', (chunk) => {
+        buf += chunk;
+        while (buf.includes('\r\n')) {
+          const idx = buf.indexOf('\r\n');
+          const line = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const tag = line.split(' ')[0];
+          if (/LOGIN|AUTHENTICATE/i.test(line)) {
+            sock.write(`${tag} OK Authenticated\r\n`);
+          } else if (/SELECT INBOX/i.test(line)) {
+            sock.write(`* 4 EXISTS\r\n${tag} OK [READ-WRITE] INBOX selected\r\n`);
+          } else if (/SEARCH UNSEEN/i.test(line)) {
+            sock.write(`* SEARCH 101 102\r\n${tag} OK SEARCH completed\r\n`);
+          } else if (/LOGOUT/i.test(line)) {
+            sock.end(`* BYE LOGOUT\r\n${tag} OK LOGOUT\r\n`);
+          }
+        }
+      });
+    });
+
+    const smtpServer = tls.createServer({ key: keyPem, cert: certPem }, (sock) => {
+      sock.setEncoding('utf8');
+      sock.write('220 smtp.gmail.com ESMTP ready\r\n');
+      let buf = '';
+      sock.on('data', (chunk) => {
+        buf += chunk;
+        while (buf.includes('\r\n')) {
+          const idx = buf.indexOf('\r\n');
+          const line = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          if (/^EHLO/i.test(line)) {
+            sock.write('250-smtp.gmail.com at your service\r\n250 AUTH PLAIN XOAUTH2\r\n');
+          } else if (/^AUTH/i.test(line)) {
+            if (smtpAuthShouldFail) {
+              sock.write('535 5.7.8 Username and Password not accepted\r\n');
+            } else {
+              sock.write('235 2.7.0 Accepted\r\n');
+            }
+          } else if (/^QUIT/i.test(line)) {
+            sock.end('221 2.0.0 closing connection\r\n');
+          }
+        }
+      });
+    });
+
+    const listenPort = (srv: any) =>
+      new Promise<number>((resolve) => srv.listen(0, '127.0.0.1', () => resolve(srv.address().port)));
+    const [ipinfoPort, imapPort, smtpPort] = await Promise.all([
+      listenPort(ipinfoServer),
+      listenPort(imapServer),
+      listenPort(smtpServer),
+    ]);
+
+    // Minimal RFC 1928 SOCKS5 proxy routing ipinfo.io:443, imap.gmail.com:993, smtp.gmail.com:465 to local TLS servers
+    const socksServer = net.createServer((client) => {
+      client.once('data', () => {
+        client.write(Buffer.from([0x05, 0x00]));
+        client.once('data', (req) => {
+          let host = '';
+          let port = 0;
+          if (req[3] === 0x03) {
+            const len = req[4];
+            host = req.subarray(5, 5 + len).toString('utf8');
+            port = req.readUInt16BE(5 + len);
+          }
+          const mappedPort =
+            host === 'ipinfo.io'
+              ? ipinfoPort
+              : port === 993
+                ? imapPort
+                : smtpPort;
+          const upstream = net.connect({ host: '127.0.0.1', port: mappedPort }, () => {
+            client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x00]));
+            client.pipe(upstream);
+            upstream.pipe(client);
+          });
+          upstream.on('error', () => client.destroy());
+          client.on('error', () => upstream.destroy());
+        });
+      });
+    });
+    const socksPort = await listenPort(socksServer);
+
+    const origAdminToken = process.env.ADMIN_TOKEN;
+    process.env.ADMIN_TOKEN = 'test-fg2-admin-token';
+    if (typeof realCommsNode.setTestTlsCaCertForTests === 'function') {
+      realCommsNode.setTestTlsCaCertForTests(certPem);
+    }
+
+    try {
+      if (typeof realCommsNode.clearSocks5ExitProbeCacheForTests === 'function') {
+        realCommsNode.clearSocks5ExitProbeCacheForTests();
+      }
+
+      const heartbeats: any[] = [];
+      const verifications: any[] = [];
+      const baseContext: any = {
+        resident: {
+          hubSlug: 'charlotte',
+          hubName: 'Charlotte',
+          idx: 1,
+          channelNumber: 110,
+          name: 'Elena Vance',
+        },
+        gmail: {
+          _id: 'characterGmails:1',
+          email: 'elena.vance@gmail.com',
+          inboxKey: 'elenavance@gmail.com',
+          appPassword: 'abcdefghijklmnop',
+          totpSecret: 'JBSWY3DPEHPK3PXP',
+          warmupStatus: 'active',
+          deviceId: 'and-ch0110',
+        },
+        device: {
+          deviceId: 'and-ch0110',
+          lockComplianceStatus: 'verified_locked',
+          pinnedExitIp: '174.196.42.88',
+          stickyIpCidr: '174.196.42.0/24',
+          expectedAsn: 'AS6167',
+          timezone: 'America/New_York',
+          ipLockPolicy: 'strict_sticky',
+          geoLock: {
+            hubSlug: 'charlotte',
+            state: 'NC',
+            latMin: 34.9,
+            latMax: 35.42,
+            lngMin: -81.08,
+            lngMax: -80.62,
+            homeLat: 35.227,
+            homeLng: -80.843,
+          },
+        },
+      };
+
+      const fakeActionCtx: any = {
+        runQuery: async () => baseContext,
+        runMutation: async (_ref: any, mArgs: any) => {
+          if (mArgs && 'observedIp' in mArgs) {
+            heartbeats.push(mArgs);
+            return { allowed: true, status: 'verified_locked' };
+          }
+          if (mArgs && 'verificationState' in mArgs) {
+            verifications.push(mArgs);
+            return { ok: true };
+          }
+          return {};
+        },
+      };
+
+      // 1. Refuses unproxied direct Gmail egress both with device AND when characterDevices row is null (P8)
+      await expect(
+        (realCommsNode.testGmailConnection as any)._handler(fakeActionCtx, {
+          token: 'test-fg2-admin-token',
+          channelNumber: 110,
+        }),
+      ).rejects.toThrow(/socks5:\/\//i);
+
+      const savedDevice = baseContext.device;
+      baseContext.device = null;
+      await expect(
+        (realCommsNode.testGmailConnection as any)._handler(fakeActionCtx, {
+          token: 'test-fg2-admin-token',
+          channelNumber: 110,
+        }),
+      ).rejects.toThrow(/socks5:\/\//i);
+      baseContext.device = savedDevice;
+
+      // 2. Clean SOCKS5 exit IP + live IMAPS + live SMTPS succeeds, gates live TOTP on includeSecrets, and caches exit probe for 5m
+      baseContext.device.proxyEndpoint = `socks5://127.0.0.1:${socksPort}`;
+      const okResMasked = await (realCommsNode.testGmailConnection as any)._handler(fakeActionCtx, {
+        token: 'test-fg2-admin-token',
+        channelNumber: 110,
+      });
+      expect(okResMasked.ok).toBe(true);
+      expect(okResMasked.totp).toBeNull();
+      expect(heartbeats).toHaveLength(1);
+      expect(ipinfoHits).toBe(1);
+
+      // Second call within 5 minutes reuses cached clean SOCKS5 exit probe and reveals TOTP when includeSecrets=true
+      const okRes = await (realCommsNode.testGmailConnection as any)._handler(fakeActionCtx, {
+        token: 'test-fg2-admin-token',
+        channelNumber: 110,
+        includeSecrets: true,
+      });
+      expect(okRes.ok).toBe(true);
+      expect(okRes.email).toBe('elena.vance@gmail.com');
+      expect(okRes.unseenCount).toBe(2);
+      expect(okRes.verificationState).toBe('live_verified');
+      expect(okRes.maskedExitIp).toBe('174.196.*.*');
+      expect(okRes.totp?.code).toMatch(/^\d{6}$/);
+      expect(verifications.at(-1)?.verificationState).toBe('live_verified');
+      expect(ipinfoHits).toBe(1);
+
+      // 3. SMTP 535 failure records live_auth_failed via recordLiveGmailVerificationInternal
+      smtpAuthShouldFail = true;
+      await expect(
+        (realCommsNode.testGmailConnection as any)._handler(fakeActionCtx, {
+          token: 'test-fg2-admin-token',
+          channelNumber: 110,
+        }),
+      ).rejects.toThrow(/535|authentication failed/i);
+      expect(verifications.at(-1)?.verificationState).toBe('live_auth_failed');
+
+      // 4. Disallowed SOCKS5 exit (AWS datacenter ASN) aborts BEFORE SMTPS/IMAPS
+      smtpAuthShouldFail = false;
+      if (typeof realCommsNode.clearSocks5ExitProbeCacheForTests === 'function') {
+        realCommsNode.clearSocks5ExitProbeCacheForTests();
+      }
+      ipinfoPayload = {
+        ip: '54.198.20.11',
+        org: 'AS16509 Amazon.com, Inc.',
+        region: 'Virginia',
+        timezone: 'America/New_York',
+      };
+      await expect(
+        (realCommsNode.testGmailConnection as any)._handler(fakeActionCtx, {
+          token: 'test-fg2-admin-token',
+          channelNumber: 110,
+        }),
+      ).rejects.toThrow(/blocked_ip_mismatch|outside sticky|ASN/i);
+    } finally {
+      if (typeof realCommsNode.setTestTlsCaCertForTests === 'function') {
+        realCommsNode.setTestTlsCaCertForTests(undefined);
+      }
+      if (origAdminToken === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = origAdminToken;
+      socksServer.close();
+      ipinfoServer.close();
+      imapServer.close();
+      smtpServer.close();
+      rmSync(certDir, { recursive: true, force: true });
+    }
+  });
+
+  test('routes inbound chXXXX@aitown.tv contactEmail directly to resident channel without Gmail vault row', async () => {
+    const db = new FakeDb();
+    await db.insert('hubs', {
+      slug: 'ballantyne',
+      order: 1,
+      name: 'Ballantyne',
+      city: 'Charlotte',
+      state: 'NC',
+      agentCount: 108,
+    });
+    await db.insert('townsfolk', {
+      hubSlug: 'ballantyne',
+      hubName: 'Ballantyne',
+      idx: 1,
+      channelNumber: 110,
+      name: 'Luca Floyd',
+      role: 'Coffee Roaster',
+      contactEmail: 'ch0110@aitown.tv',
+    });
+
+    const res = await (realCommsHandlers as any).ingestInboundComm(db as any, undefined, {
+      channel: 'gmail',
+      toAddress: 'luca.floyd.ch0110@aitown.tv',
+      fromAddress: 'neighbor@example.org',
+      subject: 'Roast schedule',
+      body: 'Are you roasting Ethiopian beans tomorrow morning?',
+      externalId: 'aitown-ch0110-msg-1',
+      senderAuthenticated: false,
+      autoDraftReply: false,
+      nowMs: 1_764_260_000_000,
+    });
+    expect(res.deduplicated).toBe(false);
+    expect(res.comm.channelNumber).toBe(110);
+    expect(res.comm.direction).toBe('inbound');
   });
 });

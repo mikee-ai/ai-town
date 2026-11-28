@@ -117,3 +117,82 @@ test('aitown-serve proxies /admin-api/* with auth headers, body limit, no-store,
   assert.match(calRes.headers.get('content-type') ?? '', /text\/calendar/);
   assert.match(await calRes.text(), /BEGIN:VCALENDAR/);
 });
+
+test('aitown-serve honors options.adminProxyTimeoutMs (defaulting to 90_000ms for live IMAPS/SMTPS probes)', async (t) => {
+  const distDir = await mkdtemp(join(tmpdir(), 'aitown-timeout-'));
+  await writeFile(join(distDir, 'index.html'), '<!doctype html><html><body></body></html>');
+
+  const slowUpstream = createServer(async (_req, res) => {
+    await new Promise((r) => setTimeout(r, 150));
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const upstreamPort = await listenEphemeral(slowUpstream);
+
+  const shortTimeoutServer = createAitownServer({
+    root: distDir,
+    convexHttpUrl: `http://127.0.0.1:${upstreamPort}`,
+    adminProxyTimeoutMs: 40,
+  });
+  const shortPort = await listenEphemeral(shortTimeoutServer);
+
+  const defaultTimeoutServer = createAitownServer({
+    root: distDir,
+    convexHttpUrl: `http://127.0.0.1:${upstreamPort}`,
+  });
+  const defaultPort = await listenEphemeral(defaultTimeoutServer);
+
+  t.after(async () => {
+    shortTimeoutServer.close();
+    defaultTimeoutServer.close();
+    slowUpstream.close();
+    await rm(distDir, { recursive: true, force: true });
+  });
+
+  const timedOutRes = await fetch(`http://127.0.0.1:${shortPort}/admin-api/health`);
+  assert.equal(timedOutRes.status, 502);
+
+  const okRes = await fetch(`http://127.0.0.1:${defaultPort}/admin-api/health`);
+  assert.equal(okRes.status, 200);
+});
+
+
+test('invalidates cached ?ch= index.html on rebuild and returns 404 for missing /assets/*', async (t) => {
+  const distDir = await mkdtemp(join(tmpdir(), 'aitown-rebuild-'));
+  const indexPath = join(distDir, 'index.html');
+  await writeFile(indexPath, '<!doctype html><html><head><title>AI Town</title></head><body><script type="module" src="/assets/index-old111.js"></script></body></html>');
+
+  const mockUpstream = createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ name: 'Luca Floyd', age: 57, role: 'bartender', activity: 'working', location: 'Bar', townName: 'Ballantyne' }));
+  });
+  const upPort = await listenEphemeral(mockUpstream);
+  const srv = createAitownServer({ root: distDir, convexHttpUrl: `http://127.0.0.1:${upPort}` });
+  const port = await listenEphemeral(srv);
+
+  t.after(async () => {
+    srv.close();
+    mockUpstream.close();
+    await rm(distDir, { recursive: true, force: true });
+  });
+
+  const r1 = await fetch(`http://127.0.0.1:${port}/?ch=110`);
+  assert.equal(r1.status, 200);
+  assert.match(await r1.text(), /index-old111\.js/);
+
+  // Simulate Vite rebuild updating index.html with a new bundle hash
+  await new Promise((r) => setTimeout(r, 25));
+  await writeFile(indexPath, '<!doctype html><html><head><title>AI Town</title></head><body><script type="module" src="/assets/index-new222.js"></script></body></html>');
+
+  const r2 = await fetch(`http://127.0.0.1:${port}/?ch=110`);
+  assert.equal(r2.status, 200);
+  const html2 = await r2.text();
+  assert.match(html2, /index-new222\.js/);
+  assert.doesNotMatch(html2, /index-old111\.js/);
+
+  // Missing /assets/*.js chunk returns 404 Not Found with no-store, NEVER 200 text/html SPA fallback
+  const missRes = await fetch(`http://127.0.0.1:${port}/assets/MapCanvas-missing.js`);
+  assert.equal(missRes.status, 404);
+  assert.equal(missRes.headers.get('cache-control'), 'no-store');
+  assert.doesNotMatch(missRes.headers.get('content-type') ?? '', /text\/html/);
+});

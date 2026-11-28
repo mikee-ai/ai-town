@@ -10,6 +10,7 @@ pinned sticky IP/CIDR (`P8`), and assigned Carolinas metro bounding box (`L6`).
 Security invariants:
   - No secrets, tokens, DSNs, passwords, or raw exit IPs are accepted on CLI `argv`
     (`--token`, `--dsn`, `--password`, `--observed-ip` are refused; use env or `0600` files).
+  - Both `--token-file` and default `~/.aitown-admin-token` enforce `0600` file permissions.
   - Non-loopback plain `http://` base URLs are refused.
   - Instance directories and Android `/data` volumes are created `0700` so Google login state,
     cookies, and Keystore blobs stay isolated per character on disk across hibernations.
@@ -21,12 +22,16 @@ import argparse
 import ipaddress
 import json
 import os
+import platform
 import re
+import shutil
 import subprocess
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -43,7 +48,11 @@ VOIP_PATTERNS = (
     "telnyx",
     "signalwire",
     "openphone",
+    "grasshopper",
     "ringcentral",
+    "dingtone",
+    "hushed",
+    "skype",
     "voip",
 )
 
@@ -67,9 +76,17 @@ CAROLINAS_HUB_BBOXES: dict[str, tuple[float, float, float, float]] = {
     "weddington": (34.86, 35.20, -80.95, -80.58),
 }
 
+DEFAULT_DEV_ROOT = Path("/dev")
+DEFAULT_PROC_MODULES = Path("/proc/modules")
+DEFAULT_SYS_BINDER = Path("/sys/module/binder_linux")
+
 
 class AndroidManagerError(RuntimeError):
     """Validation, security, L3/L6/P8/P11 policy, or HTTP error."""
+
+
+class UnconfiguredAdminTokenError(AndroidManagerError):
+    """Admin token is not yet provisioned in env or token file."""
 
 
 def mask_ip(raw_ip: str | None) -> str:
@@ -139,7 +156,21 @@ def validate_public_exit_ip(raw_ip: str) -> ipaddress.IPv4Address:
     return ip_obj
 
 
+def validate_public_cidr(raw_cidr: str) -> str:
+    cleaned = raw_cidr.strip()
+    try:
+        net = ipaddress.IPv4Network(cleaned, strict=False)
+    except ValueError as exc:
+        raise AndroidManagerError(f"Invalid IPv4 CIDR {cleaned!r}") from exc
+    if net.prefixlen < 8:
+        raise AndroidManagerError(f"Sticky IPv4 CIDR prefix too broad: {cleaned!r}")
+    validate_public_exit_ip(str(net.network_address))
+    return str(net)
+
+
 def validate_carolinas_geo_lock(hub_slug: str, lat: float, lng: float) -> None:
+    if abs(lat) < 1e-5 and abs(lng) < 1e-5:
+        raise AndroidManagerError("Refusing (0, 0) Null Island coordinate")
     bounds = CAROLINAS_HUB_BBOXES.get(hub_slug.strip().lower())
     if bounds is None:
         raise AndroidManagerError(f"Unknown Carolinas hub {hub_slug!r}")
@@ -162,6 +193,20 @@ def validate_base_url(raw_url: str) -> str:
     return raw_url.strip().rstrip("/")
 
 
+def _assert_token_file_0600(path: Path) -> None:
+    mode = path.stat().st_mode & 0o077
+    if mode != 0:
+        raise AndroidManagerError(
+            f"Token file {path} must have 0600 permissions (got 0o{mode:03o} group/other)"
+        )
+
+
+def _resolve_default_token_file(environ: Mapping[str, str] | None = None) -> Path:
+    if environ is not None and environ.get("HOME"):
+        return Path(str(environ["HOME"])) / ".aitown-admin-token"
+    return Path("~/.aitown-admin-token").expanduser()
+
+
 def load_admin_token(
     token_file: str | None = None,
     environ: Mapping[str, str] | None = None,
@@ -170,25 +215,68 @@ def load_admin_token(
     if token_file:
         path = Path(token_file).expanduser()
         if not path.is_file():
-            raise AndroidManagerError(f"Token file not found: {path}")
-        mode = path.stat().st_mode & 0o077
-        if mode != 0:
-            raise AndroidManagerError(f"Token file {path} must have 0600 permissions (got 0o{mode:03o} group/other)")
+            raise UnconfiguredAdminTokenError(f"Token file not found: {path}")
+        _assert_token_file_0600(path)
         tok = path.read_text(encoding="utf-8").strip()
         if tok:
             return tok
+        raise UnconfiguredAdminTokenError(f"Token file is empty: {path}")
     for key in ("AITOWN_ADMIN_TOKEN", "ADMIN_TOKEN"):
         val = str(env.get(key, "")).strip()
         if val:
             return val
-    default_file = Path("~/.aitown-admin-token").expanduser()
+    default_file = _resolve_default_token_file(environ)
     if default_file.is_file():
+        _assert_token_file_0600(default_file)
         tok = default_file.read_text(encoding="utf-8").strip()
         if tok:
             return tok
-    raise AndroidManagerError(
+    raise UnconfiguredAdminTokenError(
         "Missing admin token: set AITOWN_ADMIN_TOKEN or create ~/.aitown-admin-token"
     )
+
+
+def _load_optional_client(
+    base_url: str,
+    token_file: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> "AitownDevicesClient | None":
+    if token_file:
+        tok = load_admin_token(token_file, environ=environ)
+        return AitownDevicesClient(base_url, tok)
+    try:
+        tok = load_admin_token(None, environ=environ)
+    except UnconfiguredAdminTokenError:
+        return None
+    return AitownDevicesClient(base_url, tok)
+
+
+def parse_channels_spec(raw_spec: str) -> list[int]:
+    if not raw_spec or not raw_spec.strip():
+        raise AndroidManagerError("Channel specification cannot be empty")
+    channels: set[int] = set()
+    for part in raw_spec.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        if "-" in token:
+            lo_s, hi_s = token.split("-", 1)
+            if not lo_s.strip().isdigit() or not hi_s.strip().isdigit():
+                raise AndroidManagerError(f"Invalid channel range {token!r}")
+            lo, hi = int(lo_s.strip()), int(hi_s.strip())
+            if lo < 1 or hi < lo or hi > 10_000:
+                raise AndroidManagerError(f"Out-of-bounds channel range {token!r}")
+            channels.update(range(lo, hi + 1))
+        else:
+            if not token.isdigit():
+                raise AndroidManagerError(f"Invalid channel number {token!r}")
+            ch = int(token)
+            if ch < 1 or ch > 10_000:
+                raise AndroidManagerError(f"Out-of-bounds channel number {ch}")
+            channels.add(ch)
+    if not channels:
+        raise AndroidManagerError("No valid channels parsed from specification")
+    return sorted(channels)
 
 
 class AitownDevicesClient:
@@ -199,6 +287,23 @@ class AitownDevicesClient:
         self._token = token.strip()
         self.timeout = timeout
 
+    def _build_url(self, path: str, params: Mapping[str, Any] | None = None) -> tuple[str, str]:
+        rel = path if path.startswith("/") else f"/{path}"
+        url = f"{self.base_url}{rel}"
+        if params:
+            q = {k: str(v) for k, v in params.items() if v is not None}
+            if q:
+                url = f"{url}?{urllib.parse.urlencode(q)}"
+        return rel, url
+
+    def _format_http_error(self, method: str, rel: str, err: urllib.error.HTTPError) -> AndroidManagerError:
+        try:
+            body = json.loads(err.read().decode("utf-8", errors="replace"))
+            detail = redact_text(str(body.get("error") or f"HTTP {err.code}"))
+        except Exception:
+            detail = f"HTTP {err.code}"
+        return AndroidManagerError(f"{method} {rel} failed ({err.code}): {detail}")
+
     def request(
         self,
         method: str,
@@ -207,17 +312,12 @@ class AitownDevicesClient:
         params: Mapping[str, Any] | None = None,
         payload: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        rel = path if path.startswith("/") else f"/{path}"
-        url = f"{self.base_url}{rel}"
-        if params:
-            q = {k: str(v) for k, v in params.items() if v is not None}
-            if q:
-                url = f"{url}?{urllib.parse.urlencode(q)}"
+        rel, url = self._build_url(path, params)
         data = None
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Accept": "application/json",
-            "User-Agent": "phone-farm-android-manager/1.0",
+            "User-Agent": "phone-farm-android-manager/1.1",
         }
         if payload is not None:
             data = json.dumps(payload).encode("utf-8")
@@ -229,16 +329,44 @@ class AitownDevicesClient:
                 raw = resp.read().decode("utf-8")
                 return json.loads(raw) if raw.strip() else {}
         except urllib.error.HTTPError as err:
-            try:
-                body = json.loads(err.read().decode("utf-8", errors="replace"))
-                detail = redact_text(str(body.get("error") or f"HTTP {err.code}"))
-            except Exception:
-                detail = f"HTTP {err.code}"
-            raise AndroidManagerError(f"{method} {rel} failed ({err.code}): {detail}") from err
+            raise self._format_http_error(method, rel, err) from err
         except urllib.error.URLError as err:
             raise AndroidManagerError(
                 f"{method} {rel} network error: {redact_text(str(err.reason))}"
             ) from err
+
+    def request_bytes(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+    ) -> bytes:
+        rel, url = self._build_url(path, params)
+        headers = {
+            "Authorization": f"Bearer {self._token}",
+            "Accept": "*/*",
+            "User-Agent": "phone-farm-android-manager/1.1",
+        }
+        req = urllib.request.Request(url, headers=headers, method=method.upper())
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as err:
+            raise self._format_http_error(method, rel, err) from err
+        except urllib.error.URLError as err:
+            raise AndroidManagerError(
+                f"{method} {rel} network error: {redact_text(str(err.reason))}"
+            ) from err
+
+    def request_text(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: Mapping[str, Any] | None = None,
+    ) -> str:
+        return self.request_bytes(method, path, params=params).decode("utf-8")
 
 
 def cmd_provision(
@@ -268,11 +396,18 @@ def cmd_provision(
         raise AndroidManagerError(f"Unsafe instanceDirName {raw_inst_name!r}")
     inst_dir = instances_dir / raw_inst_name
     data_dir = inst_dir / "data"
-    instances_dir.mkdir(parents=True, exist_ok=True)
+    instances_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(instances_dir, 0o700)
     inst_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(inst_dir, 0o700)
     os.chmod(data_dir, 0o700)
+    if str(device.get("egressMode") or "") == "wireguard_sticky":
+        wg_conf = inst_dir / "wg0.conf"
+        if not wg_conf.exists():
+            fd = os.open(str(wg_conf), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.close(fd)
+        os.chmod(wg_conf, 0o600)
 
     written: list[str] = []
     for name, content in files.items():
@@ -284,6 +419,7 @@ def cmd_provision(
         os.chmod(out_path, 0o750 if safe_name.endswith((".sh", ".py")) else 0o600)
         written.append(safe_name)
 
+    masked_imei_val = str(device.get("maskedImei") or mask_imei(imei))
     manifest_out = inst_dir / "device-manifest.json"
     manifest_out.write_text(
         json.dumps(
@@ -294,6 +430,11 @@ def cmd_provision(
                 "runtimeKind": device.get("runtimeKind"),
                 "marketingName": device.get("marketingName"),
                 "model": device.get("model"),
+                "maskedImei": masked_imei_val,
+                "androidId": device.get("androidId"),
+                "wifiMac": device.get("wifiMac"),
+                "wifiBssid": device.get("wifiBssid"),
+                "wifiSsid": device.get("wifiSsid"),
                 "mccMnc": device.get("mccMnc"),
                 "simOperatorName": device.get("simOperatorName"),
                 "modemSlot": device.get("modemSlot"),
@@ -318,12 +459,125 @@ def cmd_provision(
         "characterName": bundle.get("characterName"),
         "deviceId": device.get("deviceId"),
         "marketingName": device.get("marketingName"),
-        "maskedImei": mask_imei(imei),
+        "maskedImei": masked_imei_val,
         "mccMnc": device.get("mccMnc"),
         "modemSlot": device.get("modemSlot"),
         "instanceDir": str(inst_dir),
         "persistentDataDir": str(data_dir),
         "filesWritten": sorted(written),
+    }
+
+
+def cmd_configure_device(
+    client: AitownDevicesClient,
+    *,
+    channel_number: int,
+    config: Mapping[str, Any],
+    instances_dir: Path,
+) -> dict[str, Any]:
+    if not isinstance(config, Mapping):
+        raise AndroidManagerError("Device configuration must be a JSON object")
+
+    payload: dict[str, Any] = {"channelNumber": int(channel_number)}
+    if config.get("carrier") is not None:
+        carrier = str(config["carrier"]).strip()
+        if carrier:
+            validate_non_voip_carrier(carrier)
+            payload["carrier"] = carrier
+    if config.get("pinnedExitIp") is not None:
+        raw_ip = str(config["pinnedExitIp"]).strip()
+        if raw_ip:
+            validate_public_exit_ip(raw_ip)
+        payload["pinnedExitIp"] = raw_ip
+    if config.get("stickyIpCidr") is not None:
+        raw_cidr = str(config["stickyIpCidr"]).strip()
+        if raw_cidr:
+            raw_cidr = validate_public_cidr(raw_cidr)
+        payload["stickyIpCidr"] = raw_cidr
+
+    for key in ("runtimeKind", "egressMode", "expectedAsn", "proxyEndpoint", "modemSlot", "hubSlug"):
+        if key in config and config[key] is not None:
+            payload[key] = str(config[key]).strip()
+    if "idx" in config and config["idx"] is not None:
+        payload["idx"] = int(config["idx"])
+
+    configured = client.request("POST", "/admin-api/devices/configure", payload=payload)
+    provisioned = cmd_provision(
+        client,
+        channel_number=int(channel_number),
+        instances_dir=instances_dir,
+    )
+    return {
+        "ok": True,
+        "channelNumber": int(channel_number),
+        "deviceId": provisioned.get("deviceId") or configured.get("deviceId"),
+        "runtimeKind": configured.get("runtimeKind"),
+        "egressMode": configured.get("egressMode"),
+        "stickyIpCidr": configured.get("stickyIpCidr"),
+        "maskedPinnedExitIp": configured.get("maskedPinnedExitIp")
+        or mask_ip(configured.get("pinnedExitIp")),
+        "expectedAsn": configured.get("expectedAsn"),
+        "provision": provisioned,
+    }
+
+
+def cmd_provision_fleet(
+    client: AitownDevicesClient,
+    *,
+    instances_dir: Path,
+    channels_spec: str | None = None,
+    hub_slug: str | None = None,
+    limit: int = 50,
+    all_channels: bool = False,
+    workers: int = 1,
+) -> dict[str, Any]:
+    if not all_channels and not channels_spec and not hub_slug:
+        raise AndroidManagerError("Provide --all, --channels, and/or --hub for provision-fleet")
+    resolved: set[int] = set(range(1, 1621)) if all_channels else set()
+    if channels_spec:
+        resolved.update(parse_channels_spec(channels_spec))
+    if hub_slug:
+        clean_hub = hub_slug.strip().lower()
+        if clean_hub not in CAROLINAS_HUB_BBOXES:
+            raise AndroidManagerError(f"Unknown Carolinas hub {hub_slug!r}")
+        capped_limit = max(1, min(int(limit), 200))
+        listing = client.request(
+            "GET",
+            "/admin-api/characters",
+            params={"hub": clean_hub, "limit": capped_limit},
+        )
+        items = (listing.get("items") or [])[:capped_limit]
+        for row in items:
+            ch_val = row.get("channelNumber")
+            if ch_val is None and isinstance(row.get("character"), Mapping):
+                ch_val = row["character"].get("channelNumber")
+            if ch_val is not None:
+                resolved.add(int(ch_val))
+
+    ordered = sorted(resolved)
+    max_workers = max(1, min(int(workers), 24))
+    if max_workers > 1 and len(ordered) > 1:
+        with ThreadPoolExecutor(max_workers=min(max_workers, len(ordered))) as pool:
+            provisioned = list(
+                pool.map(
+                    lambda ch: cmd_provision(
+                        client, channel_number=ch, instances_dir=instances_dir
+                    ),
+                    ordered,
+                )
+            )
+    else:
+        provisioned = [
+            cmd_provision(client, channel_number=ch, instances_dir=instances_dir)
+            for ch in ordered
+        ]
+    provisioned.sort(key=lambda row: int(row.get("channelNumber") or 0))
+    return {
+        "ok": True,
+        "channels": ordered,
+        "provisionedCount": len(provisioned),
+        "instancesDir": str(instances_dir),
+        "instances": provisioned,
     }
 
 
@@ -439,6 +693,50 @@ def _list_running_redroid_containers() -> list[str]:
         return []
 
 
+def _inspect_binder_and_tun(
+    dev_root: Path | None = None,
+    proc_modules: Path | None = None,
+    sys_binder: Path | None = None,
+) -> dict[str, bool]:
+    droot = DEFAULT_DEV_ROOT if dev_root is None else dev_root
+    pmods = DEFAULT_PROC_MODULES if proc_modules is None else proc_modules
+    sbinder = DEFAULT_SYS_BINDER if sys_binder is None else sys_binder
+
+    tun_present = (droot / "net" / "tun").exists()
+    binderfs_dir = droot / "binderfs"
+    binderfs_present = binderfs_dir.is_dir() and any(binderfs_dir.iterdir())
+    binder_dev_present = any(p.name != "binderfs" for p in droot.glob("binder*")) if droot.is_dir() else False
+    module_loaded = sbinder.exists()
+    if not module_loaded and pmods.is_file():
+        try:
+            module_loaded = any(
+                line.startswith("binder_linux ")
+                for line in pmods.read_text(encoding="utf-8", errors="replace").splitlines()
+            )
+        except OSError:
+            module_loaded = False
+
+    return {
+        "tunPresent": tun_present,
+        "binderfsPresent": binderfs_present,
+        "binderNodePresent": binder_dev_present,
+        "binderModuleLoaded": module_loaded,
+        "binderReady": binderfs_present or binder_dev_present,
+    }
+
+
+def _verify_redroid_host_devices(dev_root: Path | None = None) -> None:
+    state = _inspect_binder_and_tun(dev_root=dev_root)
+    if not state["tunPresent"]:
+        raise AndroidManagerError(
+            "Missing /dev/net/tun on host; run: sudo bash deploy/bootstrap-spark-redroid.sh"
+        )
+    if not state["binderReady"]:
+        raise AndroidManagerError(
+            "Missing Android binder device (/dev/binderfs or /dev/binder*); run: sudo bash deploy/bootstrap-spark-redroid.sh"
+        )
+
+
 def cmd_boot(
     *,
     channel_number: int,
@@ -456,6 +754,14 @@ def cmd_boot(
             f"Instance ch{int(channel_number):04d} not provisioned; run 'provision' first"
         )
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if not manifest.get("stickyIpCidr") and not manifest.get("pinnedExitIp") and client is not None:
+        cmd_provision(
+            client,
+            channel_number=int(channel_number),
+            instances_dir=instances_dir,
+        )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
     if not manifest.get("stickyIpCidr") and not manifest.get("pinnedExitIp"):
         raise AndroidManagerError(
             "Fail-closed kill-switch: configure stickyIpCidr or pinnedExitIp before booting Android"
@@ -482,6 +788,49 @@ def cmd_boot(
     if runner_fn is not None:
         runner_fn(cmd, inst_dir)
     else:
+        _verify_redroid_host_devices()
+        if str(manifest.get("egressMode") or "") == "lte_modem_netns":
+            candidates = [
+                os.environ.get("PF_MODEM_IFACE", "").strip(),
+                str(manifest.get("modemSlot") or "").strip(),
+                "wwan0",
+            ]
+            host_if = next(
+                (c for c in candidates if c and (Path("/sys/class/net") / c).exists()),
+                None,
+            )
+            if host_if:
+                ng_up = subprocess.run(
+                    ["docker", "compose", "-f", str(compose_path), "up", "-d", "netguard"],
+                    cwd=str(inst_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=60.0,
+                    check=False,
+                )
+                if ng_up.returncode == 0:
+                    pid_proc = subprocess.run(
+                        ["docker", "inspect", "-f", "{{.State.Pid}}", f"netguard-{dev_id}"],
+                        cwd=str(inst_dir),
+                        capture_output=True,
+                        text=True,
+                        timeout=15.0,
+                        check=False,
+                    )
+                    pid_str = (pid_proc.stdout or "").strip()
+                    if pid_proc.returncode == 0 and pid_str.isdigit() and int(pid_str) > 0:
+                        move_proc = subprocess.run(
+                            ["ip", "link", "set", host_if, "netns", pid_str, "name", "wwan0"],
+                            cwd=str(inst_dir),
+                            capture_output=True,
+                            text=True,
+                            timeout=15.0,
+                            check=False,
+                        )
+                        if move_proc.returncode != 0:
+                            raise AndroidManagerError(
+                                f"Failed to attach LTE modem {host_if} to netguard-{dev_id}: {redact_text(move_proc.stderr or move_proc.stdout)}"
+                            )
         proc = subprocess.run(cmd, cwd=str(inst_dir), capture_output=True, text=True, timeout=120.0, check=False)
         if proc.returncode != 0:
             raise AndroidManagerError(f"Redroid boot failed: {redact_text(proc.stderr or proc.stdout)}")
@@ -540,6 +889,567 @@ def cmd_hibernate(
     }
 
 
+def _verify_jpeg_exif_bytes(raw: bytes) -> None:
+    if len(raw) < 32 or raw[:2] != b"\xff\xd8" or raw[-2:] != b"\xff\xd9":
+        raise AndroidManagerError("Invalid camera-roll JPEG framing (missing SOI/EOI)")
+    if b"Exif\x00\x00" not in raw[:128]:
+        raise AndroidManagerError("Camera-roll JPEG missing binary Exif APP1 header")
+
+
+def _run_adb_cmd(
+    argv: list[str],
+    *,
+    adb_runner: Any | None = None,
+    tolerate_error: bool = False,
+) -> str:
+    if adb_runner is not None:
+        out = adb_runner(argv)
+        return str(out or "")
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=45.0, check=False)
+    if proc.returncode != 0 and not tolerate_error:
+        raise AndroidManagerError(
+            f"ADB command failed ({' '.join(argv[:4])}): {redact_text(proc.stderr or proc.stdout)}"
+        )
+    return proc.stdout or ""
+
+
+def cmd_sync_phone(
+    client: AitownDevicesClient,
+    *,
+    channel_number: int,
+    instances_dir: Path,
+    photo_count: int = 4,
+    calendar_days: int = 7,
+    apply: bool = False,
+    adb_bin: str = "adb",
+    adb_runner: Any | None = None,
+) -> dict[str, Any]:
+    ch_num = int(channel_number)
+    ch_pad = f"ch{ch_num:04d}"
+    inst_dir = instances_dir / ch_pad
+    manifest_path = inst_dir / "device-manifest.json"
+    if not manifest_path.is_file():
+        raise AndroidManagerError(f"Instance {ch_pad} not provisioned; run 'provision' first")
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    sync_state_path = inst_dir / "sync-state.json"
+    prev_sync_state: dict[str, Any] = {}
+    if sync_state_path.is_file():
+        try:
+            loaded = json.loads(sync_state_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                prev_sync_state = loaded
+        except json.JSONDecodeError:
+            prev_sync_state = {}
+
+    dev_id = str(manifest.get("deviceId") or f"and-{ch_pad}")
+    adb_port = int(manifest.get("adbPort") or (16_000 + ch_num))
+    adb_target = f"127.0.0.1:{adb_port}"
+    timezone_val = str(manifest.get("timezone") or "America/New_York").strip()
+    if not re.match(r"^[A-Za-z0-9_./+-]{2,64}$", timezone_val):
+        raise AndroidManagerError(f"Unsafe timezone value {timezone_val!r}")
+
+    android_id = str(manifest.get("androidId") or prev_sync_state.get("androidId") or "").strip()
+    if android_id and not re.match(r"^[0-9a-fA-F]{16}$", android_id):
+        raise AndroidManagerError(f"Invalid 16-hex androidId in manifest for {ch_pad}")
+
+    geo_lock = manifest.get("geoLock") or {}
+    hub_slug = str(geo_lock.get("hubSlug") or "").strip().lower()
+
+    loc_data = client.request(
+        "GET",
+        "/admin-api/location-history",
+        params={"ch": ch_num, "days": 1},
+    )
+    live_fix = loc_data.get("liveFix") or {}
+    if "lat" not in live_fix or "lng" not in live_fix:
+        raise AndroidManagerError(f"Missing liveFix coordinates for {ch_pad}")
+    lat = round(float(live_fix["lat"]), 6)
+    lng = round(float(live_fix["lng"]), 6)
+    eff_hub = hub_slug or str(loc_data.get("hubSlug") or "").strip().lower()
+    if eff_hub:
+        validate_carolinas_geo_lock(eff_hub, lat, lng)
+    elif abs(lat) < 1e-5 and abs(lng) < 1e-5:
+        raise AndroidManagerError("Refusing (0, 0) Null Island coordinate")
+
+    acc = max(3.0, float(live_fix.get("accuracyM") or 5.0))
+    speed_mps = float(live_fix.get("speedMps") or 0.0)
+    bearing_deg = float(live_fix.get("bearingDeg") or 0.0)
+    place_name = str(live_fix.get("placeName") or "") or None
+    address = str(live_fix.get("address") or "") or None
+
+    photo_manifest = client.request(
+        "GET",
+        "/admin-api/photos/manifest",
+        params={"ch": ch_num, "count": int(photo_count)},
+    )
+    shots = photo_manifest.get("shots") or []
+    staged_photos: list[tuple[str, bytes, dict[str, Any]]] = []
+    for shot in shots:
+        idx = int(shot.get("index", len(staged_photos)))
+        s_lat = round(float(shot["lat"]), 6)
+        s_lng = round(float(shot["lng"]), 6)
+        if eff_hub:
+            validate_carolinas_geo_lock(eff_hub, s_lat, s_lng)
+        fname = re.sub(r"[^A-Za-z0-9_.-]", "_", str(shot.get("filename") or f"IMG_{idx}.jpg"))
+        jpg_bytes = client.request_bytes(
+            "GET",
+            "/admin-api/photos/jpeg",
+            params={"ch": ch_num, "index": idx},
+        )
+        _verify_jpeg_exif_bytes(jpg_bytes)
+        staged_photos.append(
+            (
+                fname,
+                jpg_bytes,
+                {
+                    "filename": fname,
+                    "bytes": len(jpg_bytes),
+                    "lat": s_lat,
+                    "lng": s_lng,
+                    "placeName": shot.get("placeName"),
+                },
+            )
+        )
+
+    ics_text = client.request_text(
+        "GET",
+        "/admin-api/calendar/ics",
+        params={"ch": ch_num, "days": int(calendar_days)},
+    )
+    if "BEGIN:VCALENDAR" not in ics_text or "END:VCALENDAR" not in ics_text:
+        raise AndroidManagerError("Invalid RFC 5545 iCalendar payload")
+    event_count = ics_text.count("BEGIN:VEVENT")
+    remote_ics = f"/sdcard/Download/{ch_pad}.ics"
+
+    media_dir = inst_dir / "sync-media"
+    local_ics_path = media_dir / f"{ch_pad}.ics"
+
+    planned_cmds: list[list[str]] = [
+        [adb_bin, "connect", adb_target],
+        [adb_bin, "-s", adb_target, "wait-for-device"],
+    ]
+    if android_id:
+        planned_cmds.append(
+            [adb_bin, "-s", adb_target, "shell", "settings", "put", "secure", "android_id", android_id]
+        )
+        planned_cmds.append(
+            [adb_bin, "-s", adb_target, "shell", "settings", "get", "secure", "android_id"]
+        )
+    planned_cmds.extend(
+        [
+            [adb_bin, "-s", adb_target, "shell", "setprop", "persist.sys.timezone", timezone_val],
+            [adb_bin, "-s", adb_target, "shell", "getprop", "persist.sys.timezone"],
+            [adb_bin, "-s", adb_target, "shell", "appops", "set", "--uid", "2000", "android:mock_location", "allow"],
+            [
+                adb_bin,
+                "-s",
+                adb_target,
+                "shell",
+                "cmd",
+                "location",
+                "providers",
+                "add-test-provider",
+                "gps",
+                "--supportsSpeed",
+                "--supportsBearing",
+            ],
+            [adb_bin, "-s", adb_target, "shell", "cmd", "location", "providers", "set-test-provider-enabled", "gps", "true"],
+            [
+                adb_bin,
+                "-s",
+                adb_target,
+                "shell",
+                "cmd",
+                "location",
+                "providers",
+                "set-test-provider-location",
+                "gps",
+                "--location",
+                f"{lat:.6f},{lng:.6f}",
+                "--accuracy",
+                f"{acc:.1f}",
+            ],
+            [adb_bin, "-s", adb_target, "shell", "mkdir", "-p", "/sdcard/DCIM/Camera", "/sdcard/Download"],
+        ]
+    )
+    for fname, _, _ in staged_photos:
+        local_jpg = media_dir / fname
+        remote_jpg = f"/sdcard/DCIM/Camera/{fname}"
+        planned_cmds.append([adb_bin, "-s", adb_target, "push", str(local_jpg), remote_jpg])
+        planned_cmds.append(
+            [
+                adb_bin,
+                "-s",
+                adb_target,
+                "shell",
+                "content",
+                "call",
+                "--uri",
+                "content://media",
+                "--method",
+                "scan_file",
+                "--arg",
+                remote_jpg,
+            ]
+        )
+        planned_cmds.append(
+            [
+                adb_bin,
+                "-s",
+                adb_target,
+                "shell",
+                "am",
+                "broadcast",
+                "-a",
+                "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+                "-d",
+                f"file://{remote_jpg}",
+            ]
+        )
+    planned_cmds.append([adb_bin, "-s", adb_target, "push", str(local_ics_path), remote_ics])
+
+    photo_summaries = [meta for _, _, meta in staged_photos]
+    if not apply:
+        return {
+            "ok": True,
+            "applied": False,
+            "channelNumber": ch_num,
+            "deviceId": dev_id,
+            "adbTarget": adb_target,
+            "androidId": android_id or None,
+            "timezone": timezone_val,
+            "liveGps": {
+                "lat": lat,
+                "lng": lng,
+                "accuracyM": round(acc, 1),
+                "placeName": place_name,
+            },
+            "photoCount": len(photo_summaries),
+            "photos": photo_summaries,
+            "calendar": {
+                "remotePath": remote_ics,
+                "eventCount": event_count,
+                "bytes": len(ics_text.encode("utf-8")),
+            },
+            "plannedAdbCommands": planned_cmds,
+        }
+
+    media_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(media_dir, 0o700)
+    for fname, jpg_bytes, _ in staged_photos:
+        jpg_path = media_dir / fname
+        jpg_path.write_bytes(jpg_bytes)
+        os.chmod(jpg_path, 0o600)
+    local_ics_path.write_text(ics_text, encoding="utf-8")
+    os.chmod(local_ics_path, 0o600)
+
+    conn_out = _run_adb_cmd([adb_bin, "connect", adb_target], adb_runner=adb_runner)
+    if any(err_tok in conn_out.lower() for err_tok in ("failed to connect", "cannot connect", "unable to connect")):
+        raise AndroidManagerError(f"ADB failed to connect to {adb_target}: {redact_text(conn_out)}")
+    _run_adb_cmd([adb_bin, "-s", adb_target, "wait-for-device"], adb_runner=adb_runner)
+
+    if android_id:
+        _run_adb_cmd(
+            [adb_bin, "-s", adb_target, "shell", "settings", "put", "secure", "android_id", android_id],
+            adb_runner=adb_runner,
+        )
+        got_aid = _run_adb_cmd(
+            [adb_bin, "-s", adb_target, "shell", "settings", "get", "secure", "android_id"],
+            adb_runner=adb_runner,
+        ).strip()
+        if got_aid.lower() != android_id.lower():
+            raise AndroidManagerError(
+                f"ADB android_id verification failed on {ch_pad}: expected {android_id}, got {got_aid!r}"
+            )
+
+    _run_adb_cmd(
+        [adb_bin, "-s", adb_target, "shell", "setprop", "persist.sys.timezone", timezone_val],
+        adb_runner=adb_runner,
+    )
+    got_tz = _run_adb_cmd(
+        [adb_bin, "-s", adb_target, "shell", "getprop", "persist.sys.timezone"],
+        adb_runner=adb_runner,
+    ).strip()
+    if got_tz != timezone_val:
+        raise AndroidManagerError(
+            f"ADB timezone verification failed on {ch_pad}: expected {timezone_val}, got {got_tz!r}"
+        )
+
+    _run_adb_cmd(
+        [adb_bin, "-s", adb_target, "shell", "appops", "set", "--uid", "2000", "android:mock_location", "allow"],
+        adb_runner=adb_runner,
+    )
+    _run_adb_cmd(
+        [
+            adb_bin,
+            "-s",
+            adb_target,
+            "shell",
+            "cmd",
+            "location",
+            "providers",
+            "add-test-provider",
+            "gps",
+            "--supportsSpeed",
+            "--supportsBearing",
+        ],
+        adb_runner=adb_runner,
+        tolerate_error=True,
+    )
+    _run_adb_cmd(
+        [adb_bin, "-s", adb_target, "shell", "cmd", "location", "providers", "set-test-provider-enabled", "gps", "true"],
+        adb_runner=adb_runner,
+    )
+    _run_adb_cmd(
+        [
+            adb_bin,
+            "-s",
+            adb_target,
+            "shell",
+            "cmd",
+            "location",
+            "providers",
+            "set-test-provider-location",
+            "gps",
+            "--location",
+            f"{lat:.6f},{lng:.6f}",
+            "--accuracy",
+            f"{acc:.1f}",
+        ],
+        adb_runner=adb_runner,
+    )
+
+    fix_payload: dict[str, Any] = {
+        "channelNumber": ch_num,
+        "lat": lat,
+        "lng": lng,
+        "accuracyM": round(acc, 1),
+        "speedMps": round(speed_mps, 2),
+        "bearingDeg": round(bearing_deg, 1),
+        "source": "phone_farm_gps",
+        "deviceId": dev_id,
+    }
+    if place_name:
+        fix_payload["placeName"] = place_name
+    if address:
+        fix_payload["address"] = address
+    fix_res = client.request("POST", "/admin-api/location-history/fix", payload=fix_payload)
+
+    _run_adb_cmd(
+        [adb_bin, "-s", adb_target, "shell", "mkdir", "-p", "/sdcard/DCIM/Camera", "/sdcard/Download"],
+        adb_runner=adb_runner,
+    )
+    for fname, _, _ in staged_photos:
+        local_jpg = media_dir / fname
+        remote_jpg = f"/sdcard/DCIM/Camera/{fname}"
+        _run_adb_cmd([adb_bin, "-s", adb_target, "push", str(local_jpg), remote_jpg], adb_runner=adb_runner)
+        _run_adb_cmd(
+            [
+                adb_bin,
+                "-s",
+                adb_target,
+                "shell",
+                "content",
+                "call",
+                "--uri",
+                "content://media",
+                "--method",
+                "scan_file",
+                "--arg",
+                remote_jpg,
+            ],
+            adb_runner=adb_runner,
+            tolerate_error=True,
+        )
+        _run_adb_cmd(
+            [
+                adb_bin,
+                "-s",
+                adb_target,
+                "shell",
+                "am",
+                "broadcast",
+                "-a",
+                "android.intent.action.MEDIA_SCANNER_SCAN_FILE",
+                "-d",
+                f"file://{remote_jpg}",
+            ],
+            adb_runner=adb_runner,
+            tolerate_error=True,
+        )
+
+    _run_adb_cmd([adb_bin, "-s", adb_target, "push", str(local_ics_path), remote_ics], adb_runner=adb_runner)
+
+    synced_at = datetime.now(timezone.utc).isoformat()
+    next_sync_state = {
+        **prev_sync_state,
+        "channelNumber": ch_num,
+        "deviceId": dev_id,
+        "adbTarget": adb_target,
+        "androidId": android_id or None,
+        "timezone": timezone_val,
+        "liveLat": lat,
+        "liveLng": lng,
+        "placeName": place_name,
+        "photoCount": len(photo_summaries),
+        "photos": [p["filename"] for p in photo_summaries],
+        "calendarPath": remote_ics,
+        "calendarEvents": event_count,
+        "lastSyncedAt": synced_at,
+    }
+    sync_state_path.write_text(json.dumps(next_sync_state, indent=2) + "\n", encoding="utf-8")
+    os.chmod(sync_state_path, 0o600)
+
+    return {
+        "ok": True,
+        "applied": True,
+        "channelNumber": ch_num,
+        "deviceId": dev_id,
+        "adbTarget": adb_target,
+        "androidId": android_id or None,
+        "timezone": timezone_val,
+        "liveGps": {
+            "lat": lat,
+            "lng": lng,
+            "accuracyM": round(acc, 1),
+            "placeName": place_name,
+        },
+        "gpsFixRecorded": {
+            "channelNumber": fix_res.get("channelNumber", ch_num),
+            "placeName": fix_res.get("placeName", place_name),
+        },
+        "photoCount": len(photo_summaries),
+        "photos": photo_summaries,
+        "calendar": {
+            "remotePath": remote_ics,
+            "eventCount": event_count,
+            "bytes": len(ics_text.encode("utf-8")),
+        },
+        "syncStatePath": str(sync_state_path),
+        "lastSyncedAt": synced_at,
+    }
+
+
+def cmd_doctor(
+    *,
+    base_url: str,
+    token_file: str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    env = os.environ if environ is None else environ
+    remediations: list[str] = []
+
+    arch = platform.machine()
+    arch_ok = arch in ("aarch64", "arm64")
+    if not arch_ok:
+        remediations.append(f"Host architecture is {arch!r}; Redroid ARM64 requires aarch64 (spark).")
+
+    kern = _inspect_binder_and_tun()
+    binder_ok = kern["binderReady"]
+    if not binder_ok:
+        remediations.append(
+            "Load binder_linux and mount /dev/binderfs: sudo bash deploy/bootstrap-spark-redroid.sh"
+        )
+    tun_ok = kern["tunPresent"]
+    if not tun_ok:
+        remediations.append(
+            "Enable /dev/net/tun: sudo modprobe tun && sudo bash deploy/bootstrap-spark-redroid.sh"
+        )
+
+    docker_bin = shutil.which("docker")
+    compose_ok = False
+    if docker_bin:
+        try:
+            proc = subprocess.run(
+                [docker_bin, "compose", "version"],
+                capture_output=True,
+                text=True,
+                timeout=8.0,
+                check=False,
+            )
+            compose_ok = proc.returncode == 0
+        except OSError:
+            compose_ok = False
+    docker_ok = bool(docker_bin and compose_ok)
+    if not docker_ok:
+        remediations.append("Install Docker Engine and docker-compose-plugin.")
+
+    adb_bin = shutil.which("adb")
+    adb_ok = bool(adb_bin)
+    if not adb_ok:
+        remediations.append(
+            "Install adb in PATH: sudo apt-get install -y adb (or sudo bash deploy/bootstrap-spark-redroid.sh)"
+        )
+
+    gammu_bin = shutil.which("gammu")
+    gammu_smsd_bin = shutil.which("gammu-smsd")
+    gammu_ok = bool(gammu_bin and gammu_smsd_bin)
+    if not gammu_ok:
+        remediations.append(
+            "Install Gammu SMS tools: sudo apt-get install -y gammu gammu-smsd (or sudo bash deploy/bootstrap-spark-redroid.sh)"
+        )
+
+    token_ok = False
+    token_source = "missing"
+    try:
+        _ = load_admin_token(token_file, environ=env)
+        token_ok = True
+        if token_file:
+            token_source = "token_file"
+        elif env.get("AITOWN_ADMIN_TOKEN") or env.get("ADMIN_TOKEN"):
+            token_source = "env"
+        else:
+            token_source = "default_file_0600"
+    except AndroidManagerError as exc:
+        remediations.append(redact_text(str(exc)))
+
+    health_ok = False
+    health_detail = "unprobed"
+    try:
+        clean_base = validate_base_url(base_url)
+        req = urllib.request.Request(
+            f"{clean_base}/admin-api/health",
+            headers={"Accept": "application/json", "User-Agent": "phone-farm-android-doctor/1.0"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=6.0) as resp:
+            data = json.loads(resp.read().decode("utf-8") or "{}")
+            health_ok = bool(data.get("ok"))
+            health_detail = str(data.get("service") or "ok")
+    except Exception as exc:
+        health_detail = redact_text(str(exc))
+
+    redroid_ready = arch_ok and binder_ok and tun_ok and docker_ok and adb_ok
+    all_ready = redroid_ready and gammu_ok and token_ok and health_ok
+    return {
+        "ok": True,
+        "ready": all_ready,
+        "redroidReady": redroid_ready,
+        "smsModemReady": gammu_ok,
+        "checks": {
+            "arch": {"ok": arch_ok, "machine": arch},
+            "binder": {
+                "ok": binder_ok,
+                "moduleLoaded": kern["binderModuleLoaded"],
+                "binderfsPresent": kern["binderfsPresent"],
+                "binderNodePresent": kern["binderNodePresent"],
+            },
+            "tun": {"ok": tun_ok, "path": str(DEFAULT_DEV_ROOT / "net" / "tun")},
+            "docker": {"ok": docker_ok, "dockerInPath": bool(docker_bin), "composeAvailable": compose_ok},
+            "adb": {"ok": adb_ok, "inPath": adb_ok},
+            "gammu": {
+                "ok": gammu_ok,
+                "gammuInPath": bool(gammu_bin),
+                "gammuSmsdInPath": bool(gammu_smsd_bin),
+            },
+            "adminToken": {"ok": token_ok, "source": token_source},
+            "adminApiHealth": {"ok": health_ok, "detail": health_detail},
+        },
+        "remediations": remediations,
+    }
+
+
 def cmd_fleet_status(
     client: AitownDevicesClient,
     *,
@@ -586,8 +1496,40 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
+    p_doc = sub.add_parser("doctor", help="Inspect spark ARM64 Redroid, binder, tun, ADB, Gammu, and token readiness")
+    p_doc.add_argument("--json", action="store_true", help="Emit structured JSON readiness report")
+
     p_prov = sub.add_parser("provision", help="Materialize 1:1 Redroid + kill-switch instance on disk")
     p_prov.add_argument("--channel", dest="channel_number", type=int, required=True)
+
+    p_cfg = sub.add_parser(
+        "configure-device",
+        help="Configure sticky egress/modem settings on aitown.tv and re-provision instance",
+    )
+    p_cfg.add_argument("--channel", dest="channel_number", type=int, required=True)
+    cfg_src = p_cfg.add_mutually_exclusive_group(required=True)
+    cfg_src.add_argument("--config-file", default=None, help="JSON file with device configuration")
+    cfg_src.add_argument("--stdin-json", action="store_true", help="Read device configuration JSON from stdin")
+
+    p_pfleet = sub.add_parser(
+        "provision-fleet",
+        help="Provision multiple 1:1 Redroid instances by --channels range/list and/or --hub",
+    )
+    p_pfleet.add_argument("--channels", default=None, help="Channel list/ranges, e.g. 1-10,110")
+    p_pfleet.add_argument("--hub", default=None, help="Carolinas hub slug, e.g. ballantyne or charleston")
+    p_pfleet.add_argument("--limit", type=int, default=50, help="Max hub residents to fetch (default: 50)")
+    p_pfleet.add_argument("--all", dest="all_channels", action="store_true", help="Provision all 1,620 channels")
+    p_pfleet.add_argument("--workers", type=int, default=1, help="Parallel HTTP worker count (1..24)")
+
+    p_sync = sub.add_parser(
+        "sync-phone",
+        help="Sync live GPS, EXIF camera-roll stills, and .ics calendar onto a booted Redroid phone via ADB",
+    )
+    p_sync.add_argument("--channel", dest="channel_number", type=int, required=True)
+    p_sync.add_argument("--photo-count", type=int, default=4)
+    p_sync.add_argument("--calendar-days", type=int, default=7)
+    p_sync.add_argument("--adb-bin", default="adb")
+    p_sync.add_argument("--apply", action="store_true")
 
     p_ver = sub.add_parser("verify-lock", help="Verify sticky IP + Carolinas geo lock and record heartbeat")
     p_ver.add_argument("--channel", dest="channel_number", type=int, required=True)
@@ -629,18 +1571,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     inst_dir = Path(args.instances_dir)
 
     try:
-        if args.command == "boot":
+        if args.command == "doctor":
+            out = cmd_doctor(base_url=args.base_url, token_file=args.token_file)
+        elif args.command == "boot":
+            opt_client = _load_optional_client(args.base_url, args.token_file)
             out = cmd_boot(
                 channel_number=args.channel_number,
                 instances_dir=inst_dir,
                 max_running=args.max_running,
                 apply=bool(args.apply),
+                client=opt_client,
             )
         elif args.command == "hibernate":
+            opt_client = _load_optional_client(args.base_url, args.token_file)
             out = cmd_hibernate(
                 channel_number=args.channel_number,
                 instances_dir=inst_dir,
                 apply=bool(args.apply),
+                client=opt_client,
             )
         else:
             token = load_admin_token(args.token_file)
@@ -650,6 +1598,37 @@ def main(argv: Sequence[str] | None = None) -> int:
                     client,
                     channel_number=args.channel_number,
                     instances_dir=inst_dir,
+                )
+            elif args.command == "configure-device":
+                if args.config_file:
+                    cfg_data = json.loads(Path(args.config_file).read_text(encoding="utf-8"))
+                else:
+                    cfg_data = json.loads(sys.stdin.read())
+                out = cmd_configure_device(
+                    client,
+                    channel_number=args.channel_number,
+                    config=cfg_data,
+                    instances_dir=inst_dir,
+                )
+            elif args.command == "provision-fleet":
+                out = cmd_provision_fleet(
+                    client,
+                    instances_dir=inst_dir,
+                    channels_spec=args.channels,
+                    hub_slug=args.hub,
+                    limit=args.limit,
+                    all_channels=bool(args.all_channels),
+                    workers=args.workers,
+                )
+            elif args.command == "sync-phone":
+                out = cmd_sync_phone(
+                    client,
+                    channel_number=args.channel_number,
+                    instances_dir=inst_dir,
+                    photo_count=args.photo_count,
+                    calendar_days=args.calendar_days,
+                    apply=bool(args.apply),
+                    adb_bin=args.adb_bin,
                 )
             elif args.command == "verify-lock":
                 if args.probe_file:

@@ -11,6 +11,7 @@ import {
   type DatabaseWriter,
 } from '../_generated/server';
 import { requireAdminToken, resolveResident, writeAudit } from './admin';
+import { CAROLINAS_HUB_GEO_FENCES } from './androidDevicesLogic';
 import {
   buildCharacterGpxTrack,
   buildCharacterMultiDayHistory,
@@ -59,6 +60,23 @@ function normalizeHistorySource(raw: string): LocationHistorySource {
     return raw;
   }
   return 'operator';
+}
+
+function assertWithinHubMetroFence(hubSlug: string, lat: number, lng: number): void {
+  const fence = CAROLINAS_HUB_GEO_FENCES[hubSlug];
+  if (!fence) return;
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < fence.latMin ||
+    lat > fence.latMax ||
+    lng < fence.lngMin ||
+    lng > fence.lngMax
+  ) {
+    throw new Error(
+      `OutsideMetro (L6): coordinate (${lat.toFixed(5)}, ${lng.toFixed(5)}) is outside ${hubSlug} (${fence.state}) metro fence`,
+    );
+  }
 }
 
 function formatRecordedFix(doc: Doc<'characterLocationHistory'>): GpsWaypoint & {
@@ -226,13 +244,20 @@ export const locationHistoryHandlers = {
     for (const r of residents) {
       const ch = resolveChannelNumber(r, hub);
       const fix = computeLiveGpsFix(r, hub, simMin);
-      await db.patch(r._id, {
-        locationHistoryAttached: true,
-        lastGpsLat: fix.lat,
-        lastGpsLng: fix.lng,
-        lastGpsPlace: fix.placeName,
-        lastGpsAt: nowMs,
-      });
+      const needsResidentPatch =
+        !r.locationHistoryAttached ||
+        !r.lastGpsAt ||
+        nowMs - r.lastGpsAt >= 300_000 ||
+        r.lastGpsPlace !== fix.placeName;
+      if (needsResidentPatch) {
+        await db.patch(r._id, {
+          locationHistoryAttached: true,
+          lastGpsLat: fix.lat,
+          lastGpsLng: fix.lng,
+          lastGpsPlace: fix.placeName,
+          lastGpsAt: nowMs,
+        });
+      }
 
       if (args.seedCheckpoints !== false) {
         const existingRecent = await db
@@ -267,9 +292,11 @@ export const locationHistoryHandlers = {
       }
     }
 
-    await db.patch(hub._id, {
-      locationHistoryCount: residents.length,
-    });
+    if (hub.locationHistoryCount !== residents.length) {
+      await db.patch(hub._id, {
+        locationHistoryCount: residents.length,
+      });
+    }
 
     if (args.actor) {
       await writeAudit(db, {
@@ -316,6 +343,10 @@ export const locationHistoryHandlers = {
     ) as LocationHistorySource;
 
     const parsed = parseLocationHistoryImport(args.payload, src, MAX_IMPORT_PER_CALL);
+
+    for (const fx of parsed.fixes) {
+      assertWithinHubMetroFence(resident.hubSlug, fx.lat, fx.lng);
+    }
 
     for (const fx of parsed.fixes) {
       await db.insert('characterLocationHistory', {
@@ -416,6 +447,7 @@ export const locationHistoryHandlers = {
     const ch = resolveChannelNumber(resident, hub);
     const lat = roundCoord(args.lat);
     const lng = roundCoord(args.lng);
+    assertWithinHubMetroFence(resident.hubSlug, lat, lng);
     const spd = args.speedMps !== undefined && args.speedMps >= 0 ? args.speedMps : 0;
     const motion = classifyMotionBySpeed(spd);
     const placeName = (args.placeName ?? '').trim().slice(0, 140) || `${hub?.city ?? 'Town'} GPS Check-In`;
@@ -477,6 +509,42 @@ export const locationHistoryHandlers = {
       lng,
       placeName,
       timestampMs: nowMs,
+    };
+  },
+
+  async pruneOldLocationHistory(
+    db: DatabaseWriter,
+    args?: {
+      nowMs?: number;
+      maxAgeMs?: number;
+      batchSize?: number;
+      scheduler?: { runAfter: (delayMs: number, fn: any, args: any) => Promise<any> };
+    },
+  ) {
+    const nowMs = args?.nowMs ?? Date.now();
+    const maxAgeMs = args?.maxAgeMs ?? 30 * 86_400_000;
+    const batchSize = Math.min(Math.max(Math.floor(args?.batchSize ?? 400), 1), 400);
+    const cutoffMs = nowMs - maxAgeMs;
+    const stale = await db
+      .query('characterLocationHistory')
+      .withIndex('recent', (q) => q.lt('timestampMs', cutoffMs))
+      .order('asc')
+      .take(batchSize);
+    for (const row of stale) {
+      await db.delete(row._id);
+    }
+    const hasMore = stale.length === batchSize;
+    if (hasMore && args?.scheduler) {
+      await args.scheduler.runAfter(
+        0,
+        internal.geo.locationHistory.pruneOldLocationHistoryTick,
+        {},
+      );
+    }
+    return {
+      deleted: stale.length,
+      cutoffMs,
+      hasMore,
     };
   },
 };
@@ -667,5 +735,14 @@ export const syncLocationHistoryTick = internalMutation({
       updated: res.residentsAttached,
       seeded: res.checkpointsSeeded,
     };
+  },
+});
+
+export const pruneOldLocationHistoryTick = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    return locationHistoryHandlers.pruneOldLocationHistory(ctx.db, {
+      scheduler: ctx.scheduler,
+    });
   },
 });

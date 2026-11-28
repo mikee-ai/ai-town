@@ -9,6 +9,7 @@ import {
   type DatabaseWriter,
 } from '../_generated/server';
 import { requireAdminToken, resolveResident, writeAudit } from './admin';
+import { parseSocks5Endpoint } from './androidDevicesLogic';
 import {
   maskEmail,
   maskPhone,
@@ -129,6 +130,8 @@ export interface CommEntryView {
   autoDrafted: boolean;
   approvedBy: string | undefined;
   approvedAt: number | undefined;
+  attempts?: number;
+  claimedAt?: number;
   error: string | undefined;
   createdAt: number;
   updatedAt: number;
@@ -165,6 +168,8 @@ export function formatCommView(doc: any, includeSecrets = false): CommEntryView 
     autoDrafted: Boolean(doc.autoDrafted),
     approvedBy: doc.approvedBy as string | undefined,
     approvedAt: doc.approvedAt as number | undefined,
+    attempts: doc.attempts as number | undefined,
+    claimedAt: doc.claimedAt as number | undefined,
     error: doc.error as string | undefined,
     createdAt: doc.createdAt as number,
     updatedAt: doc.updatedAt as number,
@@ -217,6 +222,15 @@ async function nudgeResidentWithScrubbedEvent(
       targets: [{ hubSlug: resident.hubSlug, idx: resident.idx }],
     });
   }
+}
+
+export function parseChannelMailbox(rawAddress: string): number | null {
+  const clean = (rawAddress ?? '').trim().toLowerCase();
+  const match = clean.match(/^(?:[a-z0-9._+-]+\.)?ch0*(\d{1,4})@aitown\.tv$/i);
+  if (!match) return null;
+  const ch = Number(match[1]);
+  if (!Number.isInteger(ch) || ch < 1 || ch > 1620) return null;
+  return ch;
 }
 
 export const realCommsHandlers = {
@@ -276,6 +290,7 @@ export const realCommsHandlers = {
     }
     const cleanBody = validateSmsBody(args.body);
     const chNum = resident.channelNumber ?? 1;
+    const resolvedDeviceId = activeEsim.deviceId ?? devDoc?.modemSlot ?? devDoc?.deviceId;
 
     const commId = await db.insert('characterComms', {
       hubSlug: resident.hubSlug,
@@ -287,7 +302,7 @@ export const realCommsHandlers = {
       peerAddress: normalizedTo,
       body: cleanBody,
       status: 'queued',
-      deviceId: activeEsim.deviceId,
+      deviceId: resolvedDeviceId,
       fromAddress: activeEsim.phoneNumber,
       createdAt: nowMs,
       updatedAt: nowMs,
@@ -320,7 +335,7 @@ export const realCommsHandlers = {
       details: {
         toPhone: normalizedTo,
         fromPhone: activeEsim.phoneNumber,
-        deviceId: activeEsim.deviceId ?? null,
+        deviceId: resolvedDeviceId ?? null,
         chars: cleanBody.length,
       },
       nowMs,
@@ -332,26 +347,43 @@ export const realCommsHandlers = {
 
   async listSmsOutbox(
     db: DatabaseReader,
-    args: { deviceId?: string; limit?: number; includeSecrets?: boolean },
+    args: { deviceId?: string; limit?: number; includeSecrets?: boolean; nowMs?: number },
   ) {
+    const nowMs = args.nowMs ?? Date.now();
     const limit = Math.min(Math.max(Math.floor(args.limit ?? 25), 1), 100);
     const includeSecrets = Boolean(args.includeSecrets);
-    const rows = args.deviceId
-      ? await db
-          .query('characterComms')
-          .withIndex('outboxDevice', (q) =>
-            q.eq('channel', 'sms').eq('status', 'queued').eq('deviceId', args.deviceId!),
-          )
-          .order('asc')
-          .take(limit)
-      : await db
-          .query('characterComms')
-          .withIndex('outbox', (q) => q.eq('channel', 'sms').eq('status', 'queued'))
-          .order('asc')
-          .take(limit);
+    const [rows, sendingRows] = await Promise.all([
+      args.deviceId
+        ? db
+            .query('characterComms')
+            .withIndex('outboxDevice', (q) =>
+              q.eq('channel', 'sms').eq('status', 'queued').eq('deviceId', args.deviceId!),
+            )
+            .order('asc')
+            .take(limit)
+        : db
+            .query('characterComms')
+            .withIndex('outbox', (q) => q.eq('channel', 'sms').eq('status', 'queued'))
+            .order('asc')
+            .take(limit),
+      args.deviceId
+        ? db
+            .query('characterComms')
+            .withIndex('outboxDevice', (q) =>
+              q.eq('channel', 'sms').eq('status', 'sending').eq('deviceId', args.deviceId!),
+            )
+            .collect()
+        : db
+            .query('characterComms')
+            .withIndex('outbox', (q) => q.eq('channel', 'sms').eq('status', 'sending'))
+            .collect(),
+    ]);
+
+    const stuckSendingCount = sendingRows.filter((r) => r.updatedAt <= nowMs - 300_000).length;
 
     return {
       count: rows.length,
+      stuckSendingCount,
       items: rows.map((row) => ({
         commId: String(row._id),
         channelNumber: row.channelNumber,
@@ -377,10 +409,14 @@ export const realCommsHandlers = {
     const res = await realCommsHandlers.listSmsOutbox(db, {
       ...args,
       includeSecrets: true,
+      nowMs,
     });
     for (const item of res.items) {
+      const existing: any = await db.get(item.commId as any);
       await db.patch(item.commId as any, {
         status: 'sending',
+        attempts: ((existing?.attempts as number | undefined) ?? 0) + 1,
+        claimedAt: nowMs,
         updatedAt: nowMs,
       });
     }
@@ -444,6 +480,7 @@ export const realCommsHandlers = {
     args: CharacterLocator & {
       channel: string;
       toAddress?: string;
+      deviceId?: string;
       fromAddress: string;
       subject?: string;
       body: string;
@@ -480,14 +517,16 @@ export const realCommsHandlers = {
       throw new Error('Inbound message body is empty');
     }
     const cleanSubject = args.subject?.trim().slice(0, 200) || undefined;
+    const cleanDeviceId = args.deviceId?.trim() || undefined;
 
     let resident: any = null;
     let matchedEsim: any = null;
     let matchedGmail: any = null;
+    let matchedDevice: any = null;
 
     if (args.channelNumber !== undefined || (args.hubSlug !== undefined && args.idx !== undefined)) {
       resident = await resolveResident(db, args);
-    } else if (args.toAddress) {
+    } else if (args.toAddress && args.toAddress.trim()) {
       if (chKind === 'sms') {
         const normTo = normalizeNanpPhone(args.toAddress);
         const sims = await db
@@ -503,22 +542,64 @@ export const realCommsHandlers = {
           idx: matchedEsim.idx,
         });
       } else {
-        const normMail = normalizeGmailAddress(args.toAddress);
-        const gmails = await db
-          .query('characterGmails')
-          .withIndex('inboxKey', (q) => q.eq('inboxKey', normMail.inboxKey))
-          .collect();
-        matchedGmail = gmails.find((g) => isGmailSendable(g));
-        if (!matchedGmail) {
-          throw new Error(`No character Gmail bound to ${maskEmail(normMail.email)}`);
+        const directCh = parseChannelMailbox(args.toAddress);
+        if (directCh !== null) {
+          resident = await resolveResident(db, { channelNumber: directCh });
+          const gmails = await db
+            .query('characterGmails')
+            .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+            .collect();
+          matchedGmail = gmails.find((g) => isGmailSendable(g)) ?? null;
+        } else {
+          const normMail = normalizeGmailAddress(args.toAddress);
+          const gmails = await db
+            .query('characterGmails')
+            .withIndex('inboxKey', (q) => q.eq('inboxKey', normMail.inboxKey))
+            .collect();
+          matchedGmail = gmails.find((g) => isGmailSendable(g));
+          if (!matchedGmail) {
+            throw new Error(`No character Gmail bound to ${maskEmail(normMail.email)}`);
+          }
+          resident = await resolveResident(db, {
+            hubSlug: matchedGmail.hubSlug,
+            idx: matchedGmail.idx,
+          });
+        }
+      }
+    } else if (cleanDeviceId) {
+      const esimCandidates = await db
+        .query('characterEsims')
+        .withIndex('deviceId', (q) => q.eq('deviceId', cleanDeviceId))
+        .collect();
+      matchedEsim = esimCandidates.find((e) => isEsimSendable(e)) ?? null;
+      if (matchedEsim) {
+        resident = await resolveResident(db, {
+          hubSlug: matchedEsim.hubSlug,
+          idx: matchedEsim.idx,
+        });
+      } else {
+        const bySlot = await db
+          .query('characterDevices')
+          .withIndex('modemSlot', (q) => q.eq('modemSlot', cleanDeviceId))
+          .first();
+        matchedDevice =
+          bySlot ??
+          (await db
+            .query('characterDevices')
+            .withIndex('deviceId', (q) => q.eq('deviceId', cleanDeviceId))
+            .first());
+        if (!matchedDevice) {
+          throw new Error(`No character eSIM or device bound to deviceId "${cleanDeviceId}"`);
         }
         resident = await resolveResident(db, {
-          hubSlug: matchedGmail.hubSlug,
-          idx: matchedGmail.idx,
+          hubSlug: matchedDevice.hubSlug,
+          idx: matchedDevice.idx,
         });
       }
     } else {
-      throw new Error('Provide character locator or recipient toAddress for inbound routing');
+      throw new Error(
+        'Provide character locator, recipient toAddress, or deviceId for inbound routing',
+      );
     }
 
     const cleanFrom =
@@ -541,7 +622,12 @@ export const realCommsHandlers = {
       status: 'received',
       externalId: extId,
       senderAuthenticated: args.senderAuthenticated,
-      deviceId: matchedEsim?.deviceId ?? matchedGmail?.deviceId,
+      deviceId:
+        cleanDeviceId ??
+        matchedEsim?.deviceId ??
+        matchedGmail?.deviceId ??
+        matchedDevice?.modemSlot ??
+        matchedDevice?.deviceId,
       createdAt: nowMs,
       updatedAt: nowMs,
     });
@@ -736,6 +822,10 @@ export const realCommsHandlers = {
 
     let fromAddress: string | undefined;
     let deviceId: string | undefined = inbound.deviceId;
+    const devDoc = await db
+      .query('characterDevices')
+      .withIndex('character', (q) => q.eq('hubSlug', inbound.hubSlug).eq('idx', inbound.idx))
+      .first();
     if (chKind === 'sms') {
       const esims = await db
         .query('characterEsims')
@@ -743,7 +833,7 @@ export const realCommsHandlers = {
         .collect();
       const activeEsim = esims.find((e) => isEsimSendable(e));
       fromAddress = activeEsim?.phoneNumber;
-      deviceId = activeEsim?.deviceId ?? deviceId;
+      deviceId = activeEsim?.deviceId ?? devDoc?.modemSlot ?? devDoc?.deviceId ?? deviceId;
     } else {
       const gmails = await db
         .query('characterGmails')
@@ -751,7 +841,7 @@ export const realCommsHandlers = {
         .collect();
       const activeGmail = gmails.find((g) => isGmailSendable(g));
       fromAddress = activeGmail?.email;
-      deviceId = activeGmail?.deviceId ?? deviceId;
+      deviceId = activeGmail?.deviceId ?? devDoc?.deviceId ?? deviceId;
     }
 
     const status: CommStatus = isAllowlisted
@@ -897,7 +987,7 @@ export const realCommsHandlers = {
         body: nextBody,
         status: 'queued',
         fromAddress: activeEsim.phoneNumber,
-        deviceId: activeEsim.deviceId ?? doc.deviceId,
+        deviceId: activeEsim.deviceId ?? devDoc?.modemSlot ?? devDoc?.deviceId ?? doc.deviceId,
         approvedBy: args.actor ?? 'admin',
         approvedAt: nowMs,
         updatedAt: nowMs,
@@ -1016,10 +1106,10 @@ export const realCommsHandlers = {
           return false;
         }
         const dev = devByKey.get(`${g.hubSlug}:${g.idx}`);
-        if (!dev) return true;
+        if (!dev) return process.env.ALLOW_UNVERIFIED_GMAIL_EGRESS === '1';
         if (String(dev.lockComplianceStatus).startsWith('blocked_')) return false;
-        const hasTunnel = Boolean(dev.proxyEndpoint || g.proxyEndpoint);
-        return hasTunnel || dev.lockComplianceStatus === 'verified_locked';
+        const hasTunnel = Boolean(parseSocks5Endpoint(dev.proxyEndpoint || g.proxyEndpoint));
+        return hasTunnel || process.env.ALLOW_UNVERIFIED_GMAIL_EGRESS === '1';
       })
       .sort((a, b) => (a.lastInboxPollAt ?? 0) - (b.lastInboxPollAt ?? 0))
       .slice(0, limit);
@@ -1045,6 +1135,178 @@ export const realCommsHandlers = {
       updatedAt: nowMs,
     });
     return { gmailId: args.gmailId, polledAt: nowMs, status: args.status };
+  },
+
+  async claimApprovedGmailForSend(
+    db: DatabaseWriter,
+    args: { commId: string; nowMs?: number },
+  ) {
+    const nowMs = args.nowMs ?? Date.now();
+    const doc: any = await db.get(args.commId as any);
+    if (!doc || doc.channel !== 'gmail') {
+      throw new Error(`Gmail reply draft not found: ${args.commId}`);
+    }
+    if (doc.status !== 'approved') {
+      return {
+        claimed: false as const,
+        status: doc.status as string,
+        comm: formatCommView(doc, false),
+      };
+    }
+    const attempts = Math.max(1, (doc.attempts as number | undefined) ?? 1);
+    await db.patch(doc._id, {
+      status: 'sending',
+      attempts,
+      claimedAt: nowMs,
+      updatedAt: nowMs,
+    });
+    return {
+      claimed: true as const,
+      _id: String(doc._id),
+      hubSlug: doc.hubSlug as string,
+      idx: doc.idx as number,
+      channelNumber: doc.channelNumber as number,
+      characterName: doc.characterName as string,
+      channel: doc.channel as string,
+      peerAddress: doc.peerAddress as string,
+      subject: doc.subject as string | undefined,
+      body: doc.body as string,
+      status: 'sending',
+      attempts,
+    };
+  },
+
+  async recoverStaleComms(
+    db: DatabaseWriter,
+    scheduler: { runAfter: (delayMs: number, fn: any, args: any) => Promise<any> } | undefined,
+    args?: { staleAfterMs?: number; maxAttempts?: number; actor?: string; nowMs?: number },
+  ) {
+    const nowMs = args?.nowMs ?? Date.now();
+    const staleAfterMs = Math.max(30_000, args?.staleAfterMs ?? 300_000);
+    const maxAttempts = Math.min(Math.max(Math.floor(args?.maxAttempts ?? 3), 1), 20);
+    const cutoff = nowMs - staleAfterMs;
+
+    const [sendingSms, approvedGmails, sendingGmails] = await Promise.all([
+      db
+        .query('characterComms')
+        .withIndex('outbox', (q) => q.eq('channel', 'sms').eq('status', 'sending'))
+        .collect(),
+      db
+        .query('characterComms')
+        .withIndex('outbox', (q) => q.eq('channel', 'gmail').eq('status', 'approved'))
+        .collect(),
+      db
+        .query('characterComms')
+        .withIndex('outbox', (q) => q.eq('channel', 'gmail').eq('status', 'sending'))
+        .collect(),
+    ]);
+
+    const scannedCount = sendingSms.length + approvedGmails.length + sendingGmails.length;
+    let smsRequeued = 0;
+    let smsFailed = 0;
+    let gmailRetried = 0;
+    let gmailFailed = 0;
+
+    for (const row of sendingSms) {
+      if (row.updatedAt > cutoff) continue;
+      const attempts = (row.attempts as number | undefined) ?? 1;
+      if (attempts < maxAttempts) {
+        await db.patch(row._id, {
+          status: 'queued',
+          updatedAt: nowMs,
+        });
+        smsRequeued++;
+      } else {
+        await db.patch(row._id, {
+          status: 'failed',
+          error: `SMS delivery timed out after ${maxAttempts} attempts`,
+          updatedAt: nowMs,
+        });
+        smsFailed++;
+      }
+    }
+
+    for (const row of approvedGmails) {
+      if (row.updatedAt > cutoff) continue;
+      const prevAttempts = (row.attempts as number | undefined) ?? 0;
+      if (prevAttempts < maxAttempts) {
+        await db.patch(row._id, {
+          attempts: prevAttempts + 1,
+          updatedAt: nowMs,
+        });
+        if (scheduler) {
+          await scheduler.runAfter(0, internal.geo.realCommsNode.dispatchApprovedGmailById, {
+            commId: String(row._id),
+          });
+        }
+        gmailRetried++;
+      } else {
+        await db.patch(row._id, {
+          status: 'failed',
+          error: `Approved Gmail dispatch timed out after ${maxAttempts} attempts`,
+          updatedAt: nowMs,
+        });
+        gmailFailed++;
+      }
+    }
+
+    for (const row of sendingGmails) {
+      if ((row.claimedAt ?? row.updatedAt) > cutoff) continue;
+      const attempts = (row.attempts as number | undefined) ?? 1;
+      if (attempts < maxAttempts) {
+        await db.patch(row._id, {
+          status: 'approved',
+          attempts: attempts + 1,
+          updatedAt: nowMs,
+        });
+        if (scheduler) {
+          await scheduler.runAfter(0, internal.geo.realCommsNode.dispatchApprovedGmailById, {
+            commId: String(row._id),
+          });
+        }
+        gmailRetried++;
+      } else {
+        await db.patch(row._id, {
+          status: 'failed',
+          error: `Gmail SMTPS dispatch timed out after ${maxAttempts} attempts`,
+          updatedAt: nowMs,
+        });
+        gmailFailed++;
+      }
+    }
+
+    if (smsRequeued + smsFailed + gmailRetried + gmailFailed > 0 || args?.actor === 'admin') {
+      await writeAudit(db, {
+        action: 'comms.recover_stale',
+        actor: args?.actor ?? 'cron',
+        details: {
+          maxAttempts,
+          scannedCount,
+          smsRequeued,
+          smsFailed,
+          gmailRetried,
+          gmailFailed,
+        },
+        nowMs,
+      });
+    }
+
+    const requeuedCount = smsRequeued;
+    const retriedEmailCount = gmailRetried;
+    const failedCount = smsFailed + gmailFailed;
+
+    return {
+      ok: true,
+      maxAttempts,
+      scannedCount,
+      smsRequeued,
+      smsFailed,
+      gmailRetried,
+      gmailFailed,
+      requeuedCount,
+      retriedEmailCount,
+      failedCount,
+    };
   },
 };
 
@@ -1128,6 +1390,7 @@ export const ingestInboundComm = mutation({
     hubSlug: v.optional(v.string()),
     idx: v.optional(v.number()),
     toAddress: v.optional(v.string()),
+    deviceId: v.optional(v.string()),
     fromAddress: v.string(),
     subject: v.optional(v.string()),
     body: v.string(),
@@ -1223,6 +1486,31 @@ export const getCharacterReplyAllowlist = query({
   },
 });
 
+export const recoverStaleComms = mutation({
+  args: {
+    token: v.string(),
+    staleAfterMs: v.optional(v.number()),
+    maxAttempts: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token);
+    return realCommsHandlers.recoverStaleComms(ctx.db, ctx.scheduler, {
+      staleAfterMs: args.staleAfterMs,
+      maxAttempts: args.maxAttempts,
+      actor: 'admin',
+    });
+  },
+});
+
+export const recoverStaleCommsTick = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    return realCommsHandlers.recoverStaleComms(ctx.db, ctx.scheduler, {
+      actor: 'cron',
+    });
+  },
+});
+
 /* ==================== INTERNAL HELPERS FOR REAL GMAIL NODE ACTIONS ==================== */
 
 export const getCharacterCommsContextInternal = internalQuery({
@@ -1270,6 +1558,7 @@ export const getCharacterCommsContextInternal = internalQuery({
             inboxKey: activeGmail.inboxKey,
             password: activeGmail.password,
             appPassword: activeGmail.appPassword,
+            totpSecret: activeGmail.totpSecret,
             oauthRefreshToken: activeGmail.oauthRefreshToken,
             warmupStatus: activeGmail.warmupStatus,
             proxyEndpoint: activeGmail.proxyEndpoint,
@@ -1292,6 +1581,12 @@ export const getCharacterCommsContextInternal = internalQuery({
             proxyEndpoint: deviceDoc.proxyEndpoint,
             pinnedExitIp: deviceDoc.pinnedExitIp,
             stickyIpCidr: deviceDoc.stickyIpCidr,
+            expectedAsn: deviceDoc.expectedAsn,
+            timezone: deviceDoc.timezone,
+            geoLock: deviceDoc.geoLock,
+            lastObservedIp: deviceDoc.lastObservedIp,
+            lastSessionCheckAt: deviceDoc.lastSessionCheckAt,
+            ipLockPolicy: deviceDoc.ipLockPolicy,
           }
         : null,
     };
@@ -1380,6 +1675,7 @@ export const ingestInboundInternal = internalMutation({
     hubSlug: v.optional(v.string()),
     idx: v.optional(v.number()),
     toAddress: v.optional(v.string()),
+    deviceId: v.optional(v.string()),
     fromAddress: v.string(),
     subject: v.optional(v.string()),
     body: v.string(),
@@ -1461,6 +1757,13 @@ export const getApprovedReplyDispatchContextInternal = internalQuery({
   },
 });
 
+export const claimApprovedGmailForSendInternal = internalMutation({
+  args: { commId: v.string() },
+  handler: async (ctx, args) => {
+    return realCommsHandlers.claimApprovedGmailForSend(ctx.db, args);
+  },
+});
+
 export const approveCharacterReplyInternal = internalMutation({
   args: {
     commId: v.string(),
@@ -1530,5 +1833,47 @@ export const recordGmailInboxPollResultInternal = internalMutation({
   },
   handler: async (ctx, args) => {
     return realCommsHandlers.recordGmailInboxPollResult(ctx.db, args);
+  },
+});
+
+export const recordLiveGmailVerificationInternal = internalMutation({
+  args: {
+    gmailId: v.string(),
+    hubSlug: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    characterName: v.string(),
+    email: v.string(),
+    verificationState: v.string(),
+    maskedExitIp: v.optional(v.string()),
+    error: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const nowMs = Date.now();
+    await ctx.db.patch(args.gmailId as any, {
+      lastVerifiedAt: nowMs,
+      verificationState: args.verificationState,
+      updatedAt: nowMs,
+      updatedBy: 'live-gmail-verify',
+    });
+    await writeAudit(ctx.db, {
+      action: 'comms.gmail.verify_live',
+      actor: 'admin',
+      hubSlug: args.hubSlug,
+      idx: args.idx,
+      channelNumber: args.channelNumber,
+      characterName: args.characterName,
+      details: {
+        email: args.email,
+        verificationState: args.verificationState,
+        maskedExitIp: args.maskedExitIp,
+        error: args.error,
+      },
+      nowMs,
+    });
+    return {
+      verifiedAt: nowMs,
+      verificationState: args.verificationState,
+    };
   },
 });
