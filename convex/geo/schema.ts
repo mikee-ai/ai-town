@@ -596,6 +596,29 @@ export const geoTables = {
     .index('channel', ['channelNumber']),
 
   /**
+   * Operator alerts for auto-quarantined Gmail challenges, subnet drift, SIM refill due,
+   * and 45-day SIM keep-alive reminders (deduplicated per channel + category).
+   */
+  operatorAlerts: defineTable({
+    hubSlug: v.optional(v.string()),
+    idx: v.optional(v.number()),
+    channelNumber: v.optional(v.number()),
+    characterName: v.optional(v.string()),
+    category: v.string(),
+    severity: v.string(),
+    status: v.string(),
+    message: v.string(),
+    remediationCmd: v.optional(v.string()),
+    occurrences: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+    resolvedAt: v.optional(v.number()),
+    resolvedBy: v.optional(v.string()),
+  })
+    .index('statusTime', ['status', 'updatedAt'])
+    .index('channelCategory', ['channelNumber', 'category', 'status']),
+
+  /**
    * Real-GPS Google Location History (Google Maps Timeline) checkpoints per character.
    * Stores WGS84 decimal degrees + Google E7 integers, accuracy, speed, bearing,
    * OpenStreetMap address/place, and source (`google_timeline_sim` | `google_takeout` |

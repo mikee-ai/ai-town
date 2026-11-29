@@ -1001,4 +1001,43 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
       });
     }),
   });
+
+  /* ==================== OPERATOR ALERTS & SIM KEEP-ALIVE ==================== */
+
+  http.route({
+    path: '/admin-api/alerts',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const status = url.searchParams.get('status') ?? 'open';
+      const limitRaw = Number(url.searchParams.get('limit') ?? '50');
+      const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 50;
+      return ctx.runQuery((api.geo as any).operatorAlerts.listOperatorAlerts, {
+        token,
+        status,
+        limit,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/alerts/resolve',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation((api.geo as any).operatorAlerts.resolveOperatorAlert, {
+        token,
+        alertId: String(body.alertId ?? ''),
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/sim/keepalive-sweep',
+    method: 'POST',
+    handler: withAdminAuth((ctx, _req, token) => {
+      return ctx.runMutation((api.geo as any).operatorAlerts.runSimKeepAliveSweep, {
+        token,
+      });
+    }),
+  });
 }

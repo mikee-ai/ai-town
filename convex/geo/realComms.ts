@@ -18,6 +18,8 @@ import {
 } from './identityVault';
 import { computeLiveGpsFix } from './locationHistoryLogic';
 import { easternMinute } from './sim';
+import { decryptVaultSecret } from './vaultCrypto';
+import { evaluateGmailWarmupStage } from './warmupLogic';
 
 export const COMM_CHANNELS = ['gmail', 'sms'] as const;
 export type CommChannel = (typeof COMM_CHANNELS)[number];
@@ -1590,11 +1592,17 @@ export const getCharacterCommsContextInternal = internalQuery({
             _id: String(activeGmail._id),
             email: activeGmail.email,
             inboxKey: activeGmail.inboxKey,
-            password: activeGmail.password,
-            appPassword: activeGmail.appPassword,
-            totpSecret: activeGmail.totpSecret,
-            oauthRefreshToken: activeGmail.oauthRefreshToken,
+            password: await decryptVaultSecret(activeGmail.password),
+            appPassword: await decryptVaultSecret(activeGmail.appPassword),
+            totpSecret: await decryptVaultSecret(activeGmail.totpSecret),
+            oauthRefreshToken: await decryptVaultSecret(activeGmail.oauthRefreshToken),
             warmupStatus: activeGmail.warmupStatus,
+            warmupPlan: evaluateGmailWarmupStage({
+              warmupStatus: activeGmail.warmupStatus,
+              signupCompletedAt: activeGmail.signupCompletedAt,
+              createdAt: activeGmail.createdAt,
+              challengeCount: activeGmail.challengeCount,
+            }),
             proxyEndpoint: activeGmail.proxyEndpoint,
             deviceId: activeGmail.deviceId,
             signupState: activeGmail.signupState,

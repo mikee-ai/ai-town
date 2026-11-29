@@ -21,6 +21,7 @@ import {
 } from './gmailSignupLogic';
 import { generateTotpCode, normalizeGmailAddress } from './identityVault';
 import { chat, llmConfigured, parseJsonBlock } from './llm';
+import { isQuarantineTriggerError } from './warmupLogic';
 
 const DEFAULT_SMTP_HOST = 'smtp.gmail.com';
 const DEFAULT_SMTP_PORT = 465;
@@ -1952,6 +1953,17 @@ export const pollConnectedGmailsTick = internalAction({
           gmailId: item.gmailId,
           status: `err:${msg.slice(0, 120)}`,
         });
+        if (isQuarantineTriggerError(msg)) {
+          await ctx.runMutation(
+            (internal.geo as any).operatorAlerts.quarantineCharacterGmailInternal,
+            {
+              gmailId: item.gmailId,
+              hubSlug: item.hubSlug,
+              idx: item.idx,
+              reason: msg.slice(0, 240),
+            },
+          );
+        }
       }
     }
     return { polled, ingestedTotal };

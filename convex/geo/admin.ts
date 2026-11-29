@@ -31,6 +31,7 @@ import {
 } from './androidDevicesLogic';
 import { formatAdminDeviceView } from './androidDevices';
 import { easternMinute } from './sim';
+import { encryptVaultSecret } from './vaultCrypto';
 
 /**
  * AI Town · Carolinas - Character Identity Vault & Admin Backend.
@@ -1579,12 +1580,12 @@ export const adminHandlers = {
       channelNumber: resident.channelNumber,
       email: normalizedEmail.email,
       inboxKey: normalizedEmail.inboxKey,
-      password: resolvedPassword,
-      appPassword: resolvedAppPassword,
-      totpSecret: resolvedTotpSecret,
+      password: await encryptVaultSecret(resolvedPassword),
+      appPassword: await encryptVaultSecret(resolvedAppPassword),
+      totpSecret: await encryptVaultSecret(resolvedTotpSecret),
       recoveryEmail: resolvedRecoveryEmail,
       recoveryPhone: resolvedRecoveryPhone,
-      oauthRefreshToken: resolvedOauthToken,
+      oauthRefreshToken: await encryptVaultSecret(resolvedOauthToken),
       oauthScopes:
         args.oauthScopes !== undefined
           ? args.oauthScopes.map((s) => s.trim()).filter(Boolean).slice(0, 20)

@@ -28,6 +28,7 @@ import {
   type AndroidEgressMode,
   type AndroidRuntimeKind,
 } from './androidDevicesLogic';
+import { checkFleetNetworkCollision } from './fleetCollisionLogic';
 import { evaluateGmailOriginAccessGuard } from './gmailSignupLogic';
 import { computeLiveGpsFix } from './locationHistoryLogic';
 import { easternMinute } from './sim';
@@ -542,6 +543,35 @@ export const androidDevicesHandlers = {
         throw new Error(
           'Immutable Origin Seal: character handset proxyEndpoint is locked to Gmail signup tunnel',
         );
+      }
+    }
+
+    // Fleet-wide IP, subnet, and proxy collision firewall (P8)
+    const nextPinnedIp = patch.pinnedExitIp ?? existing.pinnedExitIp;
+    const nextStickyCidr = patch.stickyIpCidr ?? existing.stickyIpCidr;
+    const nextProxy = patch.proxyEndpoint ?? existing.proxyEndpoint;
+    if (nextPinnedIp || nextStickyCidr || nextProxy) {
+      const existingCh = existing.channelNumber as number;
+      const allDevices = await db.query('characterDevices').collect();
+      const peers = allDevices
+        .filter((d) => d.channelNumber !== existingCh)
+        .map((d) => ({
+          channelNumber: d.channelNumber as number,
+          homeAddress: undefined,
+          pinnedExitIp: d.pinnedExitIp as string | undefined,
+          stickyIpCidr: d.stickyIpCidr as string | undefined,
+          proxyEndpoint: d.proxyEndpoint as string | undefined,
+        }));
+      const collision = checkFleetNetworkCollision({
+        targetChannel: existingCh,
+        targetHomeAddress: resident.homeName,
+        pinnedExitIp: nextPinnedIp,
+        stickyIpCidr: nextStickyCidr,
+        proxyEndpoint: nextProxy,
+        peers,
+      });
+      if (!collision.ok) {
+        throw new Error(collision.reason);
       }
     }
 

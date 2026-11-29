@@ -10,6 +10,7 @@ import {
   type HandsetProfile,
 } from '../../convex/geo/calendarAndPhotosLogic';
 import { generateTotpCode } from '../../convex/geo/identityVault';
+import { evaluateGmailWarmupStage } from '../../convex/geo/warmupLogic';
 import {
   formatGpsPair,
   type DayLocationHistory,
@@ -474,6 +475,31 @@ const completeCharacterGmailSignupRef = makeFunctionReference<
   }
 >('geo/realCommsNode:completeCharacterGmailSignup');
 
+type OperatorAlertItem = {
+  _id: string;
+  channelNumber?: number;
+  characterName?: string;
+  category: string;
+  severity: string;
+  status: string;
+  message: string;
+  remediationCmd?: string;
+  occurrences: number;
+  updatedAt: number;
+};
+
+const listOperatorAlertsRef = makeFunctionReference<
+  'query',
+  { token: string; status?: string; limit?: number },
+  { status: string; count: number; items: OperatorAlertItem[] }
+>('geo/operatorAlerts:listOperatorAlerts');
+
+const resolveOperatorAlertRef = makeFunctionReference<
+  'mutation',
+  { token: string; alertId: string },
+  { ok: boolean; alertId: string; status: string }
+>('geo/operatorAlerts:resolveOperatorAlert');
+
 type RosterFilter =
   | 'all'
   | 'fully_connected'
@@ -693,6 +719,10 @@ export default function AdminConsole({
         }
       : 'skip',
   );
+  const openAlerts = useQuery(
+    listOperatorAlertsRef,
+    unlocked ? { token, status: 'open', limit: 25 } : 'skip',
+  );
 
   const connectEsimMut = useMutation(api.geo.admin.connectEsim);
   const disconnectEsimMut = useMutation(api.geo.admin.disconnectEsim);
@@ -716,6 +746,7 @@ export default function AdminConsole({
   const recordDeviceHeartbeatMut = useMutation(recordDeviceSessionHeartbeatRef);
   const prepareGmailSignupAct = useAction(prepareCharacterGmailSignupRef);
   const completeGmailSignupAct = useAction(completeCharacterGmailSignupRef);
+  const resolveAlertMut = useMutation(resolveOperatorAlertRef);
 
   // Selected character form state - eSIM
   const [esimForm, setEsimForm] = useState({
@@ -2494,6 +2525,81 @@ export default function AdminConsole({
                           </button>
                         )}
                       </div>
+                    </div>
+                  ) : null}
+
+                  {detail.gmail ? (
+                    (() => {
+                      const wp = evaluateGmailWarmupStage({
+                        warmupStatus: detail.gmail.warmupStatus,
+                        signupCompletedAt: detail.gmail.signupCompletedAt,
+                        createdAt: detail.gmail.updatedAt,
+                        challengeCount: detail.gmail.challengeCount,
+                      });
+                      return (
+                        <div className="adm-kv" style={{ marginBottom: 8 }}>
+                          <span className="k">21-Day Warmup</span>
+                          <span className="v mono">
+                            Day {wp.dayNumber}/{wp.totalWarmupDays} · {wp.stage} (max{' '}
+                            {wp.maxOutboundPerDay}/day)
+                          </span>
+                        </div>
+                      );
+                    })()
+                  ) : null}
+
+                  {openAlerts && openAlerts.count > 0 ? (
+                    <div
+                      className="adm-summary-box"
+                      data-testid="operator-alerts-panel"
+                      style={{ marginBottom: 12, borderColor: 'rgba(255, 107, 107, 0.45)' }}
+                    >
+                      <div className="geo-kicker" style={{ marginBottom: 6 }}>
+                        Open Operator Alerts ({openAlerts.count})
+                      </div>
+                      {openAlerts.items.slice(0, 4).map((al) => (
+                        <div
+                          key={al._id}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            gap: 8,
+                            padding: '6px 0',
+                            borderTop: '1px solid var(--line)',
+                          }}
+                        >
+                          <div style={{ fontSize: 12 }}>
+                            <span className="mono" style={{ opacity: 0.8 }}>
+                              [{al.category}]
+                              {al.channelNumber ? ` ${formatCh(al.channelNumber)}` : ''} (x
+                              {al.occurrences})
+                            </span>{' '}
+                            {al.message}
+                          </div>
+                          <div style={{ display: 'flex', gap: 6, flexShrink: 0 }}>
+                            {al.remediationCmd ? (
+                              <button
+                                type="button"
+                                className="geo-btn"
+                                onClick={() => copyText('remediation command', al.remediationCmd!)}
+                              >
+                                Copy Fix
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              className="geo-btn"
+                              onClick={async () => {
+                                await resolveAlertMut({ token, alertId: al._id });
+                                setFlash({ kind: 'ok', text: `Resolved alert (${al.category}).` });
+                              }}
+                            >
+                              Resolve
+                            </button>
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   ) : null}
 

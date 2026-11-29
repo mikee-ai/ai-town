@@ -14,6 +14,7 @@ import {
   maskProxyEndpoint,
   parseSocks5Endpoint,
 } from './androidDevicesLogic';
+import { checkFleetNetworkCollision } from './fleetCollisionLogic';
 import {
   buildCharacterGmailSignupProfile,
   evaluateHomeSignupPreflight,
@@ -305,6 +306,28 @@ export const gmailSignupHandlers = {
     }
 
     const origin = verdict.sealedOrigin;
+
+    // Fleet-wide IP/subnet/proxy collision firewall (P8)
+    const allDevices = await db.query('characterDevices').collect();
+    const collision = checkFleetNetworkCollision({
+      targetChannel: signupProfile.channelNumber,
+      targetHomeAddress: signupProfile.homeAddress,
+      pinnedExitIp: dev.pinnedExitIp ?? origin.signupExitIp,
+      stickyIpCidr: origin.signupStickyCidr,
+      proxyEndpoint: resolvedProxy,
+      peers: allDevices
+        .filter((d) => d.channelNumber !== signupProfile.channelNumber)
+        .map((d) => ({
+          channelNumber: d.channelNumber as number,
+          pinnedExitIp: d.pinnedExitIp as string | undefined,
+          stickyIpCidr: d.stickyIpCidr as string | undefined,
+          proxyEndpoint: d.proxyEndpoint as string | undefined,
+        })),
+    });
+    if (!collision.ok) {
+      throw new Error(collision.reason);
+    }
+
     await db.patch(dev._id, {
       egressMode: resolvedProxy ? 'socks5_tun2socks' : dev.egressMode,
       proxyEndpoint: resolvedProxy,

@@ -92,6 +92,21 @@ crons.daily(
   {},
 );
 
+// Daily 21-day Gmail warmup graduation sweep & SIM refill / 45-day keep-alive alerting.
+crons.daily(
+  'advance gmail warmup stages',
+  { hourUTC: 13, minuteUTC: 15 },
+  (internal.geo as any).operatorAlerts.advanceGmailWarmupTick,
+  {},
+);
+
+crons.daily(
+  'sim keepalive and refill sweep',
+  { hourUTC: 13, minuteUTC: 30 },
+  (internal.geo as any).operatorAlerts.simKeepAliveAndRefillTick,
+  {},
+);
+
 export default crons;
 
 const TablesToVacuum: TableNames[] = [
