@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "aitown-mta-sts",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "routes": [
+    {
+      "pattern": "mta-sts.aitown.tv",
+      "custom_domain": true
+    }
+  ]
+}
