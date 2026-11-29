@@ -236,6 +236,14 @@ export function parseChannelMailbox(rawAddress: string): number | null {
   return ch;
 }
 
+export function residentNameToMailboxLocal(name: string): string {
+  return (name ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '.')
+    .replace(/^\.+|\.+$/g, '');
+}
+
 export const realCommsHandlers = {
   async listCharacterComms(
     db: DatabaseReader,
@@ -554,19 +562,43 @@ export const realCommsHandlers = {
             .collect();
           matchedGmail = gmails.find((g) => isGmailSendable(g)) ?? null;
         } else {
-          const normMail = normalizeGmailAddress(args.toAddress);
-          const gmails = await db
-            .query('characterGmails')
-            .withIndex('inboxKey', (q) => q.eq('inboxKey', normMail.inboxKey))
-            .collect();
-          matchedGmail = gmails.find((g) => isGmailSendable(g));
-          if (!matchedGmail) {
-            throw new Error(`No character Gmail bound to ${maskEmail(normMail.email)}`);
+          const cleanTo = args.toAddress.trim().toLowerCase();
+          const aitownMatch = cleanTo.match(/^([a-z0-9._+-]+)@aitown\.tv$/i);
+          if (aitownMatch) {
+            const localPart = aitownMatch[1].replace(/\+.*$/, '');
+            const allResidents = await db.query('townsfolk').collect();
+            resident =
+              allResidents.find((r: any) => {
+                const slug = residentNameToMailboxLocal(r.name);
+                if (!slug) return false;
+                if (localPart === slug) return true;
+                const chPad = String(r.channelNumber ?? '').padStart(4, '0');
+                return chPad.length === 4 && localPart === `${slug}.${chPad}`;
+              }) ?? null;
           }
-          resident = await resolveResident(db, {
-            hubSlug: matchedGmail.hubSlug,
-            idx: matchedGmail.idx,
-          });
+          if (resident) {
+            const gmails = await db
+              .query('characterGmails')
+              .withIndex('character', (q) =>
+                q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx),
+              )
+              .collect();
+            matchedGmail = gmails.find((g) => isGmailSendable(g)) ?? null;
+          } else {
+            const normMail = normalizeGmailAddress(args.toAddress);
+            const gmails = await db
+              .query('characterGmails')
+              .withIndex('inboxKey', (q) => q.eq('inboxKey', normMail.inboxKey))
+              .collect();
+            matchedGmail = gmails.find((g) => isGmailSendable(g));
+            if (!matchedGmail) {
+              throw new Error(`No character Gmail bound to ${maskEmail(normMail.email)}`);
+            }
+            resident = await resolveResident(db, {
+              hubSlug: matchedGmail.hubSlug,
+              idx: matchedGmail.idx,
+            });
+          }
         }
       }
     } else if (cleanDeviceId) {
