@@ -109,3 +109,40 @@ Started: 2026-12-01
   - `message.setReject` on a report mailbox is only used when nothing parses or ingest
     returns 400 — transient 5xx must `throw` so Cloudflare retries the delivery.
 ---
+
+## 2026-12-01 16:42 - US-004 (Fail-Closed Autonomous Trigger Dispatcher Script & Tests)
+- Added `scripts/autonomy_dispatcher.py`: paced, fail-closed dispatcher over
+  `/admin-api/presence/profile`, `/admin-api/computer/status`, `/admin-api/comms/history`,
+  and `POST /admin-api/computer/run` (`mode="task"` only). CLI: `--once`, `--dry-run`,
+  `--base-url` (default `http://127.0.0.1:8808`), `--channels 110,442|sample`,
+  `--max-jobs` (default 3), `--pause-sec` (default 5), `--json`.
+- Pure decision helper `select_eligible_trigger(profile, computer_status, local_hour, now_ms)`
+  skips (never raises) on `profile_unavailable` / `status_unavailable` / `quarantined` /
+  `busy` (`claimed`|`running` or `activeJobId`) / `no_active_hours` /
+  `outside_active_hours` (inclusive + midnight wrap, same rule as
+  `isHourWithinActiveWindow`) / `posted_within_24h` (from `lastPostAt` on status or
+  profile, `cooldownRemainingMs` reported).
+- Eligible characters get a draft-only prompt (`build_task_prompt`) carrying the voice
+  context (casing, length style, rating bias, chronotype window, preferred communities)
+  and hard rules: never post/reply/email/DM, never invent a visit, return
+  `{"draftText": ...}` for the `# A` pre-post gate.
+- Reuses `computer_orchestrator.{load_admin_token, validate_base_url, redact_secrets,
+  CHARACTER_COUNT}` so token handling, the loopback-http refusal, and log redaction stay
+  in one place. Fetch/enqueue errors on a channel become `fetch_failed: ...` /
+  `enqueue_failed: ...` skips, never a crash or a partial publish.
+- Added `scripts/test_autonomy_dispatcher.py` (41 tests): active-hour gating incl.
+  boundaries and night-owl wrap, 24h cooldown, busy/quarantined precedence, prompt
+  contents + length bound, channel parsing, dry-run enqueues nothing, real
+  `mode="task"` payload to `/admin-api/computer/run`, max-jobs pacing, CLI
+  dry-run/JSON output.
+- Files changed: scripts/autonomy_dispatcher.py (new), scripts/test_autonomy_dispatcher.py (new).
+- Verified: `python3 -m unittest scripts/test_autonomy_dispatcher.py` (41 pass, OK) and
+  `npx tsc --noEmit` (exit 0). No UI change, so no browser verification needed.
+- **Learnings for future iterations:**
+  - The dispatcher must never call `/admin-api/presence/evaluate` itself — that is the
+    operator/console path. It only enqueues draft-only computer jobs.
+  - `POST /admin-api/computer/run` already fails closed server-side (quarantine, 15-active
+    cap, prompt validation), so the dispatcher's own gate is defence in depth; keep both.
+  - Read routes are token-gated too, so `--dry-run` still needs the admin token for the
+    GETs even though it performs no POST.
+---
