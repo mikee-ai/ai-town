@@ -787,7 +787,7 @@ export const geoTables = {
     toAddress: v.string(),
     subject: v.string(),
     body: v.string(),
-    status: v.string(), // 'queued' | 'claimed' | 'sent' | 'bounced' | 'failed' | 'cancelled'
+    status: v.string(), // 'queued' | 'claimed' | 'sent' | 'bounced' | 'complained' | 'failed' | 'cancelled'
     attempts: v.number(),
     workerId: v.optional(v.string()),
     claimedAt: v.optional(v.number()),

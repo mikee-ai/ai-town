@@ -1173,4 +1173,67 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
       });
     }),
   });
+
+  /* ==================== STALWART @aitown.tv OUTBOUND OUTBOX ==================== */
+
+  http.route({
+    path: '/admin-api/comms/stalwart/enqueue',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation((api.geo as any).stalwartOutbox.enqueueStalwartMail, {
+        token,
+        channelNumber: Math.floor(Number(body.channelNumber ?? body.ch ?? 0)),
+        toAddress: String(body.toAddress ?? body.to ?? ''),
+        subject: String(body.subject ?? ''),
+        body: String(body.body ?? body.text ?? ''),
+        fromAddress: body.fromAddress !== undefined ? String(body.fromAddress) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/stalwart/claim',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const chRaw = body.channelNumber ?? body.ch;
+      return ctx.runMutation((api.geo as any).stalwartOutbox.claimStalwartOutbox, {
+        token,
+        workerId: String(body.workerId ?? 'stalwart-outbox-daemon'),
+        channelNumber:
+          chRaw !== undefined && chRaw !== null ? Math.floor(Number(chRaw)) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/stalwart/ack',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const chRaw = body.channelNumber ?? body.ch;
+      return ctx.runMutation((api.geo as any).stalwartOutbox.ackStalwartDelivery, {
+        token,
+        mailId: String(body.mailId ?? ''),
+        status: String(body.status ?? ''),
+        channelNumber:
+          chRaw !== undefined && chRaw !== null ? Math.floor(Number(chRaw)) : undefined,
+        bounceType: body.bounceType !== undefined ? String(body.bounceType) : undefined,
+        smtpCode: body.smtpCode !== undefined ? Number(body.smtpCode) : undefined,
+        smtpResponse:
+          body.smtpResponse !== undefined ? String(body.smtpResponse) : undefined,
+        error: body.error !== undefined ? String(body.error) : undefined,
+        workerId: body.workerId !== undefined ? String(body.workerId) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/stalwart/health',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token) =>
+      ctx.runQuery((api.geo as any).stalwartOutbox.getStalwartHealth, { token }),
+    ),
+  });
 }

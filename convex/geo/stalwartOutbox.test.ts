@@ -6,6 +6,7 @@ import {
   evaluateBounceBrake,
   normalizeStalwartRecipient,
 } from './stalwartOutboxLogic';
+import { BRAKE_ALERT_CATEGORY, stalwartOutboxHandlers } from './stalwartOutbox';
 
 describe('normalizeStalwartRecipient', () => {
   test('accepts a plain @aitown.tv recipient and lowercases/trims it', () => {
@@ -142,5 +143,395 @@ describe('evaluateBounceBrake', () => {
     expect(res.complaintCount).toBe(100);
     expect(res.complaintRate).toBe(1);
     expect(res.tripped).toBe(true);
+  });
+});
+
+function makeFakeDb(seed: Record<string, any[]> = {}) {
+  const rows: Record<string, any[]> = {};
+  for (const [table, list] of Object.entries(seed)) rows[table] = list.map((r) => ({ ...r }));
+  let seq = 1000;
+
+  const clone = (row: any) => ({ ...row });
+
+  const chain = (table: string, preds: Array<(r: any) => boolean>) => {
+    const filtered = () => (rows[table] ?? []).filter((r) => preds.every((p) => p(r)));
+    const sorted = (dir: 'asc' | 'desc') => {
+      const copy = [...filtered()];
+      const asc = dir !== 'desc';
+      copy.sort((a, b) => {
+        const delta = (a.createdAt ?? 0) - (b.createdAt ?? 0);
+        return asc ? delta : -delta;
+      });
+      return copy;
+    };
+    const ordered = (dir: 'asc' | 'desc') => ({
+      take: async (n: number) => sorted(dir).slice(0, n).map(clone),
+      first: async () => {
+        const hit = sorted(dir)[0];
+        return hit ? clone(hit) : null;
+      },
+      collect: async () => sorted(dir).map(clone),
+    });
+    return {
+      withIndex: (_name: string, fn?: any) => {
+        const nextPreds = [...preds];
+        if (fn) {
+          const b: any = {
+            eq: (k: string, val: any) => {
+              nextPreds.push((r: any) => r[k] === val);
+              return b;
+            },
+          };
+          fn(b);
+        }
+        return chain(table, nextPreds);
+      },
+      order: (dir: 'asc' | 'desc' = 'asc') => ordered(dir),
+      collect: async () => filtered().map(clone),
+      take: async (n: number) => filtered().slice(0, n).map(clone),
+      first: async () => {
+        const hit = filtered()[0];
+        return hit ? clone(hit) : null;
+      },
+    };
+  };
+
+  const db: any = {
+    query: (table: string) => chain(table, []),
+    insert: async (table: string, doc: any) => {
+      const id = `${table}:${++seq}`;
+      rows[table] = rows[table] ?? [];
+      rows[table].push({ _id: id, ...doc });
+      return id;
+    },
+    patch: async (id: string, patch: any) => {
+      for (const list of Object.values(rows)) {
+        const hit = list.find((r) => r._id === id);
+        if (!hit) continue;
+        for (const [k, val] of Object.entries(patch)) {
+          if (val === undefined) delete hit[k];
+          else hit[k] = val;
+        }
+      }
+    },
+    get: async (id: string) => {
+      for (const list of Object.values(rows)) {
+        const hit = list.find((r) => r._id === id);
+        if (hit) return clone(hit);
+      }
+      return null;
+    },
+  };
+
+  return { db, rows };
+}
+
+const RESIDENT_110 = {
+  _id: 'townsfolk:110',
+  hubSlug: 'ballantyne',
+  idx: 1,
+  channelNumber: 110,
+  name: 'Luca Floyd',
+};
+
+const NOW = 1_760_000_000_000;
+
+/** Terminal history rows used to drive the bounce brake. */
+function historySeed(sent: number, hardBounces: number, complaints = 0) {
+  const out: any[] = [];
+  for (let i = 0; i < sent; i++) {
+    out.push({
+      _id: `stalwartOutbox:sent${i}`,
+      mailId: `ch0110-mail-hist-${i}`,
+      channelNumber: 110,
+      status: 'sent',
+      attempts: 1,
+      createdAt: NOW - 100_000 + i,
+      updatedAt: NOW - 100_000 + i,
+    });
+  }
+  for (let i = 0; i < hardBounces; i++) {
+    out.push({
+      _id: `stalwartOutbox:bounce${i}`,
+      mailId: `ch0110-mail-bounce-${i}`,
+      channelNumber: 110,
+      status: 'bounced',
+      bounceType: 'hard',
+      attempts: 1,
+      createdAt: NOW - 50_000 + i,
+      updatedAt: NOW - 50_000 + i,
+    });
+  }
+  for (let i = 0; i < complaints; i++) {
+    out.push({
+      _id: `stalwartOutbox:complaint${i}`,
+      mailId: `ch0110-mail-complaint-${i}`,
+      channelNumber: 110,
+      status: 'complained',
+      attempts: 1,
+      createdAt: NOW - 40_000 + i,
+      updatedAt: NOW - 40_000 + i,
+    });
+  }
+  return out;
+}
+
+describe('stalwart outbox handlers (US-004)', () => {
+  test('enqueue -> claim -> ack lifecycle', async () => {
+    const { db, rows } = makeFakeDb({ townsfolk: [RESIDENT_110] });
+
+    const enqueued = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
+      channelNumber: 110,
+      toAddress: '  Neighbor@Example.COM ',
+      subject: 'Coffee on Saturday?',
+      body: 'Hey, are you free Saturday morning?',
+      nowMs: NOW,
+    });
+    expect(enqueued.ok).toBe(true);
+    if (!enqueued.ok) throw new Error('enqueue failed');
+    expect(enqueued.mailId).toBe('ch0110-mail-0001');
+    expect(enqueued.toAddress).toBe('neighbor@example.com');
+    expect(enqueued.fromAddress).toBe('ch0110@aitown.tv');
+    expect(enqueued.status).toBe('queued');
+    expect(rows.stalwartOutbox).toHaveLength(1);
+    expect(rows.stalwartOutbox[0].status).toBe('queued');
+
+    const claimed = await stalwartOutboxHandlers.claimStalwartOutbox(db, {
+      workerId: 'outbox-daemon-eq',
+      nowMs: NOW + 1000,
+    });
+    expect(claimed.ok).toBe(true);
+    if (!claimed.ok) throw new Error('claim failed');
+    expect(claimed.job.mailId).toBe(enqueued.mailId);
+    expect(claimed.job.toAddress).toBe('neighbor@example.com');
+    expect(claimed.job.body).toContain('Saturday');
+    expect(claimed.job.attempts).toBe(1);
+    expect(rows.stalwartOutbox[0].status).toBe('claimed');
+    expect(rows.stalwartOutbox[0].workerId).toBe('outbox-daemon-eq');
+
+    const acked = await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+      mailId: enqueued.mailId,
+      status: 'sent',
+      smtpCode: 250,
+      smtpResponse: '250 2.0.0 Ok: queued as 4Xy1',
+      workerId: 'outbox-daemon-eq',
+      nowMs: NOW + 2000,
+    });
+    expect(acked.ok).toBe(true);
+    if (!acked.ok) throw new Error('ack failed');
+    expect(acked.status).toBe('sent');
+    expect(acked.brake.tripped).toBe(false);
+    expect(rows.stalwartOutbox[0].status).toBe('sent');
+    expect(rows.stalwartOutbox[0].smtpCode).toBe(250);
+    expect(rows.stalwartOutbox[0].sentAt).toBe(NOW + 2000);
+    expect(rows.operatorAlerts ?? []).toHaveLength(0);
+
+    const empty = await stalwartOutboxHandlers.claimStalwartOutbox(db, { workerId: 'w1' });
+    expect(empty.ok).toBe(false);
+    if (empty.ok) throw new Error('claim should have found nothing');
+    expect(empty.job).toBeNull();
+    expect(empty.reason).toContain('No queued Stalwart mail');
+  });
+
+  test('enqueue validates recipient, subject, and body', async () => {
+    const { db, rows } = makeFakeDb({ townsfolk: [RESIDENT_110] });
+
+    const injection = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
+      channelNumber: 110,
+      toAddress: 'luca@aitown.tv\r\nBcc: victim@example.com',
+      subject: 'hi',
+      body: 'hello',
+    });
+    expect(injection.ok).toBe(false);
+    if (injection.ok) throw new Error('injection should be rejected');
+    expect(injection.reasons.length).toBeGreaterThan(0);
+
+    const multi = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
+      channelNumber: 110,
+      toAddress: 'a@b.com, c@d.com',
+      subject: 'hi',
+      body: 'hello',
+    });
+    expect(multi.ok).toBe(false);
+
+    const headerSubject = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
+      channelNumber: 110,
+      toAddress: 'luca@aitown.tv',
+      subject: 'hi\nBcc: victim@example.com',
+      body: 'hello',
+    });
+    expect(headerSubject.ok).toBe(false);
+    if (headerSubject.ok) throw new Error('header injection subject should be rejected');
+
+    const emptyBody = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
+      channelNumber: 110,
+      toAddress: 'luca@aitown.tv',
+      subject: 'hi',
+      body: '   ',
+    });
+    expect(emptyBody.ok).toBe(false);
+
+    expect(rows.stalwartOutbox ?? []).toHaveLength(0);
+  });
+
+  test('claim is blocked and an operator alert is raised once the brake trips', async () => {
+    const queuedRow = {
+      _id: 'stalwartOutbox:queued1',
+      mailId: 'ch0442-mail-0001',
+      channelNumber: 442,
+      status: 'queued',
+      attempts: 0,
+      createdAt: NOW - 10_000,
+      updatedAt: NOW - 10_000,
+    };
+    // 2 hard bounces / 42 terminal sends = 4.76% > 3% -> brake trips.
+    const { db, rows } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      stalwartOutbox: [...historySeed(40, 2), queuedRow],
+    });
+
+    const claimed = await stalwartOutboxHandlers.claimStalwartOutbox(db, {
+      workerId: 'outbox-daemon-eq',
+      nowMs: NOW,
+    });
+    expect(claimed.ok).toBe(false);
+    if (claimed.ok) throw new Error('claim should have been blocked by the brake');
+    expect(claimed.tripped).toBe(true);
+    expect(claimed.job).toBeNull();
+    expect(claimed.reason).toContain('hard bounce rate');
+    expect(claimed.alertId).toBeTruthy();
+    expect(claimed.brake.hardBounceRate).toBeCloseTo(2 / 42, 6);
+
+    const alert = rows.operatorAlerts.find((a) => a.category === BRAKE_ALERT_CATEGORY);
+    expect(alert).toBeTruthy();
+    expect(alert?.severity).toBe('high');
+    expect(alert?.status).toBe('open');
+    expect(alert?.message).toContain('brake TRIPPED');
+
+    // Blocked claims leave the queue untouched.
+    expect(
+      rows.stalwartOutbox.find((r) => r.mailId === 'ch0442-mail-0001')?.status,
+    ).toBe('queued');
+
+    // A second blocked claim deduplicates the alert instead of spamming.
+    const again = await stalwartOutboxHandlers.claimStalwartOutbox(db, { workerId: 'w1' });
+    expect(again.ok).toBe(false);
+    expect(rows.operatorAlerts).toHaveLength(1);
+    expect(rows.operatorAlerts[0].occurrences).toBe(2);
+  });
+
+  test('ack of a hard bounce trips the brake and blocks the next claim', async () => {
+    // 30 sends, no bounces -> safe. One more hard bounce tips it to 1/31 = 3.2%.
+    const { db, rows } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      stalwartOutbox: historySeed(30, 0),
+    });
+
+    const first = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
+      channelNumber: 110,
+      toAddress: 'gone@example.com',
+      subject: 'hello',
+      body: 'are you there?',
+      nowMs: NOW,
+    });
+    if (!first.ok) throw new Error('enqueue failed');
+
+    const claimed = await stalwartOutboxHandlers.claimStalwartOutbox(db, {
+      workerId: 'w1',
+      nowMs: NOW + 1000,
+    });
+    if (!claimed.ok) throw new Error('claim failed');
+
+    const acked = await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+      mailId: first.mailId,
+      status: 'bounced',
+      bounceType: 'hard',
+      smtpCode: 550,
+      smtpResponse: '550 5.1.1 User unknown',
+      nowMs: NOW + 2000,
+    });
+    expect(acked.ok).toBe(true);
+    if (!acked.ok) throw new Error('ack failed');
+    expect(acked.brake.tripped).toBe(true);
+    expect(acked.alertId).toBeTruthy();
+    expect(rows.stalwartOutbox[30].status).toBe('bounced');
+    expect(rows.stalwartOutbox[30].bounceType).toBe('hard');
+    expect(rows.operatorAlerts).toHaveLength(1);
+
+    const blocked = await stalwartOutboxHandlers.claimStalwartOutbox(db, { workerId: 'w1' });
+    expect(blocked.ok).toBe(false);
+    if (blocked.ok) throw new Error('claim should have been blocked');
+    expect(blocked.tripped).toBe(true);
+  });
+
+  test('ack requires a valid status/bounceType and a known mailId', async () => {
+    const { db } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      stalwartOutbox: [
+        {
+          _id: 'stalwartOutbox:claimed1',
+          mailId: 'ch0110-mail-0001',
+          channelNumber: 110,
+          status: 'claimed',
+          attempts: 1,
+          createdAt: NOW,
+          updatedAt: NOW,
+        },
+      ],
+    });
+
+    const bogusStatus = await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+      mailId: 'ch0110-mail-0001',
+      status: 'delivered-maybe',
+    });
+    expect(bogusStatus.ok).toBe(false);
+
+    const missingBounceType = await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+      mailId: 'ch0110-mail-0001',
+      status: 'bounced',
+    });
+    expect(missingBounceType.ok).toBe(false);
+
+    const unknown = await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+      mailId: 'ch0110-mail-9999',
+      status: 'sent',
+    });
+    expect(unknown.ok).toBe(false);
+    if (unknown.ok) throw new Error('unknown mailId should be rejected');
+    expect(unknown.error).toContain('not found');
+
+    const soft = await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+      mailId: 'ch0110-mail-0001',
+      status: 'bounced',
+      bounceType: 'soft',
+      smtpCode: 421,
+      smtpResponse: '421 4.7.0 Try again later',
+    });
+    expect(soft.ok).toBe(true);
+    if (!soft.ok) throw new Error('soft bounce ack failed');
+    // A soft bounce alone does not trip the brake.
+    expect(soft.brake.tripped).toBe(false);
+  });
+
+  test('health reports queue depth and deliverability, including complaint trips', async () => {
+    const empty = makeFakeDb({});
+    const emptyHealth = await stalwartOutboxHandlers.getStalwartHealth(empty.db);
+    expect(emptyHealth.tripped).toBe(false);
+    expect(emptyHealth.reason).toBeNull();
+    expect(emptyHealth.queue.queued).toBe(0);
+    expect(emptyHealth.deliverability.sentCount).toBe(0);
+
+    // 1 complaint / 1000 sends = 0.1% (safe); 2 complaints = 0.2% (trips).
+    const safe = makeFakeDb({ stalwartOutbox: historySeed(999, 0, 1) });
+    const safeHealth = await stalwartOutboxHandlers.getStalwartHealth(safe.db);
+    expect(safeHealth.tripped).toBe(false);
+    expect(safeHealth.deliverability.complaintRate).toBeCloseTo(0.001, 6);
+
+    const tripped = makeFakeDb({ stalwartOutbox: historySeed(998, 0, 2) });
+    const trippedHealth = await stalwartOutboxHandlers.getStalwartHealth(tripped.db);
+    expect(trippedHealth.tripped).toBe(true);
+    expect(trippedHealth.reason).toContain('complaint rate');
+    expect(trippedHealth.deliverability.complaintCount).toBe(2);
+    expect(trippedHealth.deliverability.sampled).toBe(true);
   });
 });

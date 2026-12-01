@@ -55,3 +55,19 @@ Started: 2026-12-01
   - Brake semantics are strict `>`; `sentCount == minSampleSize - 1` never trips regardless of the rate. Keep that floor when US-004 counts `sent`/`bounced` rows — count only terminal sends (`sent` + `bounced`), and `bounceType === 'hard'` for hard bounces.
   - US-004 should query `stalwartOutbox` via `statusCreatedAt` for claims and aggregate health with the `status` index; there is no `mailId` index, so look rows up by scanning a channel or status page, or add one if ack-by-mailId becomes hot.
 ---
+
+## 2026-12-01 15:20 - US-004
+- Created `convex/geo/stalwartOutbox.ts`: `stalwartOutboxHandlers` (db-injected `enqueueStalwartMail`, `claimStalwartOutbox`, `ackStalwartDelivery`, `getStalwartHealth`) plus thin Convex `mutation`/`query` exports gated by `requireAdminToken(args.token)`.
+  - Enqueue normalizes/validates `toAddress` with `normalizeStalwartRecipient`, requires a non-blank subject/body, rejects CRLF in the subject (header injection), defaults `fromAddress` to `chXXXX@aitown.tv`, and inserts a `queued` row with deterministic mail id `<slug>-mail-NNNN`.
+  - Claim evaluates the brake first: when tripped it upserts one global `operatorAlerts` row (category `stalwart_bounce_brake`, severity high) and returns `{ ok: false, tripped: true, job: null, alertId, brake }` WITHOUT consuming the queue. Otherwise it takes the oldest `queued` row via `statusCreatedAt` (or channel-scoped), flips it to `claimed` and bumps `attempts`.
+  - Ack accepts `sent | bounced | complained | failed`; `bounced` requires `bounceType` hard|soft. Resolves the row by `channelNumber` index or by scanning `claimed` then `queued`. Re-evaluates the brake after every ack and raises the alert if it now trips.
+  - Health returns queue depth (queued/claimed/failed/cancelled) plus deliverability counters and rates.
+- Wired 4 routes at the end of `registerAdminHttpRoutes` in `convex/geo/adminHttp.ts`: `POST /admin-api/comms/stalwart/enqueue`, `POST /admin-api/comms/stalwart/claim`, `POST /admin-api/comms/stalwart/ack`, `GET /admin-api/comms/stalwart/health` via `(api.geo as any).stalwartOutbox.*`.
+- Extended `convex/geo/stalwartOutbox.test.ts` with a local `makeFakeDb` and 6 handler tests: full lifecycle, fail-closed enqueue validation, claim blocked + alert raised/deduped on a 4.76% brake, ack of a hard bounce tripping the brake (1/31 = 3.2%) and blocking the next claim, ack argument validation + soft bounce safety, and health/complaint math.
+- Files changed: `convex/geo/stalwartOutbox.ts` (new), `convex/geo/stalwartOutbox.test.ts`, `convex/geo/adminHttp.ts`, `convex/geo/schema.ts` (status comment only).
+- Checks: `bun test convex/geo/stalwartOutbox.test.ts` -> 19 pass / 0 fail; `bun test convex/geo/characterComputers.test.ts` -> 14 pass / 0 fail; `npx tsc --noEmit` -> exit 0.
+- **Learnings for future iterations:**
+  - `operatorAlertsHandlers.upsertOpenAlert` dedupes only when `channelNumber` is provided (it queries `channelCategory`); fleet-wide alerts need their own lookup on `statusTime`/open + category (see `raiseBrakeAlert`). Do not pass a fake channel as a sentinel.
+  - Brake denominator is terminal attempts = `sent` + `bounced` + `complained`; `complained` is a real status now (schema comment updated) and counts toward complaints, not hard bounces.
+  - US-007 daemon should send `{ mailId, status, bounceType, smtpCode, smtpResponse, channelNumber }` to `/admin-api/comms/stalwart/ack`; `claimed` rows with no ack are re-claimable only if explicitly requeued (no auto-timeout yet).
+---
