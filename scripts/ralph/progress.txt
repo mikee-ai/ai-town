@@ -41,3 +41,17 @@ Started: 2026-12-01
   - `db.patch(row._id, { field: undefined })` deletes the field (used to clear `activeJobId`); the fake db mirrors that behavior.
   - `resolveResident` throws `Character not found for channel N` when the townsfolk row is missing — fake-db tests must seed `townsfolk`.
 ---
+
+## 2026-12-01 15:05 - US-003
+- Added `stalwartOutbox` to `geoTables` in `convex/geo/schema.ts` (fields: `mailId`, `hubSlug`, `idx`, `channelNumber`, `characterName`, `fromAddress`, `toAddress`, `subject`, `body`, `status`, `attempts`, `workerId`, `claimedAt`, `sentAt`, `bounceType`, `smtpCode`, `smtpResponse`, `error`, `createdAt`, `updatedAt`; indexes `status`, `channelNumber`, `createdAt`, `statusCreatedAt`).
+- Created `convex/geo/stalwartOutboxLogic.ts`:
+  - `evaluateBounceBrake({ sentCount, hardBounceCount, complaintCount, minSampleSize })` -> `{ tripped, reason, rates, sampled }`. Trips only when `sentCount >= minSampleSize` (default 10) **and** `hardBounceRate > 0.03` or `complaintRate > 0.001` (strictly greater, so exactly 3% stays safe). Counts are sanitized (negative/fractional -> 0, clamped to `sentCount`), so no divide-by-zero.
+  - `normalizeStalwartRecipient(email)` -> `{ valid, email, localPart, domain, reasons }`. Trims + lowercases; rejects control chars/whitespace (header injection), `,`/`;` (multi-recipient), multiple/zero `@`, malformed local part (leading/trailing/consecutive dots), malformed domain labels, TLD < 2 letters, local part > 64 or address > 254 chars.
+- Created `convex/geo/stalwartOutbox.test.ts` (13 tests): recipient happy paths/normalization, 19 malformed+injection rejections, over-length, clean history, empty history, >3% hard bounce, exactly-3% boundary, >0.1% complaints, both causes, minSampleSize guard, count sanitization.
+- Files changed: `convex/geo/schema.ts`, `convex/geo/stalwartOutboxLogic.ts` (new), `convex/geo/stalwartOutbox.test.ts` (new).
+- Checks: `bun test convex/geo/stalwartOutbox.test.ts` -> 13 pass / 0 fail; `npx tsc --noEmit` -> exit 0.
+- **Learnings for future iterations:**
+  - Trailing/leading whitespace (including a lone `\n`) in an address is intentionally *trimmed*, not rejected; only embedded CRLF/whitespace fails. Do not add trailing-space cases to the reject list.
+  - Brake semantics are strict `>`; `sentCount == minSampleSize - 1` never trips regardless of the rate. Keep that floor when US-004 counts `sent`/`bounced` rows — count only terminal sends (`sent` + `bounced`), and `bounceType === 'hard'` for hard bounces.
+  - US-004 should query `stalwartOutbox` via `statusCreatedAt` for claims and aggregate health with the `status` index; there is no `mailId` index, so look rows up by scanning a channel or status page, or add one if ack-by-mailId becomes hot.
+---

@@ -773,6 +773,38 @@ export const geoTables = {
     .index('createdAt', ['createdAt']),
 
   /**
+   * Stalwart `@aitown.tv` outbound queue (US-003/US-004). One row per mail job:
+   * queued -> claimed -> sent | bounced | failed, with bounce type + SMTP evidence.
+   * Claims pause while the 3% hard-bounce / 0.1% complaint brake is tripped.
+   */
+  stalwartOutbox: defineTable({
+    mailId: v.string(),
+    hubSlug: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    characterName: v.string(),
+    fromAddress: v.string(),
+    toAddress: v.string(),
+    subject: v.string(),
+    body: v.string(),
+    status: v.string(), // 'queued' | 'claimed' | 'sent' | 'bounced' | 'failed' | 'cancelled'
+    attempts: v.number(),
+    workerId: v.optional(v.string()),
+    claimedAt: v.optional(v.number()),
+    sentAt: v.optional(v.number()),
+    bounceType: v.optional(v.string()), // 'hard' | 'soft'
+    smtpCode: v.optional(v.number()),
+    smtpResponse: v.optional(v.string()),
+    error: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('status', ['status'])
+    .index('channelNumber', ['channelNumber'])
+    .index('createdAt', ['createdAt'])
+    .index('statusCreatedAt', ['status', 'createdAt']),
+
+  /**
    * Queued/claimed/completed tasks for per-character computers (US-001/US-002).
    * `status` follows queued -> claimed -> running -> completed | failed (see nextJobStatus).
    */

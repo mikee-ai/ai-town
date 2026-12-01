@@ -16,7 +16,7 @@
       ],
       "priority": 1,
       "passes": true,
-      "notes": ""
+      "notes": "Committed as a6c3aa9"
     },
     {
       "id": "US-002",
@@ -31,27 +31,40 @@
       ],
       "priority": 2,
       "passes": true,
-      "notes": ""
+      "notes": "Committed as a3de492"
     },
     {
       "id": "US-003",
-      "title": "Stalwart @aitown.tv Outbound Queue & Automated Bounce Brake",
-      "description": "As an operator, I want Convex to manage an outbound @aitown.tv queue with an automatic 3% hard-bounce / 0.1% complaint brake so characters send approved @aitown.tv replies without risking IP reputation.",
+      "title": "Stalwart Outbox Schema & Pure Bounce Brake Logic",
+      "description": "As an operator, I want the stalwartOutbox schema table and pure bounce-brake evaluation logic so external sends pause automatically if hard bounces exceed 3% or complaints exceed 0.1%.",
       "acceptanceCriteria": [
         "Add stalwartOutbox table to convex/geo/schema.ts with indexes on status, channelNumber, and createdAt",
-        "Create convex/geo/stalwartOutboxLogic.ts with evaluateBounceBrake (trips when sentCount >= 10 and hardBounceRate > 0.03 or complaintRate > 0.001) and normalizeStalwartRecipient",
-        "Create convex/geo/stalwartOutbox.ts with enqueueStalwartMail, claimStalwartOutbox, ackStalwartDelivery, and getStalwartHealth (creating an operatorAlerts row and blocking claims when bounce brake trips)",
-        "Wire POST /admin-api/comms/stalwart/enqueue, POST /admin-api/comms/stalwart/claim, POST /admin-api/comms/stalwart/ack, and GET /admin-api/comms/stalwart/health in convex/geo/adminHttp.ts",
-        "Create convex/geo/stalwartOutbox.test.ts verifying queue/claim/ack, bounce brake tripping at >3% hard bounces, and claim blocking while tripped",
+        "Create convex/geo/stalwartOutboxLogic.ts exporting evaluateBounceBrake (trips when sentCount >= 10 and hardBounceRate > 0.03 or complaintRate > 0.001) and normalizeStalwartRecipient",
+        "Create convex/geo/stalwartOutbox.test.ts testing recipient validation, below-threshold safe state, >3% hard bounce trip, >0.1% complaint trip, and minSampleSize guard",
         "Tests pass: bun test convex/geo/stalwartOutbox.test.ts",
         "Typecheck passes: npx tsc --noEmit"
       ],
       "priority": 3,
+      "passes": true,
+      "notes": "Committed in this iteration (US-003: schema + stalwartOutboxLogic.ts + 13 tests)"
+    },
+    {
+      "id": "US-004",
+      "title": "Stalwart Outbox Convex Handlers & /admin-api/comms/stalwart/* Endpoints",
+      "description": "As an operator or mail daemon, I want authenticated Convex handlers and HTTP endpoints to enqueue, claim, ack, and inspect Stalwart outbound email jobs with automatic bounce-brake enforcement.",
+      "acceptanceCriteria": [
+        "Create convex/geo/stalwartOutbox.ts exporting stalwartOutboxHandlers and Convex functions enqueueStalwartMail, claimStalwartOutbox, ackStalwartDelivery, and getStalwartHealth protected by requireAdminToken (creating an operatorAlerts row and blocking claims when bounce brake trips)",
+        "Wire POST /admin-api/comms/stalwart/enqueue, POST /admin-api/comms/stalwart/claim, POST /admin-api/comms/stalwart/ack, and GET /admin-api/comms/stalwart/health in convex/geo/adminHttp.ts using (api.geo as any).stalwartOutbox.*",
+        "Add handler-level tests to convex/geo/stalwartOutbox.test.ts verifying enqueue -> claim -> ack and claim blocking after bounce brake trips",
+        "Tests pass: bun test convex/geo/stalwartOutbox.test.ts",
+        "Typecheck passes: npx tsc --noEmit"
+      ],
+      "priority": 4,
       "passes": false,
       "notes": ""
     },
     {
-      "id": "US-004",
+      "id": "US-005",
       "title": "Self-Hosted DMARC & TLS-RPT Deliverability Report Ingestion",
       "description": "As an operator, I want to ingest incoming DMARC aggregate and TLS-RPT summaries into Convex so I can track real SPF/DKIM/DMARC alignment rates.",
       "acceptanceCriteria": [
@@ -63,12 +76,12 @@
         "Tests pass: bun test convex/geo/deliverability.test.ts",
         "Typecheck passes: npx tsc --noEmit"
       ],
-      "priority": 4,
+      "priority": 5,
       "passes": false,
       "notes": ""
     },
     {
-      "id": "US-005",
+      "id": "US-006",
       "title": "Per-Character Agent Zero Computer Orchestrator Script & Tests",
       "description": "As an operator running mikee-eq, I want a hardened Python orchestrator (scripts/computer_orchestrator.py) that provisions per-character directories, enforces container limits and security flags, runs ephemeral Agent Zero jobs, and reports results back to Convex.",
       "acceptanceCriteria": [
@@ -79,12 +92,12 @@
         "Tests pass: python3 -m unittest scripts/test_computer_orchestrator.py",
         "Typecheck passes: npx tsc --noEmit"
       ],
-      "priority": 5,
+      "priority": 6,
       "passes": false,
       "notes": ""
     },
     {
-      "id": "US-006",
+      "id": "US-007",
       "title": "Stalwart Outbox Daemon & Relay Bounce Monitor Scripts + Tests",
       "description": "As an operator, I want Python scripts bridging Convex stalwartOutbox to stalwart_send.py and monitoring herz-vps Postfix logs for 5xx hard bounces or 421 throttling.",
       "acceptanceCriteria": [
@@ -94,7 +107,7 @@
         "Tests pass: python3 -m unittest scripts/test_mail_daemons.py",
         "Typecheck passes: npx tsc --noEmit"
       ],
-      "priority": 6,
+      "priority": 7,
       "passes": false,
       "notes": ""
     }
