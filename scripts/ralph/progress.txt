@@ -24,3 +24,20 @@ Started: 2026-12-01
   - `nextJobStatus` throws on invalid transitions — US-002 handlers should wrap in try/catch and return a `{ ok: false, error }` shape rather than propagating.
   - Run checks as `bun test convex/geo/characterComputers.test.ts; echo "BUN_EXIT=$?"; npx tsc --noEmit; echo "TSC_EXIT=$?"` (both must print 0).
 ---
+
+## 2026-12-01 14:30 - US-002
+- Created `convex/geo/characterComputers.ts`: `characterComputersHandlers` (pure, db-injected: `getCharacterComputerStatus`, `enqueueComputerJob`, `claimNextComputerJob`, `completeComputerJob`, `listComputerJobs`) plus thin Convex `query`/`mutation` exports, all gated by `requireAdminToken(args.token)`.
+  - Enqueue validates via `validateComputerJobRequest`, lazily provisions the `characterComputers` singleton (`ensureComputer`, defaults image `agent0ai/agent-zero:latest`, 512 MiB, 0.5 CPU, `ipClass: 'residential_home'`), then runs `canLaunchCharacterComputer` — returns `{ ok: false, error, reasons }` on quarantine / 15-active limit / datacenter egress / invalid prompt.
+  - Claim counts `claimed` + `running` jobs against `maxConcurrent` (default 15), picks oldest `queued` via `statusCreatedAt` index (or scoped by `channelNumber`), transitions with `nextJobStatus`, sets `workerId`/`claimedAt`/`attempts`, and flips the computer row to `running` with `activeJobId`.
+  - Complete is looked up by `channelNumber` + `jobId` (no `jobId` index exists), marks `completed` or `failed` from `exitCode`/`error`, and resets the computer row to `idle` (clears `activeJobId`, bumps `totalJobs`).
+  - Job IDs are deterministic: `<slug>-job-NNNN` from per-channel job count (no randomness, Convex-safe).
+- Wired 5 routes at the end of `registerAdminHttpRoutes` in `convex/geo/adminHttp.ts`: `GET /admin-api/computer/status`, `GET /admin-api/computer/jobs`, `POST /admin-api/computer/run`, `POST /admin-api/computer/claim`, `POST /admin-api/computer/complete` via `(api.geo as any).characterComputers.*`.
+- Extended `convex/geo/characterComputers.test.ts` with a full in-memory `makeFakeDb` (query/withIndex/order/insert/patch/get) and 5 handler tests: lifecycle, failure path, maxConcurrent blocking (15 running and 15 claimed), fail-closed enqueue (invalid prompt, oversized memory, datacenter egress, quarantine), and channel-scoped claim.
+- Files changed: `convex/geo/characterComputers.ts` (new), `convex/geo/characterComputers.test.ts`, `convex/geo/adminHttp.ts`.
+- Checks: `bun test convex/geo/characterComputers.test.ts` -> 14 pass / 0 fail; `npx tsc --noEmit` -> exit 0.
+- **Learnings for future iterations:**
+  - `androidDevices.ts` is the reference pattern: export `xHandlers` with `(db: DatabaseWriter, args)` methods and wrap in ~8-line Convex functions; tests inject a fake db whose `withIndex(name, fn)` only honors `eq(key, value)` predicates.
+  - `characterComputerJobs` has NO `jobId` index — always resolve a job through `withIndex('channelNumber', ...)` then `find(jobId)`; US-005/US-006 must send `channelNumber` on complete.
+  - `db.patch(row._id, { field: undefined })` deletes the field (used to clear `activeJobId`); the fake db mirrors that behavior.
+  - `resolveResident` throws `Character not found for channel N` when the townsfolk row is missing — fake-db tests must seed `townsfolk`.
+---

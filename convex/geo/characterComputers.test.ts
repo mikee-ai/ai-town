@@ -8,6 +8,7 @@ import {
   validateComputerJobRequest,
   type ComputerJobStatus,
 } from './characterComputersLogic';
+import { characterComputersHandlers } from './characterComputers';
 
 const HEALTHY_LAUNCH = {
   activeRunningCount: 0,
@@ -117,5 +118,323 @@ describe('nextJobStatus', () => {
     expect(() => nextJobStatus('queued', 'complete')).toThrow();
     expect(() => nextJobStatus('completed', 'claim')).toThrow();
     expect(() => nextJobStatus('cancelled', 'start')).toThrow();
+  });
+});
+
+/* ============================================================
+ * US-002: handler-level lifecycle against an in-memory db.
+ * ============================================================ */
+
+function makeFakeDb(seed: Record<string, any[]> = {}) {
+  const rows: Record<string, any[]> = {};
+  for (const [table, list] of Object.entries(seed)) rows[table] = list.map((r) => ({ ...r }));
+  let seq = 1000;
+
+  const clone = (row: any) => ({ ...row });
+
+  const chain = (table: string, preds: Array<(r: any) => boolean>) => {
+    const filtered = () => (rows[table] ?? []).filter((r) => preds.every((p) => p(r)));
+    const sorted = (dir: 'asc' | 'desc') => {
+      const copy = [...filtered()];
+      const asc = dir !== 'desc';
+      copy.sort((a, b) => {
+        const delta = (a.createdAt ?? 0) - (b.createdAt ?? 0);
+        return asc ? delta : -delta;
+      });
+      return copy;
+    };
+    const ordered = (dir: 'asc' | 'desc') => ({
+      take: async (n: number) => sorted(dir).slice(0, n).map(clone),
+      first: async () => {
+        const hit = sorted(dir)[0];
+        return hit ? clone(hit) : null;
+      },
+      collect: async () => sorted(dir).map(clone),
+    });
+    return {
+      withIndex: (_name: string, fn?: any) => {
+        const nextPreds = [...preds];
+        if (fn) {
+          const b: any = {
+            eq: (k: string, val: any) => {
+              nextPreds.push((r: any) => r[k] === val);
+              return b;
+            },
+          };
+          fn(b);
+        }
+        return chain(table, nextPreds);
+      },
+      order: (dir: 'asc' | 'desc' = 'asc') => ordered(dir),
+      collect: async () => filtered().map(clone),
+      take: async (n: number) => filtered().slice(0, n).map(clone),
+      first: async () => {
+        const hit = filtered()[0];
+        return hit ? clone(hit) : null;
+      },
+      unique: async () => {
+        const hit = filtered()[0];
+        return hit ? clone(hit) : null;
+      },
+    };
+  };
+
+  const db: any = {
+    query: (table: string) => chain(table, []),
+    insert: async (table: string, doc: any) => {
+      const id = `${table}:${++seq}`;
+      rows[table] = rows[table] ?? [];
+      rows[table].push({ _id: id, ...doc });
+      return id;
+    },
+    patch: async (id: string, patch: any) => {
+      for (const list of Object.values(rows)) {
+        const hit = list.find((r) => r._id === id);
+        if (!hit) continue;
+        for (const [k, val] of Object.entries(patch)) {
+          if (val === undefined) delete hit[k];
+          else hit[k] = val;
+        }
+      }
+    },
+    get: async (id: string) => {
+      for (const list of Object.values(rows)) {
+        const hit = list.find((r) => r._id === id);
+        if (hit) return clone(hit);
+      }
+      return null;
+    },
+  };
+
+  return { db, rows };
+}
+
+const RESIDENT_110 = {
+  _id: 'townsfolk:110',
+  hubSlug: 'ballantyne',
+  idx: 1,
+  channelNumber: 110,
+  name: 'Luca Floyd',
+};
+
+describe('computer handlers (US-002)', () => {
+  test('enqueue -> claim -> complete lifecycle on a fresh computer', async () => {
+    const { db, rows } = makeFakeDb({ townsfolk: [RESIDENT_110] });
+
+    const status0 = await characterComputersHandlers.getCharacterComputerStatus(db, {
+      channelNumber: 110,
+    });
+    expect(status0.status).toBe('idle');
+    expect(status0.slug).toBe('ch0110');
+    expect(status0.queuedJobs).toBe(0);
+    expect(status0.workspace.workDir).toBe('/home/mikee/aitown-computers/ch0110/work_dir');
+
+    const enqueued = await characterComputersHandlers.enqueueComputerJob(db, {
+      channelNumber: 110,
+      prompt: 'summarize the inbox and draft a reply',
+      mode: 'task',
+      timeoutSec: 120,
+      nowMs: 1_760_000_000_000,
+    });
+    expect(enqueued.ok).toBe(true);
+    if (!enqueued.ok) throw new Error('enqueue failed');
+    expect(enqueued.jobId).toBe('ch0110-job-0001');
+    expect(enqueued.status).toBe('queued');
+    expect(rows.characterComputers).toHaveLength(1);
+    expect(rows.characterComputers[0].status).toBe('idle');
+
+    const status1 = await characterComputersHandlers.getCharacterComputerStatus(db, {
+      channelNumber: 110,
+    });
+    expect(status1.queuedJobs).toBe(1);
+    expect(status1.activeJobs).toBe(0);
+
+    const claimed = await characterComputersHandlers.claimNextComputerJob(db, {
+      workerId: 'orchestrator-eq',
+      nowMs: 1_760_000_005_000,
+    });
+    expect(claimed.ok).toBe(true);
+    if (!claimed.ok) throw new Error('claim failed');
+    expect(claimed.job.jobId).toBe(enqueued.jobId);
+    expect(claimed.job.status).toBe('claimed');
+    expect(claimed.job.workerId).toBe('orchestrator-eq');
+    expect(claimed.job.attempts).toBe(1);
+    expect(rows.characterComputers[0].status).toBe('running');
+    expect(rows.characterComputers[0].activeJobId).toBe(enqueued.jobId);
+
+    const completed = await characterComputersHandlers.completeComputerJob(db, {
+      channelNumber: 110,
+      jobId: enqueued.jobId,
+      exitCode: 0,
+      output: 'drafted 1 reply',
+      artifacts: ['/home/mikee/aitown-computers/ch0110/work_dir/reply.txt'],
+      nowMs: 1_760_000_060_000,
+    });
+    expect(completed.ok).toBe(true);
+    if (!completed.ok) throw new Error('complete failed');
+    expect(completed.status).toBe('completed');
+    expect(completed.exitCode).toBe(0);
+
+    const status2 = await characterComputersHandlers.getCharacterComputerStatus(db, {
+      channelNumber: 110,
+    });
+    expect(status2.status).toBe('idle');
+    expect(status2.activeJobs).toBe(0);
+    expect(status2.queuedJobs).toBe(0);
+    expect(status2.totalJobs).toBe(1);
+    expect(status2.activeJobId).toBeNull();
+    expect(status2.lastJobId).toBe(enqueued.jobId);
+
+    const listed = await characterComputersHandlers.listComputerJobs(db, { channelNumber: 110 });
+    expect(listed.count).toBe(1);
+    expect(listed.jobs[0].status).toBe('completed');
+    expect(listed.jobs[0].output).toBe('drafted 1 reply');
+    expect(listed.jobs[0].artifacts).toEqual([
+      '/home/mikee/aitown-computers/ch0110/work_dir/reply.txt',
+    ]);
+  });
+
+  test('a non-zero exit or reported error marks the job failed', async () => {
+    const { db } = makeFakeDb({ townsfolk: [RESIDENT_110] });
+    const enqueued = await characterComputersHandlers.enqueueComputerJob(db, {
+      channelNumber: 110,
+      prompt: 'browse the local news',
+      mode: 'browser',
+      nowMs: 1_760_000_000_000,
+    });
+    if (!enqueued.ok) throw new Error('enqueue failed');
+    await characterComputersHandlers.claimNextComputerJob(db, { workerId: 'w1' });
+
+    const failed = await characterComputersHandlers.completeComputerJob(db, {
+      channelNumber: 110,
+      jobId: enqueued.jobId,
+      exitCode: 2,
+      error: 'container exited before the task completed',
+    });
+    expect(failed.ok).toBe(true);
+    if (!failed.ok) throw new Error('complete failed');
+    expect(failed.status).toBe('failed');
+
+    const listed = await characterComputersHandlers.listComputerJobs(db, {
+      channelNumber: 110,
+      status: 'failed',
+    });
+    expect(listed.count).toBe(1);
+    expect(listed.jobs[0].error).toContain('container exited');
+  });
+
+  test('claim enforces maxConcurrent (15 active jobs) and returns no job', async () => {
+    const running = Array.from({ length: MAX_CONCURRENT_COMPUTERS }, (_, i) => ({
+      _id: `characterComputerJobs:run${i}`,
+      jobId: `ch0110-job-${i}`,
+      channelNumber: 110,
+      status: 'running',
+      createdAt: 1_760_000_000_000 + i,
+    }));
+    const { db } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      characterComputerJobs: running,
+    });
+
+    const claimed = await characterComputersHandlers.claimNextComputerJob(db, {
+      workerId: 'orchestrator-eq',
+    });
+    expect(claimed.ok).toBe(false);
+    if (claimed.ok) throw new Error('claim should have been blocked');
+    expect(claimed.job).toBeNull();
+    expect(claimed.reason).toContain('Concurrency limit');
+    expect(claimed.reason).toContain('15/15');
+
+    // Claimed jobs also occupy a container slot.
+    const claimedRows = running.map((r) => ({ ...r, status: 'claimed' }));
+    const { db: db2 } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      characterComputerJobs: claimedRows,
+    });
+    const blocked = await characterComputersHandlers.claimNextComputerJob(db2, {
+      workerId: 'orchestrator-eq',
+    });
+    expect(blocked.ok).toBe(false);
+  });
+
+  test('enqueue fails closed for invalid prompts, quarantine, and datacenter egress', async () => {
+    const { db, rows } = makeFakeDb({ townsfolk: [RESIDENT_110] });
+
+    const empty = await characterComputersHandlers.enqueueComputerJob(db, {
+      channelNumber: 110,
+      prompt: '   ',
+    });
+    expect(empty.ok).toBe(false);
+    if (empty.ok) throw new Error('empty prompt should have been rejected');
+    expect(empty.error).toContain('prompt is required');
+    expect(rows.characterComputerJobs ?? []).toHaveLength(0);
+
+    const oversized = await characterComputersHandlers.enqueueComputerJob(db, {
+      channelNumber: 110,
+      prompt: 'ok',
+      memoryMb: 1024,
+    });
+    expect(oversized.ok).toBe(false);
+
+    const datacenter = await characterComputersHandlers.enqueueComputerJob(db, {
+      channelNumber: 110,
+      prompt: 'ok',
+      ipClass: 'datacenter',
+    });
+    expect(datacenter.ok).toBe(false);
+    if (datacenter.ok) throw new Error('datacenter egress should have been blocked');
+    expect(datacenter.error).toContain('datacenter');
+
+    const quarantined = await characterComputersHandlers.enqueueComputerJob(db, {
+      channelNumber: 110,
+      prompt: 'ok',
+      ipClass: 'residential_home',
+    });
+    expect(quarantined.ok).toBe(true);
+    if (!quarantined.ok) throw new Error('residential enqueue failed');
+
+    await db.patch(rows.characterComputers[0]._id, { status: 'quarantined' });
+    const blocked = await characterComputersHandlers.enqueueComputerJob(db, {
+      channelNumber: 110,
+      prompt: 'again',
+      ipClass: 'residential_home',
+    });
+    expect(blocked.ok).toBe(false);
+    if (blocked.ok) throw new Error('quarantined character should have been blocked');
+    expect(blocked.error).toContain('quarantined');
+  });
+
+  test('claim scoped to a channel only returns that channel\'s queued jobs', async () => {
+    const { db } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      characterComputerJobs: [
+        {
+          _id: 'characterComputerJobs:other',
+          jobId: 'ch0442-job-0001',
+          channelNumber: 442,
+          prompt: 'other channel work',
+          mode: 'task',
+          status: 'queued',
+          timeoutSec: 300,
+          memoryMb: 512,
+          attempts: 0,
+          createdAt: 1_760_000_000_000,
+          updatedAt: 1_760_000_000_000,
+        },
+      ],
+    });
+
+    const scoped = await characterComputersHandlers.claimNextComputerJob(db, {
+      workerId: 'w1',
+      channelNumber: 110,
+    });
+    expect(scoped.ok).toBe(false);
+
+    const anyChannel = await characterComputersHandlers.claimNextComputerJob(db, {
+      workerId: 'w1',
+    });
+    expect(anyChannel.ok).toBe(true);
+    if (!anyChannel.ok) throw new Error('claim failed');
+    expect(anyChannel.job.channelNumber).toBe(442);
   });
 });

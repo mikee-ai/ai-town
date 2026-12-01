@@ -1,0 +1,458 @@
+import { v } from 'convex/values';
+import { mutation, query, type DatabaseReader, type DatabaseWriter } from '../_generated/server';
+import { requireAdminToken, resolveResident } from './admin';
+import {
+  canLaunchCharacterComputer,
+  characterWorkspacePaths,
+  DEFAULT_MEMORY_MB,
+  DEFAULT_TIMEOUT_SEC,
+  MAX_CONCURRENT_COMPUTERS,
+  nextJobStatus,
+  validateComputerJobRequest,
+  type ComputerJobEvent,
+  type ComputerJobStatus,
+  type IpClass,
+} from './characterComputersLogic';
+
+/**
+ * Per-Character Hibernating Computers — Convex handlers (US-002).
+ *
+ * A character computer is a persistent workspace row (`characterComputers`, one per
+ * channel) plus a queue of ephemeral container jobs (`characterComputerJobs`).
+ * Flow: enqueue -> claim (orchestrator daemon) -> complete.
+ *
+ * Every path is fail-closed: quarantine, concurrency (> 15 active), datacenter/VPN
+ * egress, and invalid prompts/budgets are rejected before a job is inserted.
+ */
+
+const DEFAULT_IMAGE = 'agent0ai/agent-zero:latest';
+const DEFAULT_CPUS = 0.5;
+const MAX_OUTPUT_CHARS = 8000;
+const MAX_ERROR_CHARS = 2000;
+const DEFAULT_JOB_LIMIT = 30;
+const MAX_JOB_LIMIT = 100;
+
+function clampLimit(value: number | undefined): number {
+  const n = Math.floor(value ?? DEFAULT_JOB_LIMIT);
+  if (!Number.isFinite(n)) return DEFAULT_JOB_LIMIT;
+  return Math.min(Math.max(n, 1), MAX_JOB_LIMIT);
+}
+
+async function countJobsByStatus(db: DatabaseReader, status: string): Promise<number> {
+  const rows = await db
+    .query('characterComputerJobs')
+    .withIndex('status', (q) => q.eq('status', status))
+    .collect();
+  return rows.length;
+}
+
+/** Claimed and running jobs both occupy a container slot. */
+async function activeJobCount(db: DatabaseReader): Promise<number> {
+  return (await countJobsByStatus(db, 'claimed')) + (await countJobsByStatus(db, 'running'));
+}
+
+async function loadComputer(db: DatabaseReader, channelNumber: number): Promise<any> {
+  return await db
+    .query('characterComputers')
+    .withIndex('channelNumber', (q) => q.eq('channelNumber', channelNumber))
+    .first();
+}
+
+/** Lazily provisions the singleton computer row for a character (idempotent). */
+async function ensureComputer(
+  db: DatabaseWriter,
+  resident: any,
+  channelNumber: number,
+  nowMs: number,
+): Promise<any> {
+  const existing = await loadComputer(db, channelNumber);
+  if (existing) return existing;
+
+  const workspace = characterWorkspacePaths(channelNumber);
+  const doc = {
+    hubSlug: resident.hubSlug as string,
+    idx: resident.idx as number,
+    channelNumber,
+    characterName: resident.name as string,
+    slug: workspace.slug,
+    baseDir: workspace.baseDir,
+    status: 'idle',
+    runtimeKind: 'agent_zero_ephemeral',
+    image: DEFAULT_IMAGE,
+    memoryMb: DEFAULT_MEMORY_MB,
+    cpus: DEFAULT_CPUS,
+    networkEnabled: true,
+    ipClass: 'residential_home' as IpClass,
+    totalJobs: 0,
+    createdAt: nowMs,
+    updatedAt: nowMs,
+  };
+  const id = await db.insert('characterComputers', doc);
+  return { _id: id, ...doc };
+}
+
+export const characterComputersHandlers = {
+  async getCharacterComputerStatus(db: DatabaseReader, args: { channelNumber: number }) {
+    const resident = await resolveResident(db, { channelNumber: args.channelNumber });
+    const chNum = resident.channelNumber ?? Math.floor(args.channelNumber);
+    const workspace = characterWorkspacePaths(chNum);
+    const row = await loadComputer(db, chNum);
+
+    return {
+      ok: true as const,
+      channelNumber: chNum,
+      characterName: resident.name,
+      hubSlug: resident.hubSlug,
+      slug: workspace.slug,
+      status: (row?.status as string) ?? 'idle',
+      quarantined: row?.status === 'quarantined',
+      workspace,
+      runtime: {
+        kind: (row?.runtimeKind as string) ?? 'agent_zero_ephemeral',
+        image: (row?.image as string) ?? DEFAULT_IMAGE,
+        memoryMb: (row?.memoryMb as number) ?? DEFAULT_MEMORY_MB,
+        cpus: (row?.cpus as number) ?? DEFAULT_CPUS,
+        networkEnabled: row?.networkEnabled !== false,
+        ipClass: ((row?.ipClass as string) ?? 'residential_home') as IpClass,
+      },
+      activeJobId: (row?.activeJobId as string) ?? null,
+      lastJobId: (row?.lastJobId as string) ?? null,
+      lastBootAt: (row?.lastBootAt as number) ?? null,
+      lastJobAt: (row?.lastJobAt as number) ?? null,
+      totalJobs: (row?.totalJobs as number) ?? 0,
+      activeJobs: await activeJobCount(db),
+      queuedJobs: await countJobsByStatus(db, 'queued'),
+      maxConcurrent: MAX_CONCURRENT_COMPUTERS,
+    };
+  },
+
+  async enqueueComputerJob(
+    db: DatabaseWriter,
+    args: {
+      channelNumber: number;
+      prompt: string;
+      mode?: string;
+      timeoutSec?: number;
+      memoryMb?: number;
+      ipClass?: string;
+      networkEnabled?: boolean;
+      maxConcurrent?: number;
+      nowMs?: number;
+    },
+  ) {
+    const nowMs = args.nowMs ?? Date.now();
+    const validation = validateComputerJobRequest({
+      prompt: args.prompt,
+      mode: args.mode,
+      timeoutSec: args.timeoutSec,
+      memoryMb: args.memoryMb,
+    });
+    if (!validation.valid) {
+      return { ok: false as const, error: validation.reasons.join('; '), reasons: validation.reasons };
+    }
+
+    const resident = await resolveResident(db, { channelNumber: args.channelNumber });
+    const chNum = resident.channelNumber ?? Math.floor(args.channelNumber);
+    const workspace = characterWorkspacePaths(chNum);
+    const row = await ensureComputer(db, resident, chNum, nowMs);
+
+    const guard = canLaunchCharacterComputer({
+      activeRunningCount: await activeJobCount(db),
+      maxConcurrent: args.maxConcurrent ?? MAX_CONCURRENT_COMPUTERS,
+      isQuarantined: row.status === 'quarantined',
+      ipClass: (args.ipClass ?? row.ipClass ?? 'residential_home') as IpClass,
+      networkEnabled: args.networkEnabled ?? row.networkEnabled !== false,
+    });
+    if (!guard.allowed) {
+      return { ok: false as const, error: guard.reasons.join('; '), reasons: guard.reasons };
+    }
+
+    const existingJobs = await db
+      .query('characterComputerJobs')
+      .withIndex('channelNumber', (q) => q.eq('channelNumber', chNum))
+      .collect();
+    const jobId = `${workspace.slug}-job-${String(existingJobs.length + 1).padStart(4, '0')}`;
+    const mode = args.mode ?? 'task';
+    const timeoutSec = args.timeoutSec ?? DEFAULT_TIMEOUT_SEC;
+    const memoryMb = args.memoryMb ?? DEFAULT_MEMORY_MB;
+
+    await db.insert('characterComputerJobs', {
+      jobId,
+      hubSlug: resident.hubSlug,
+      idx: resident.idx,
+      channelNumber: chNum,
+      prompt: args.prompt.trim(),
+      mode,
+      status: 'queued',
+      timeoutSec,
+      memoryMb,
+      attempts: 0,
+      createdAt: nowMs,
+      updatedAt: nowMs,
+    });
+
+    return {
+      ok: true as const,
+      jobId,
+      channelNumber: chNum,
+      status: 'queued',
+      mode,
+      timeoutSec,
+      memoryMb,
+      workspace,
+      createdAt: nowMs,
+    };
+  },
+
+  async claimNextComputerJob(
+    db: DatabaseWriter,
+    args: {
+      workerId: string;
+      channelNumber?: number;
+      maxConcurrent?: number;
+      nowMs?: number;
+    },
+  ) {
+    const nowMs = args.nowMs ?? Date.now();
+    const maxConcurrent = args.maxConcurrent ?? MAX_CONCURRENT_COMPUTERS;
+    const active = await activeJobCount(db);
+    if (active >= maxConcurrent) {
+      return {
+        ok: false as const,
+        job: null,
+        reason: `Concurrency limit reached (${active}/${maxConcurrent} active)`,
+      };
+    }
+
+    let candidate: any = null;
+    if (args.channelNumber !== undefined) {
+      const chNum = Math.floor(args.channelNumber);
+      const rows = await db
+        .query('characterComputerJobs')
+        .withIndex('channelNumber', (q) => q.eq('channelNumber', chNum))
+        .collect();
+      candidate =
+        rows
+          .filter((r) => r.status === 'queued')
+          .sort((a, b) => a.createdAt - b.createdAt)[0] ?? null;
+    } else {
+      candidate = await db
+        .query('characterComputerJobs')
+        .withIndex('statusCreatedAt', (q) => q.eq('status', 'queued'))
+        .order('asc')
+        .first();
+    }
+    if (!candidate) {
+      return { ok: false as const, job: null, reason: 'No queued computer job available' };
+    }
+
+    const status = nextJobStatus(candidate.status as ComputerJobStatus, 'claim');
+    const attempts = (candidate.attempts ?? 0) + 1;
+    await db.patch(candidate._id, {
+      status,
+      workerId: args.workerId,
+      claimedAt: nowMs,
+      attempts,
+      updatedAt: nowMs,
+    });
+
+    const computer = await loadComputer(db, candidate.channelNumber);
+    if (computer) {
+      await db.patch(computer._id, {
+        status: 'running',
+        activeJobId: candidate.jobId,
+        lastJobId: candidate.jobId,
+        lastBootAt: nowMs,
+        updatedAt: nowMs,
+      });
+    }
+
+    return {
+      ok: true as const,
+      job: {
+        jobId: candidate.jobId,
+        channelNumber: candidate.channelNumber,
+        hubSlug: candidate.hubSlug,
+        idx: candidate.idx,
+        prompt: candidate.prompt,
+        mode: candidate.mode,
+        status,
+        timeoutSec: candidate.timeoutSec,
+        memoryMb: candidate.memoryMb,
+        attempts,
+        workerId: args.workerId,
+        claimedAt: nowMs,
+      },
+    };
+  },
+
+  async completeComputerJob(
+    db: DatabaseWriter,
+    args: {
+      channelNumber: number;
+      jobId: string;
+      exitCode?: number;
+      output?: string;
+      artifacts?: string[];
+      error?: string;
+      workerId?: string;
+      nowMs?: number;
+    },
+  ) {
+    const nowMs = args.nowMs ?? Date.now();
+    const chNum = Math.floor(args.channelNumber);
+    const rows = await db
+      .query('characterComputerJobs')
+      .withIndex('channelNumber', (q) => q.eq('channelNumber', chNum))
+      .collect();
+    const job: any = rows.find((r) => r.jobId === args.jobId);
+    if (!job) {
+      throw new Error(`Computer job not found: ${args.jobId} for channel ${chNum}`);
+    }
+
+    const failed =
+      (args.exitCode !== undefined && args.exitCode !== 0) ||
+      (args.error !== undefined && args.error.trim() !== '');
+    const event: ComputerJobEvent = failed ? 'fail' : 'complete';
+
+    let status: ComputerJobStatus;
+    try {
+      status = nextJobStatus(job.status as ComputerJobStatus, event);
+    } catch (err) {
+      return {
+        ok: false as const,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    await db.patch(job._id, {
+      status,
+      finishedAt: nowMs,
+      exitCode: args.exitCode ?? (failed ? 1 : 0),
+      output: args.output?.slice(0, MAX_OUTPUT_CHARS),
+      artifacts: args.artifacts && args.artifacts.length > 0 ? args.artifacts : undefined,
+      error: args.error ? args.error.slice(0, MAX_ERROR_CHARS) : undefined,
+      workerId: args.workerId ?? job.workerId,
+      updatedAt: nowMs,
+    });
+
+    const computer = await loadComputer(db, chNum);
+    if (computer) {
+      await db.patch(computer._id, {
+        status: 'idle',
+        activeJobId: undefined,
+        lastJobId: job.jobId,
+        lastJobAt: nowMs,
+        totalJobs: (computer.totalJobs ?? 0) + 1,
+        updatedAt: nowMs,
+      });
+    }
+
+    return {
+      ok: true as const,
+      jobId: job.jobId,
+      channelNumber: chNum,
+      status,
+      exitCode: args.exitCode ?? (failed ? 1 : 0),
+    };
+  },
+
+  async listComputerJobs(
+    db: DatabaseReader,
+    args: { channelNumber?: number; status?: string; limit?: number },
+  ) {
+    const limit = clampLimit(args.limit);
+    if (args.channelNumber !== undefined) {
+      const jobs = await db
+        .query('characterComputerJobs')
+        .withIndex('channelNumber', (q) => q.eq('channelNumber', Math.floor(args.channelNumber!)))
+        .order('desc')
+        .take(limit);
+      return { ok: true as const, jobs, count: jobs.length };
+    }
+    if (args.status) {
+      const jobs = await db
+        .query('characterComputerJobs')
+        .withIndex('status', (q) => q.eq('status', args.status!))
+        .order('desc')
+        .take(limit);
+      return { ok: true as const, jobs, count: jobs.length };
+    }
+    const jobs = await db
+      .query('characterComputerJobs')
+      .order('desc')
+      .take(limit);
+    return { ok: true as const, jobs, count: jobs.length };
+  },
+};
+
+export const getCharacterComputerStatus = query({
+  args: { token: v.string(), channelNumber: v.number() },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token);
+    return await characterComputersHandlers.getCharacterComputerStatus(ctx.db, {
+      channelNumber: args.channelNumber,
+    });
+  },
+});
+
+export const enqueueComputerJob = mutation({
+  args: {
+    token: v.string(),
+    channelNumber: v.number(),
+    prompt: v.string(),
+    mode: v.optional(v.string()),
+    timeoutSec: v.optional(v.number()),
+    memoryMb: v.optional(v.number()),
+    ipClass: v.optional(v.string()),
+    networkEnabled: v.optional(v.boolean()),
+    maxConcurrent: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token);
+    return await characterComputersHandlers.enqueueComputerJob(ctx.db, args);
+  },
+});
+
+export const claimNextComputerJob = mutation({
+  args: {
+    token: v.string(),
+    workerId: v.string(),
+    channelNumber: v.optional(v.number()),
+    maxConcurrent: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token);
+    return await characterComputersHandlers.claimNextComputerJob(ctx.db, args);
+  },
+});
+
+export const completeComputerJob = mutation({
+  args: {
+    token: v.string(),
+    channelNumber: v.number(),
+    jobId: v.string(),
+    exitCode: v.optional(v.number()),
+    output: v.optional(v.string()),
+    artifacts: v.optional(v.array(v.string())),
+    error: v.optional(v.string()),
+    workerId: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token);
+    return await characterComputersHandlers.completeComputerJob(ctx.db, args);
+  },
+});
+
+export const listComputerJobs = query({
+  args: {
+    token: v.string(),
+    channelNumber: v.optional(v.number()),
+    status: v.optional(v.string()),
+    limit: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token);
+    return await characterComputersHandlers.listComputerJobs(ctx.db, args);
+  },
+});

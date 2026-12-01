@@ -1090,4 +1090,87 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
       });
     }),
   });
+
+  /* ==================== PER-CHARACTER HIBERNATING COMPUTERS ==================== */
+
+  http.route({
+    path: '/admin-api/computer/status',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const chRaw = url.searchParams.get('ch') ?? url.searchParams.get('channelNumber') ?? '0';
+      return ctx.runQuery((api.geo as any).characterComputers.getCharacterComputerStatus, {
+        token,
+        channelNumber: Math.floor(Number(chRaw)),
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/computer/jobs',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const chRaw = url.searchParams.get('ch') ?? url.searchParams.get('channelNumber');
+      const status = url.searchParams.get('status') ?? undefined;
+      const limitRaw = Number(url.searchParams.get('limit') ?? '30');
+      return ctx.runQuery((api.geo as any).characterComputers.listComputerJobs, {
+        token,
+        channelNumber: chRaw ? Math.floor(Number(chRaw)) : undefined,
+        status,
+        limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 30,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/computer/run',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation((api.geo as any).characterComputers.enqueueComputerJob, {
+        token,
+        channelNumber: Math.floor(Number(body.channelNumber ?? body.ch ?? 0)),
+        prompt: String(body.prompt ?? ''),
+        mode: body.mode !== undefined ? String(body.mode) : undefined,
+        timeoutSec: body.timeoutSec !== undefined ? Number(body.timeoutSec) : undefined,
+        memoryMb: body.memoryMb !== undefined ? Number(body.memoryMb) : undefined,
+        ipClass: body.ipClass !== undefined ? String(body.ipClass) : undefined,
+        networkEnabled:
+          body.networkEnabled !== undefined ? Boolean(body.networkEnabled) : undefined,
+        maxConcurrent: body.maxConcurrent !== undefined ? Number(body.maxConcurrent) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/computer/claim',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const chRaw = body.channelNumber ?? body.ch;
+      return ctx.runMutation((api.geo as any).characterComputers.claimNextComputerJob, {
+        token,
+        workerId: String(body.workerId ?? 'orchestrator'),
+        channelNumber: chRaw !== undefined && chRaw !== null ? Math.floor(Number(chRaw)) : undefined,
+        maxConcurrent: body.maxConcurrent !== undefined ? Number(body.maxConcurrent) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/computer/complete',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation((api.geo as any).characterComputers.completeComputerJob, {
+        token,
+        channelNumber: Math.floor(Number(body.channelNumber ?? body.ch ?? 0)),
+        jobId: String(body.jobId ?? ''),
+        exitCode: body.exitCode !== undefined ? Number(body.exitCode) : undefined,
+        output: body.output !== undefined ? String(body.output) : undefined,
+        artifacts: Array.isArray(body.artifacts) ? body.artifacts.map(String) : undefined,
+        error: body.error !== undefined ? String(body.error) : undefined,
+        workerId: body.workerId !== undefined ? String(body.workerId) : undefined,
+      });
+    }),
+  });
 }
