@@ -10,6 +10,10 @@ Started: 2026-12-01
 - In `convex/crons.ts`, inspect how existing `crons.interval(...)` calls `internal.geo.*` and cast `(internal.geo as any).*` if `convex/_generated/api.d.ts` hasn't been regenerated yet.
 - In `scripts/computer_orchestrator.py`, keep `--user={os.getuid()}:{os.getgid()}` and `--entrypoint /bin/bash` for `mode="shell"` intact — those were verified live on `mikee-eq`.
 - Never use public `ntfy.sh` or closed-source SaaS; self-hosted `ntfy` is `http://127.0.0.1:8486/aitown-alerts`.
+- `workers/email-inbound` has its own `node_modules` (postal-mime); keep pure parsers free of
+  Worker-only imports so `bun test` runs them from the repo root without that dir.
+- The deliverability ingest body shape is the source of truth for report parsers — see
+  `convex/geo/deliverability.ts` `IngestDeliverabilityReportArgs` before changing `reports.ts`.
 ---
 
 ## 2026-12-01 15:52 - US-001 (Stuck-Job & Stale-Claim Reclaimer + Stalwart Brake Reset)
@@ -42,4 +46,32 @@ Started: 2026-12-01
     `brakeResetAt`.
   - `stalwartBrakeState` is a singleton keyed by `key = 'stalwart_outbox_brake'`; add the
     row lazily with `insert` when absent rather than seeding it in a migration.
+---
+
+## 2026-12-01 16:05 - US-002 (Cloudflare Email Worker DMARC & TLS-RPT Auto-Ingest)
+- Added `workers/email-inbound/src/reports.ts`: pure `parseDmarcXml(xmlText)`,
+  `parseTlsRptJson(jsonText)`, `parseDeliverabilityReport(text)` (XML/JSON sniff) and
+  `maybeGunzip(bytes)`. Parsed objects are already shaped like the ingest body.
+- DMARC: `policy_evaluated` wins (it already encodes alignment); when absent, an
+  `auth_results` spf/dkim entry counts only if its domain is aligned with `<header_from>`.
+  `date_range` seconds are converted to ms. Multiple `<record>` blocks fold into
+  total/spf/dkim/dmarcAligned counters.
+- TLS-RPT: `total-*-session-count` summed across every `policies[]` entry; `policy-domain`
+  is the reporting domain; ISO `date-range` parsed via `Date.parse`.
+- `index.ts`: recipients `dmarc@aitown.tv` / `tlsrpt@aitown.tv` (header + parsed `To`, including
+  groups) branch to `AITOWN_DELIVERABILITY_URL` (default
+  `https://aitown.tv/admin-api/email/deliverability/ingest`); report attachments are
+  gzip-inflated when needed, plain-text body is the fallback; dedupes by `reportType:reportId`.
+  Ordinary resident mail still goes to `/admin-api/comms/inbound` unchanged.
+- Added `AITOWN_DELIVERABILITY_URL` to `wrangler.jsonc` vars.
+- Files changed: workers/email-inbound/src/{reports.ts,reports.test.ts,index.ts},
+  workers/email-inbound/wrangler.jsonc.
+- Verified: `bun test workers/email-inbound/src/reports.test.ts` (7 pass / 0 fail) and
+  `npx tsc --noEmit` (clean). No browser verification needed (no UI change).
+- **Learnings for future iterations:**
+  - `parseDmarcXml` takes the `<spf>`/`<dkim>` result from inside `policy_evaluated`; extracting
+    all `<spf>` blocks from a record would also match the `auth_results` wrapper, so scope
+    the block first.
+  - `message.setReject` on a report mailbox is only used when nothing parses or ingest
+    returns 400 — transient 5xx must `throw` so Cloudflare retries the delivery.
 ---
