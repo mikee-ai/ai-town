@@ -219,6 +219,7 @@ def build_docker_command(
         "--rm",
         "--name",
         name,
+        f"--user={os.getuid()}:{os.getgid()}",
         f"--memory={memory}m",
         f"--memory-swap={memory}m",
         f"--cpus={cpu:g}",
