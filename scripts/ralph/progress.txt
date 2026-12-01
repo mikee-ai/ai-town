@@ -14,6 +14,11 @@ Started: 2026-12-01
   Worker-only imports so `bun test` runs them from the repo root without that dir.
 - The deliverability ingest body shape is the source of truth for report parsers — see
   `convex/geo/deliverability.ts` `IngestDeliverabilityReportArgs` before changing `reports.ts`.
+- Container secrets go through `--env-file` only: `run_single_job` writes a `0600` temp file
+  (`write_env_file`), passes it as `env_file=` to `build_docker_command`, and deletes it in a
+  `finally` (`remove_env_file`). Never add a secret-bearing `-e KEY=value` to the argv.
+- `mode="task"` runs `--entrypoint python3 <image> -c TASK_RUNNER_SCRIPT`; `mode="shell"`
+  keeps `--entrypoint /bin/bash`, `mode="browser"` keeps the image default entrypoint.
 ---
 
 ## 2026-12-01 15:52 - US-001 (Stuck-Job & Stale-Claim Reclaimer + Stalwart Brake Reset)
@@ -46,6 +51,35 @@ Started: 2026-12-01
     `brakeResetAt`.
   - `stalwartBrakeState` is a singleton keyed by `key = 'stalwart_outbox_brake'`; add the
     row lazily with `insert` when absent rather than seeding it in a migration.
+---
+
+## 2026-12-01 16:18 - US-003 (Per-Character Proxy Env-File & Headless Agent Zero Task Mode)
+- `characterComputersHandlers.claimNextComputerJob` now returns `characterEmail`
+  (`<workspace.slug>@aitown.tv`, e.g. `ch0110@aitown.tv`) and `egressHint` from the
+  `characterDevices` row: `{ homeSignupExitIp, proxyRef, egressMode }` or `null`.
+  `safeProxyRef` strips `user:pass@` from `proxyEndpoint`, so a worker learns *which*
+  proxy is bound but never receives the credential.
+- `scripts/computer_orchestrator.py`: `collect_container_env` gathers `HTTP_PROXY`/
+  `HTTPS_PROXY`/`NO_PROXY` + `AITOWN_LLM_BASE_URL`/`AITOWN_LLM_API_KEY`/`AITOWN_LLM_MODEL`
+  plus `AITOWN_CHARACTER_EMAIL`/`AITOWN_EGRESS_HINT`; `write_env_file` writes them to a
+  `0600` temp file (key/newline validated) that is removed in a `finally` even when docker
+  fails. `build_docker_command` takes `env_file=` and emits `--env-file`, no inline secrets.
+- `mode="task"` now runs `--entrypoint python3 <image> -c TASK_RUNNER_SCRIPT`: one
+  OpenAI-compatible `/chat/completions` turn against `AITOWN_LLM_BASE_URL`, JSON on stdout,
+  exit 0/1, and a dry-run summary when the base URL is unset (no TUI, no stdin).
+- `claim_and_run_once` forwards `characterEmail`/`egressHint` from the claim into the job.
+- Files changed: convex/geo/characterComputers.ts, convex/geo/characterComputers.test.ts,
+  scripts/computer_orchestrator.py, scripts/test_computer_orchestrator.py.
+- Verified: `python3 -m unittest scripts/test_computer_orchestrator.py` (37 pass),
+  `bun test convex/geo/characterComputers.test.ts` (20 pass / 0 fail), `npx tsc --noEmit`
+  (clean), plus a `--mode task --dry-run` CLI smoke test.
+- **Learnings for future iterations:**
+  - `docker run` reads `--env-file` client-side, so the file only needs to be readable by
+    the orchestrator uid; it must still be `0600` because it holds the proxy password.
+  - Dry-run must not create the env file (tests assert an empty temp dir); it returns
+    `env_file_keys` (names only) instead of values.
+  - `run_single_job` builds the command *inside* the try that owns the env file, so a
+    rejected mode/prompt still cleans the temp file up.
 ---
 
 ## 2026-12-01 16:05 - US-002 (Cloudflare Email Worker DMARC & TLS-RPT Auto-Ingest)

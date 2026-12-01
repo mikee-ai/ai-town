@@ -9,8 +9,11 @@ character it:
      cookies, Agent Zero memory, and knowledge files stay isolated per character.
   2. Assembles a hardened, ephemeral `docker run` command: `--rm`, `--memory=512m`,
      `--cpus=0.5`, `--pids-limit`, `--security-opt=no-new-privileges`, `--cap-drop=ALL`,
-     bind mounts onto `/a0/...`, and optional `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`
-     forwarded from the environment (never printed unredacted).
+     bind mounts onto `/a0/...`, and per-character proxy/LLM secrets injected through a
+     `0600` temporary `--env-file` deleted in a `finally` block — never through argv.
+  3. Task mode (`mode="task"`) runs a headless Python runner inside the image: one
+     OpenAI-compatible turn against `AITOWN_LLM_BASE_URL` (dry-run summary when unset),
+     JSON on stdout, clean exit code, no interactive TUI.
   3. Runs the container under the job timeout and reports `exitCode`/`output`/`error`
      back to Convex (`/admin-api/computer/complete`).
 
@@ -24,6 +27,8 @@ Security invariants:
   - Non-loopback plain `http://` base URLs are refused; use `https://`.
   - Proxy credentials and bearer/token values are redacted from every printed
     command, log line, and error string.
+  - Proxy/LLM secrets reach the container only through a `0600` temp `--env-file`
+    that is deleted in a `finally` block; argv never carries a secret value.
 """
 
 from __future__ import annotations
@@ -35,6 +40,7 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -64,6 +70,9 @@ WORKSPACE_SUBDIRS = {
     "knowledge": "knowledge",
 }
 PROXY_KEYS = ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY")
+LLM_KEYS = ("AITOWN_LLM_BASE_URL", "AITOWN_LLM_API_KEY", "AITOWN_LLM_MODEL")
+ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+ENV_FILE_PREFIX = "aitown-env-"
 TOKEN_ENV_KEYS = ("AITOWN_ADMIN_TOKEN", "ADMIN_TOKEN")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 TIMEOUT_EXIT_CODE = 124
@@ -183,15 +192,121 @@ def validate_prompt(prompt: str) -> str:
     return trimmed
 
 
-def collect_proxy_env(environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Only the proxy variables we intend to forward into the container."""
+def collect_container_env(
+    environ: Mapping[str, str] | None = None,
+    *,
+    character_email: str | None = None,
+    egress_hint: Mapping[str, Any] | None = None,
+) -> dict[str, str]:
+    """The per-character proxy/LLM variables that go into the container env file.
+
+    These values must reach the container through `--env-file`, never through the
+    `docker run` argv (which is visible to every local process via `ps`).
+    """
     env = os.environ if environ is None else environ
-    forwarded: dict[str, str] = {}
-    for key in PROXY_KEYS:
+    collected: dict[str, str] = {}
+    for key in (*PROXY_KEYS, *LLM_KEYS):
         value = str(env.get(key, "") or "").strip()
         if value:
-            forwarded[key] = value
-    return forwarded
+            collected[key] = value
+    email = str(character_email or "").strip()
+    if email:
+        collected["AITOWN_CHARACTER_EMAIL"] = email
+    if egress_hint:
+        collected["AITOWN_EGRESS_HINT"] = json.dumps(dict(egress_hint), sort_keys=True)
+    return collected
+
+
+def build_env_file_text(env: Mapping[str, str] | None) -> str:
+    """Render `docker --env-file` lines, rejecting anything that could inject a key."""
+    lines: list[str] = []
+    for key in sorted(env or {}):
+        name = str(key).strip()
+        if not ENV_KEY_RE.match(name):
+            raise InvalidJobError(f"invalid env key: {key!r}")
+        value = str(env[key])  # type: ignore[index]
+        if "\n" in value or "\r" in value:
+            raise InvalidJobError(f"env value for {name} must not contain newlines")
+        lines.append(f"{name}={value}")
+    return "\n".join(lines) + ("\n" if lines else "")
+
+
+def write_env_file(env: Mapping[str, str] | None, directory: str | Path | None = None) -> Path:
+    """Write a `0600` temp env file; the caller must delete it (see `remove_env_file`)."""
+    fd, raw_path = tempfile.mkstemp(
+        prefix=ENV_FILE_PREFIX,
+        suffix=".env",
+        dir=None if directory is None else str(directory),
+    )
+    path = Path(raw_path)
+    try:
+        os.chmod(path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            handle.write(build_env_file_text(env))
+    except BaseException:
+        if fd != -1:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        path.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def remove_env_file(path: str | Path | None) -> None:
+    """Best-effort unlink of a temp env file (safe to call twice)."""
+    if not path:
+        return
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+TASK_RUNNER_SCRIPT = r'''
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+prompt = os.environ.get("A0_PROMPT", "")
+base = (os.environ.get("AITOWN_LLM_BASE_URL") or "").strip().rstrip("/")
+model = (os.environ.get("AITOWN_LLM_MODEL") or "aitown").strip()
+key = (os.environ.get("AITOWN_LLM_API_KEY") or "").strip()
+identity = {
+    "character": os.environ.get("AITOWN_CHARACTER_EMAIL", ""),
+    "egressHint": os.environ.get("AITOWN_EGRESS_HINT", ""),
+}
+if not base:
+    print(json.dumps({"mode": "task", "ok": True, "dryRun": True, "prompt": prompt, **identity}, sort_keys=True))
+    raise SystemExit(0)
+body = json.dumps({
+    "model": model,
+    "messages": [
+        {"role": "system", "content": "You are a resident's private computer assistant. Do the task and report back. Never publish, post, or send anything externally."},
+        {"role": "user", "content": prompt},
+    ],
+    "stream": False,
+}).encode("utf-8")
+request = urllib.request.Request(
+    base + "/chat/completions",
+    data=body,
+    method="POST",
+    headers={"Content-Type": "application/json", "Authorization": "Bearer " + key},
+)
+try:
+    with urllib.request.urlopen(request, timeout=240) as response:
+        payload = json.loads(response.read().decode("utf-8") or "{}")
+except (urllib.error.URLError, OSError, ValueError) as exc:
+    print(json.dumps({"mode": "task", "ok": False, "error": str(exc), **identity}, sort_keys=True))
+    raise SystemExit(1)
+choices = payload.get("choices") or [{}]
+message = (choices[0] or {}).get("message") or {}
+print(json.dumps({"mode": "task", "ok": True, "dryRun": False, "content": message.get("content", ""), **identity}, sort_keys=True))
+'''
 
 
 def build_docker_command(
@@ -203,7 +318,7 @@ def build_docker_command(
     memory_mb: int | None = DEFAULT_MEMORY_MB,
     cpus: float | None = DEFAULT_CPUS,
     network_enabled: bool = True,
-    proxy_env: Mapping[str, str] | None = None,
+    env_file: str | Path | None = None,
     container_name: str | None = None,
 ) -> list[str]:
     """Assemble the hardened ephemeral `docker run` command for one job."""
@@ -238,8 +353,8 @@ def build_docker_command(
 
     command += ["-w", f"{CONTAINER_ROOT}/{WORKSPACE_SUBDIRS['work_dir']}"]
 
-    for key in sorted(proxy_env or {}):
-        command += ["-e", f"{key}={proxy_env[key]}"]
+    if env_file:
+        command += ["--env-file", str(env_file)]
 
     command += [
         "-e",
@@ -249,6 +364,9 @@ def build_docker_command(
     ]
     if mode == "shell":
         command += ["--entrypoint", "/bin/bash", image, "-c", prompt]
+    elif mode == "task":
+        # Headless: no TUI, no interactive stdin — one LLM turn, JSON on stdout, exit 0/1.
+        command += ["--entrypoint", "python3", image, "-c", TASK_RUNNER_SCRIPT]
     else:
         command.append(image)
     return command
@@ -299,6 +417,9 @@ def run_single_job(
     timeout_sec: int = DEFAULT_TIMEOUT_SEC,
     network_enabled: bool = True,
     environ: Mapping[str, str] | None = None,
+    character_email: str | None = None,
+    egress_hint: Mapping[str, Any] | None = None,
+    env_file_dir: str | Path | None = None,
     dry_run: bool = False,
     runner: Any = None,
     secrets: Sequence[str] = (),
@@ -306,15 +427,19 @@ def run_single_job(
     """Provision + run one character job locally (no Convex round trip)."""
     clean_prompt = validate_prompt(prompt)
     paths = workspace_paths(channel_number, base_dir)
+    container_env = collect_container_env(
+        environ, character_email=character_email, egress_hint=egress_hint
+    )
+    # Every injected value is scrubbed from anything we print or report back.
+    all_secrets = [*secrets, *container_env.values()]
+
     command = build_docker_command(
         paths=paths,
         prompt=clean_prompt,
         mode=mode,
         memory_mb=memory_mb,
         network_enabled=network_enabled,
-        proxy_env=collect_proxy_env(environ),
     )
-    printable = redact_secrets(shlex.join(command), secrets)
 
     if dry_run:
         return {
@@ -322,18 +447,35 @@ def run_single_job(
             "dry_run": True,
             "channel_number": paths["channel_number"],
             "slug": paths["slug"],
-            "command": printable,
+            "command": redact_secrets(shlex.join(command), all_secrets),
+            "env_file_keys": sorted(container_env),
             "base_dir": str(paths["base_dir"]),
         }
 
     provision_workspace(paths)
-    result = run_docker(command, timeout_sec=timeout_sec, runner=runner, secrets=secrets)
+    env_path = write_env_file(container_env, directory=env_file_dir)
+    try:
+        command = build_docker_command(
+            paths=paths,
+            prompt=clean_prompt,
+            mode=mode,
+            memory_mb=memory_mb,
+            network_enabled=network_enabled,
+            env_file=env_path,
+        )
+        printable = redact_secrets(shlex.join(command), all_secrets)
+        result = run_docker(
+            command, timeout_sec=timeout_sec, runner=runner, secrets=all_secrets
+        )
+    finally:
+        remove_env_file(env_path)
     return {
         "ok": result["exit_code"] == 0,
         "dry_run": False,
         "channel_number": paths["channel_number"],
         "slug": paths["slug"],
         "command": printable,
+        "env_file_keys": sorted(container_env),
         "exit_code": result["exit_code"],
         "output": result["output"],
         "error": result["error"],
@@ -516,6 +658,8 @@ def claim_and_run_once(
         base_dir=base_dir,
         memory_mb=int(job.get("memoryMb") or DEFAULT_MEMORY_MB),
         timeout_sec=int(job.get("timeoutSec") or DEFAULT_TIMEOUT_SEC),
+        character_email=job.get("characterEmail"),
+        egress_hint=job.get("egressHint"),
         environ=environ,
         runner=runner,
         secrets=secrets,

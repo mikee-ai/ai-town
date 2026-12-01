@@ -68,6 +68,32 @@ async function loadComputer(db: DatabaseReader, channelNumber: number): Promise<
     .first();
 }
 
+/**
+ * Drops `user:pass@` from a bound proxy endpoint so a worker learns *which* proxy a
+ * character uses without ever receiving the credential.
+ */
+function safeProxyRef(endpoint: string | undefined | null): string | null {
+  if (!endpoint) return null;
+  return String(endpoint).replace(/\/\/[^/@]*@/, '//');
+}
+
+/**
+ * Egress metadata for the claimed job's character: a home exit IP and a credential-free
+ * proxy reference when a `characterDevices` row is bound. Never returns secrets.
+ */
+async function loadEgressHint(db: DatabaseReader, channelNumber: number) {
+  const device: any = await db
+    .query('characterDevices')
+    .withIndex('channel', (q) => q.eq('channelNumber', channelNumber))
+    .first();
+  if (!device) return null;
+  const homeSignupExitIp = (device.homeSignupExitIp as string) ?? null;
+  const proxyRef = safeProxyRef(device.proxyEndpoint as string | undefined);
+  const egressMode = (device.egressMode as string) ?? null;
+  if (!homeSignupExitIp && !proxyRef && !egressMode) return null;
+  return { homeSignupExitIp, proxyRef, egressMode };
+}
+
 /** Lazily provisions the singleton computer row for a character (idempotent). */
 async function ensureComputer(
   db: DatabaseWriter,
@@ -277,6 +303,9 @@ export const characterComputersHandlers = {
       });
     }
 
+    const workspace = characterWorkspacePaths(candidate.channelNumber);
+    const egressHint = await loadEgressHint(db, candidate.channelNumber);
+
     return {
       ok: true as const,
       job: {
@@ -284,6 +313,8 @@ export const characterComputersHandlers = {
         channelNumber: candidate.channelNumber,
         hubSlug: candidate.hubSlug,
         idx: candidate.idx,
+        characterEmail: `${workspace.slug}@aitown.tv`,
+        egressHint,
         prompt: candidate.prompt,
         mode: candidate.mode,
         status,

@@ -323,6 +323,60 @@ describe('computer handlers (US-002)', () => {
     expect(listed.jobs[0].error).toContain('container exited');
   });
 
+  test('claim returns the character email and a credential-free egress hint', async () => {
+    const { db } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      characterDevices: [
+        {
+          _id: 'characterDevices:110',
+          hubSlug: 'ballantyne',
+          idx: 1,
+          channelNumber: 110,
+          deviceId: 'emulator-ch0110',
+          egressMode: 'socks5_tun2socks',
+          proxyEndpoint: 'socks5://svc:hunter2@127.0.0.1:1081',
+          homeSignupExitIp: '174.196.88.14',
+        },
+      ],
+    });
+    await characterComputersHandlers.enqueueComputerJob(db, {
+      channelNumber: 110,
+      prompt: 'check the inbox and summarize',
+      mode: 'task',
+      nowMs: 1_760_000_000_000,
+    });
+
+    const claimed = await characterComputersHandlers.claimNextComputerJob(db, {
+      workerId: 'orchestrator-eq',
+    });
+    expect(claimed.ok).toBe(true);
+    if (!claimed.ok) throw new Error('claim failed');
+    expect(claimed.job.characterEmail).toBe('ch0110@aitown.tv');
+    expect(claimed.job.egressHint).toEqual({
+      homeSignupExitIp: '174.196.88.14',
+      proxyRef: 'socks5://127.0.0.1:1081',
+      egressMode: 'socks5_tun2socks',
+    });
+    // The worker learns which proxy is bound, never the proxy credential.
+    expect(JSON.stringify(claimed.job)).not.toContain('hunter2');
+  });
+
+  test('claim returns a null egress hint when no device row is bound', async () => {
+    const { db } = makeFakeDb({ townsfolk: [RESIDENT_110] });
+    await characterComputersHandlers.enqueueComputerJob(db, {
+      channelNumber: 110,
+      prompt: 'check the inbox',
+      nowMs: 1_760_000_000_000,
+    });
+    const claimed = await characterComputersHandlers.claimNextComputerJob(db, {
+      workerId: 'orchestrator-eq',
+    });
+    expect(claimed.ok).toBe(true);
+    if (!claimed.ok) throw new Error('claim failed');
+    expect(claimed.job.characterEmail).toBe('ch0110@aitown.tv');
+    expect(claimed.job.egressHint).toBeNull();
+  });
+
   test('claim enforces maxConcurrent (15 active jobs) and returns no job', async () => {
     const running = Array.from({ length: MAX_CONCURRENT_COMPUTERS }, (_, i) => ({
       _id: `characterComputerJobs:run${i}`,

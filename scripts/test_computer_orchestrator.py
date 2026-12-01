@@ -80,7 +80,7 @@ class WorkspaceTests(unittest.TestCase):
 class DockerCommandTests(unittest.TestCase):
     def _command(self, **overrides):
         paths = co.workspace_paths(110, "/tmp/base")
-        kwargs = {"paths": paths, "prompt": "check inbox", "proxy_env": None}
+        kwargs = {"paths": paths, "prompt": "check inbox", "env_file": None}
         kwargs.update(overrides)
         return co.build_docker_command(**kwargs)
 
@@ -129,15 +129,22 @@ class DockerCommandTests(unittest.TestCase):
     def test_network_disabled(self):
         self.assertIn("--network=none", self._command(network_enabled=False))
 
-    def test_proxy_env_forwarded(self):
-        cmd = self._command(
-            proxy_env={"HTTP_PROXY": "http://u:p@127.0.0.1:3128", "NO_PROXY": "localhost"}
-        )
-        self.assertIn("HTTP_PROXY=http://u:p@127.0.0.1:3128", cmd)
-        self.assertIn("NO_PROXY=localhost", cmd)
-        # Order is deterministic (sorted keys).
-        joined = " ".join(cmd)
-        self.assertLess(joined.index("HTTP_PROXY="), joined.index("NO_PROXY="))
+    def test_env_file_flag_instead_of_inline_env(self):
+        cmd = self._command(env_file="/tmp/aitown-env-test.env")
+        self.assertIn("--env-file", cmd)
+        self.assertEqual(cmd[cmd.index("--env-file") + 1], "/tmp/aitown-env-test.env")
+        self.assertNotIn("HTTP_PROXY=http", " ".join(cmd))
+
+    def test_task_mode_runs_headless_python_runner(self):
+        cmd = self._command(mode="task")
+        self.assertEqual(cmd[cmd.index("--entrypoint") + 1], "python3")
+        self.assertEqual(cmd[-3], co.DEFAULT_IMAGE)
+        self.assertEqual(cmd[-2], "-c")
+        script = cmd[-1]
+        self.assertIn("AITOWN_LLM_BASE_URL", script)
+        self.assertIn("/chat/completions", script)
+        self.assertIn("dryRun", script)
+        self.assertNotIn("input(", script)
 
     def test_bad_mode_and_prompt_rejected(self):
         with self.assertRaises(co.InvalidJobError):
@@ -168,16 +175,114 @@ class RedactionTests(unittest.TestCase):
         self.assertEqual(redacted.count("***"), 2)
 
     def test_command_preview_hides_proxy_password(self):
-        paths = co.workspace_paths(3, "/tmp/base")
-        cmd = co.build_docker_command(
-            paths=paths,
-            prompt="hi",
-            proxy_env={"HTTP_PROXY": "http://user:hunter2@10.0.0.1:8080"},
-        )
         import shlex
 
-        preview = co.redact_secrets(shlex.join(cmd))
-        self.assertNotIn("hunter2", preview)
+        paths = co.workspace_paths(3, "/tmp/base")
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = co.write_env_file(
+                {"HTTP_PROXY": "http://user:hunter2@10.0.0.1:8080"}, directory=tmp
+            )
+            try:
+                cmd = co.build_docker_command(paths=paths, prompt="hi", env_file=env_path)
+                preview = co.redact_secrets(shlex.join(cmd))
+                self.assertNotIn("hunter2", preview)
+                self.assertIn("hunter2", env_path.read_text(encoding="utf-8"))
+            finally:
+                co.remove_env_file(env_path)
+
+
+class EnvFileTests(unittest.TestCase):
+    def test_env_file_text_rejects_injection(self):
+        self.assertEqual(
+            co.build_env_file_text({"B_KEY": "2", "A_KEY": "1"}), "A_KEY=1\nB_KEY=2\n"
+        )
+        self.assertEqual(co.build_env_file_text({}), "")
+        with self.assertRaises(co.InvalidJobError):
+            co.build_env_file_text({"A_KEY": "1\nB_KEY=2"})
+        with self.assertRaises(co.InvalidJobError):
+            co.build_env_file_text({"bad-key": "1"})
+
+    def test_env_file_is_0600_then_deleted_and_argv_is_clean(self):
+        captured = {}
+
+        def runner(command, **kwargs):
+            path = Path(command[command.index("--env-file") + 1])
+            captured["path"] = path
+            captured["mode"] = stat.S_IMODE(os.stat(path).st_mode)
+            captured["text"] = path.read_text(encoding="utf-8")
+            captured["argv"] = " ".join(command)
+            return FakeProc(0, '{"ok": true}')
+
+        env = {
+            "HTTP_PROXY": "http://svc:hunter2@10.0.0.1:8080",
+            "NO_PROXY": "localhost",
+            "AITOWN_LLM_BASE_URL": "https://llm.aitown.tv/v1",
+            "AITOWN_LLM_API_KEY": "sk-live-secret",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            result = co.run_single_job(
+                channel_number=12,
+                prompt="tidy the mailbox",
+                base_dir=Path(tmp) / "base",
+                environ=env,
+                character_email="ch0012@aitown.tv",
+                egress_hint={
+                    "homeSignupExitIp": "174.196.88.14",
+                    "proxyRef": "socks5://127.0.0.1:1081",
+                },
+                env_file_dir=tmp,
+                runner=runner,
+            )
+        self.assertTrue(result["ok"])
+        self.assertEqual(captured["mode"], 0o600)
+        self.assertIn("HTTP_PROXY=http://svc:hunter2@10.0.0.1:8080", captured["text"])
+        self.assertIn("NO_PROXY=localhost", captured["text"])
+        self.assertIn("AITOWN_LLM_API_KEY=sk-live-secret", captured["text"])
+        self.assertIn("AITOWN_CHARACTER_EMAIL=ch0012@aitown.tv", captured["text"])
+        self.assertIn("AITOWN_EGRESS_HINT=", captured["text"])
+        # Zero secrets in the argv docker was handed, or in the printed preview.
+        for secret in ("hunter2", "sk-live-secret"):
+            self.assertNotIn(secret, captured["argv"])
+            self.assertNotIn(secret, result["command"])
+        for key in ("HTTP_PROXY", "AITOWN_LLM_API_KEY", "AITOWN_CHARACTER_EMAIL"):
+            self.assertIn(key, result["env_file_keys"])
+        # The 0600 temp file is gone after the run.
+        self.assertFalse(captured["path"].exists())
+
+    def test_env_file_removed_when_container_launch_fails(self):
+        captured = {}
+
+        def runner(command, **kwargs):
+            captured["path"] = Path(command[command.index("--env-file") + 1])
+            raise OSError("docker daemon unavailable")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = co.run_single_job(
+                channel_number=5,
+                prompt="task",
+                base_dir=Path(tmp) / "base",
+                environ={"AITOWN_LLM_API_KEY": "sk-live-secret"},
+                env_file_dir=tmp,
+                runner=runner,
+            )
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["exit_code"], 126)
+        self.assertFalse(captured["path"].exists())
+        self.assertNotIn("sk-live-secret", result["error"])
+
+    def test_dry_run_writes_no_env_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            result = co.run_single_job(
+                channel_number=5,
+                prompt="task",
+                base_dir=Path(tmp) / "base",
+                environ={"AITOWN_LLM_API_KEY": "sk-live-secret"},
+                env_file_dir=tmp,
+                dry_run=True,
+            )
+            self.assertEqual(os.listdir(tmp), [])
+        self.assertTrue(result["dry_run"])
+        self.assertIn("AITOWN_LLM_API_KEY", result["env_file_keys"])
 
 
 class RunTests(unittest.TestCase):
