@@ -719,4 +719,25 @@ export const geoTables = {
     .index('modemSlot', ['modemSlot'])
     .index('imei', ['imei'])
     .index('lockStatus', ['lockComplianceStatus', 'updatedAt']),
+
+  groundedPresenceDrafts: defineTable({
+    hubSlug: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    characterName: v.string(),
+    platform: v.string(), // 'local_feed' | 'reddit_comment' | 'reddit_post' | 'review_draft'
+    placeKey: v.optional(v.string()),
+    placeName: v.optional(v.string()),
+    visitId: v.optional(v.string()),
+    draftText: v.string(),
+    rating: v.optional(v.number()),
+    decision: v.string(), // 'approve_draft' | 'delay' | 'rewrite' | 'skip'
+    passed: v.boolean(),
+    reasons: v.array(v.string()),
+    scheduledPostAt: v.number(),
+    createdAt: v.number(),
+  })
+    .index('character', ['channelNumber', 'createdAt'])
+    .index('placeKey', ['placeKey', 'createdAt'])
+    .index('decision', ['decision', 'createdAt']),
 };

@@ -1040,4 +1040,54 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
       });
     }),
   });
+
+  /* ==================== GROUNDED LOCAL PRESENCE (# A) ==================== */
+
+  http.route({
+    path: '/admin-api/presence/profile',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const ch = Number(url.searchParams.get('ch') ?? '0');
+      return ctx.runQuery((api.geo as any).groundedPresence.getCharacterVoiceProfile, {
+        token,
+        channelNumber: ch,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/presence/drafts',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const chRaw = url.searchParams.get('ch');
+      const decision = url.searchParams.get('decision') ?? undefined;
+      const limitRaw = Number(url.searchParams.get('limit') ?? '30');
+      return ctx.runQuery((api.geo as any).groundedPresence.listGroundedDrafts, {
+        token,
+        channelNumber: chRaw ? Number(chRaw) : undefined,
+        decision,
+        limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 30,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/presence/evaluate',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation((api.geo as any).groundedPresence.evaluateAndQueueDraft, {
+        token,
+        channelNumber: Number(body.channelNumber ?? body.ch ?? 0),
+        platform: String(body.platform ?? 'local_feed'),
+        draftText: String(body.draftText ?? ''),
+        rating: body.rating !== undefined ? Number(body.rating) : undefined,
+        scheduledPostAt: body.scheduledPostAt !== undefined ? Number(body.scheduledPostAt) : undefined,
+        localHour: Number(body.localHour ?? 14),
+        visit: body.visit ?? undefined,
+        location: body.location,
+        bypassSamplingForTest: Boolean(body.bypassSamplingForTest ?? false),
+      });
+    }),
+  });
 }
