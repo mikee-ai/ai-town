@@ -1,115 +1,86 @@
 {
-  "project": "AI Town Carolinas - Per-Character Computers & Autonomous Email Hardening",
-  "branchName": "ralph/character-computers-and-autonomy",
-  "description": "Hibernating per-character Agent Zero computers (schema, policy, Convex API, Python orchestrator), bidirectional Stalwart @aitown.tv outbound queue with 3% bounce brake, and self-hosted DMARC/TLS-RPT deliverability ingestion.",
+  "project": "AI Town Carolinas - Autonomy Wave 2",
+  "branchName": "ralph/aitown-autonomy-wave2",
+  "description": "Stuck-job & stale-claim crash recovery, Cloudflare Email Worker DMARC/TLS-RPT parser, secure env-file proxy & headless Agent Zero task runner, fail-closed autonomy dispatcher, and /admin Autonomy & Mail UI panel.",
   "userStories": [
     {
       "id": "US-001",
-      "title": "Per-Character Computer Schema & Pure Policy Engine",
-      "description": "As an operator, I want deterministic per-character workspace specs, concurrency/memory budgets, and home-origin/quarantine launch guards so no character boots a container without safe isolation and location compliance.",
+      "title": "Stuck-Job & Stale-Claim Reclaimer + Stalwart Brake Reset",
+      "description": "As an operator, I want automatic recovery for timed-out computer jobs and stale Stalwart outbox claims plus an admin bounce-brake reset so crashes never permanently wedge the 15-PC pool or mail queue.",
       "acceptanceCriteria": [
-        "Add characterComputers and characterComputerJobs tables to convex/geo/schema.ts with indexes on channelNumber, status, and createdAt",
-        "Create convex/geo/characterComputersLogic.ts exporting characterWorkspacePaths, canLaunchCharacterComputer, validateComputerJobRequest, and nextJobStatus",
-        "Create convex/geo/characterComputers.test.ts covering workspace paths (ch0001..ch1620), maxConcurrent limit (15), quarantine block, datacenter IP block when networkEnabled, and job state transitions",
-        "Tests pass: bun test convex/geo/characterComputers.test.ts",
+        "Add reclaimStaleComputerJobs handler and Convex mutation in convex/geo/characterComputers.ts reclaiming claimed/running jobs older than (timeoutSec + 60) seconds and returning affected computers to idle",
+        "Add reclaimStaleStalwartClaims (requeues claimed rows older than 10 min) and resetStalwartBounceBrake (resolves open stalwart_bounce_brake alerts and records a brakeResetAt cutoff so prior bounces do not re-trip the brake) in convex/geo/stalwartOutbox.ts",
+        "Wire POST /admin-api/computer/reclaim-stale, POST /admin-api/comms/stalwart/reclaim-stale, and POST /admin-api/comms/stalwart/reset-brake in convex/geo/adminHttp.ts",
+        "Add scheduled 10-minute cron jobs in convex/crons.ts (using internalMutation wrappers) for stale computer jobs and stale stalwart claims",
+        "Add unit tests in convex/geo/characterComputers.test.ts and convex/geo/stalwartOutbox.test.ts covering stale reclaim and brake reset",
+        "Tests pass: bun test convex/geo/characterComputers.test.ts convex/geo/stalwartOutbox.test.ts",
         "Typecheck passes: npx tsc --noEmit"
       ],
       "priority": 1,
       "passes": true,
-      "notes": "Committed as a6c3aa9"
+      "notes": ""
     },
     {
       "id": "US-002",
-      "title": "Per-Character Computer Convex Handlers & /admin-api/computer/* Endpoints",
-      "description": "As an operator or orchestrator daemon, I want authenticated Convex queries, mutations, and HTTP endpoints to inspect a character's computer, enqueue a job, claim the next queued job, and record completion output.",
+      "title": "Cloudflare Email Worker DMARC & TLS-RPT Auto-Ingest",
+      "description": "As an operator, I want incoming dmarc@aitown.tv and tlsrpt@aitown.tv emails automatically parsed and ingested into /admin-api/email/deliverability/ingest instead of being rejected.",
       "acceptanceCriteria": [
-        "Create convex/geo/characterComputers.ts exporting pure handlers and Convex functions getCharacterComputerStatus, enqueueComputerJob, claimNextComputerJob, completeComputerJob, and listComputerJobs protected by requireAdminToken",
-        "Wire GET /admin-api/computer/status, GET /admin-api/computer/jobs, POST /admin-api/computer/run, POST /admin-api/computer/claim, and POST /admin-api/computer/complete in convex/geo/adminHttp.ts using (api.geo as any).characterComputers.*",
-        "Add handler-level unit tests in convex/geo/characterComputers.test.ts verifying enqueue -> claim -> complete lifecycle and maxConcurrent enforcement",
-        "Tests pass: bun test convex/geo/characterComputers.test.ts",
+        "Create workers/email-inbound/src/reports.ts exporting pure parseDmarcXml(xmlText) and parseTlsRptJson(jsonText) plus maybeGunzip(bytes)",
+        "Update workers/email-inbound/src/index.ts to detect recipients dmarc@aitown.tv and tlsrpt@aitown.tv, extract XML/JSON (including .gz attachments), and POST to /admin-api/email/deliverability/ingest",
+        "Create workers/email-inbound/src/reports.test.ts testing DMARC aggregate XML parsing (multiple records, spf/dkim pass + alignment) and TLS-RPT JSON parsing",
+        "Tests pass: bun test workers/email-inbound/src/reports.test.ts",
         "Typecheck passes: npx tsc --noEmit"
       ],
       "priority": 2,
-      "passes": true,
-      "notes": "Committed as a3de492"
+      "passes": false,
+      "notes": ""
     },
     {
       "id": "US-003",
-      "title": "Stalwart Outbox Schema & Pure Bounce Brake Logic",
-      "description": "As an operator, I want the stalwartOutbox schema table and pure bounce-brake evaluation logic so external sends pause automatically if hard bounces exceed 3% or complaints exceed 0.1%.",
+      "title": "Per-Character Proxy Env-File & Headless Agent Zero Task Mode",
+      "description": "As an operator, I want computer_orchestrator.py to inject per-character proxy/LLM secrets via a 0600 temp --env-file (never in docker argv) and run headless mode=task jobs cleanly to completion.",
       "acceptanceCriteria": [
-        "Add stalwartOutbox table to convex/geo/schema.ts with indexes on status, channelNumber, and createdAt",
-        "Create convex/geo/stalwartOutboxLogic.ts exporting evaluateBounceBrake (trips when sentCount >= 10 and hardBounceRate > 0.03 or complaintRate > 0.001) and normalizeStalwartRecipient",
-        "Create convex/geo/stalwartOutbox.test.ts testing recipient validation, below-threshold safe state, >3% hard bounce trip, >0.1% complaint trip, and minSampleSize guard",
-        "Tests pass: bun test convex/geo/stalwartOutbox.test.ts",
+        "Extend claimNextComputerJob in convex/geo/characterComputers.ts to return characterEmail (chXXXX@aitown.tv) and optional egressHint (homeSignupExitIp / proxyRef if bound on characterDevices, never raw credentials)",
+        "Update scripts/computer_orchestrator.py to pass proxy/LLM env vars via a 0600 temporary --env-file deleted in a finally block instead of inline -e secrets in argv",
+        "Update scripts/computer_orchestrator.py so mode='task' runs a non-interactive headless Python runner inside agent0ai/agent-zero:latest that calls OpenAI-compatible AITOWN_LLM_BASE_URL (or prints dry-run summary) and exits cleanly with stdout",
+        "Update scripts/test_computer_orchestrator.py to test --env-file creation/cleanup, zero secrets in command argv, and mode='task' command assembly",
+        "Tests pass: python3 -m unittest scripts/test_computer_orchestrator.py && bun test convex/geo/characterComputers.test.ts",
         "Typecheck passes: npx tsc --noEmit"
       ],
       "priority": 3,
-      "passes": true,
-      "notes": "Committed in this iteration (US-003: schema + stalwartOutboxLogic.ts + 13 tests)"
+      "passes": false,
+      "notes": ""
     },
     {
       "id": "US-004",
-      "title": "Stalwart Outbox Convex Handlers & /admin-api/comms/stalwart/* Endpoints",
-      "description": "As an operator or mail daemon, I want authenticated Convex handlers and HTTP endpoints to enqueue, claim, ack, and inspect Stalwart outbound email jobs with automatic bounce-brake enforcement.",
+      "title": "Fail-Closed Autonomous Trigger Dispatcher Script & Tests",
+      "description": "As an operator, I want a paced Python dispatcher (scripts/autonomy_dispatcher.py) that connects character schedules/inbound comms to Per-Character Computers and the # A Pre-Post Self-Check gate without ever auto-publishing externally.",
       "acceptanceCriteria": [
-        "Create convex/geo/stalwartOutbox.ts exporting stalwartOutboxHandlers and Convex functions enqueueStalwartMail, claimStalwartOutbox, ackStalwartDelivery, and getStalwartHealth protected by requireAdminToken (creating an operatorAlerts row and blocking claims when bounce brake trips)",
-        "Wire POST /admin-api/comms/stalwart/enqueue, POST /admin-api/comms/stalwart/claim, POST /admin-api/comms/stalwart/ack, and GET /admin-api/comms/stalwart/health in convex/geo/adminHttp.ts using (api.geo as any).stalwartOutbox.*",
-        "Add handler-level tests to convex/geo/stalwartOutbox.test.ts verifying enqueue -> claim -> ack and claim blocking after bounce brake trips",
-        "Tests pass: bun test convex/geo/stalwartOutbox.test.ts",
+        "Create scripts/autonomy_dispatcher.py supporting --once, --dry-run, --base-url (default http://127.0.0.1:8808), and --channels (comma list or sample)",
+        "Implement pure decision helper select_eligible_trigger(profile, computer_status, local_hour, now_ms) that skips characters outside chronotype active hours, quarantined, busy, or posted within 24h",
+        "When eligible (and not --dry-run), enqueue a fail-closed mode='task' computer job via POST /admin-api/computer/run with character voice context",
+        "Create scripts/test_autonomy_dispatcher.py covering active-hour gating, 24h cooldown, busy/quarantined skip, and dry-run output",
+        "Tests pass: python3 -m unittest scripts/test_autonomy_dispatcher.py",
         "Typecheck passes: npx tsc --noEmit"
       ],
       "priority": 4,
-      "passes": true,
-      "notes": "stalwartOutbox.ts handlers + 4 HTTP routes + 6 handler tests; brake blocks claims and upserts a single global operator alert"
+      "passes": false,
+      "notes": ""
     },
     {
       "id": "US-005",
-      "title": "Self-Hosted DMARC & TLS-RPT Deliverability Report Ingestion",
-      "description": "As an operator, I want to ingest incoming DMARC aggregate and TLS-RPT summaries into Convex so I can track real SPF/DKIM/DMARC alignment rates.",
+      "title": "/admin Console Autonomy & Mail Operations Panel",
+      "description": "As an operator, I want an Autonomy & Mail tab in src/geo/AdminConsole.tsx to inspect and control Per-Character Computers, Grounded Presence (# A) drafts, Stalwart Outbox/Bounce Brake, and DMARC/TLS-RPT deliverability.",
       "acceptanceCriteria": [
-        "Add emailDeliverabilityReports table to convex/geo/schema.ts with indexes on reportType and receivedAt",
-        "Create convex/geo/deliverabilityLogic.ts with summarizeDeliverabilityReports computing totalMessages, spfPassRate, dkimPassRate, dmarcAlignedRate, and healthGrade (healthy | warning | critical)",
-        "Create convex/geo/deliverability.ts with ingestDeliverabilityReport and getDeliverabilitySummary protected by requireAdminToken",
-        "Wire POST /admin-api/email/deliverability/ingest and GET /admin-api/email/deliverability/summary in convex/geo/adminHttp.ts",
-        "Create convex/geo/deliverability.test.ts covering empty state, healthy/warning/critical grades, and pass-rate math",
-        "Tests pass: bun test convex/geo/deliverability.test.ts",
+        "Add an 'Autonomy & Mail' tab/section to src/geo/AdminConsole.tsx fetching /admin-api/computer/jobs, /admin-api/presence/drafts, /admin-api/comms/stalwart/health, and /admin-api/email/deliverability/summary",
+        "Include interactive controls: 'Run Computer Job' form (ch, mode, prompt -> POST /admin-api/computer/run), 'Reclaim Stale Jobs' button, and 'Reset Bounce Brake' button when tripped",
+        "Display DMARC/TLS-RPT health grade badge, SPF/DKIM/DMARC rates, and recent # A draft verdicts",
+        "Build passes: npm run build",
         "Typecheck passes: npx tsc --noEmit"
       ],
       "priority": 5,
-      "passes": true,
-      "notes": "emailDeliverabilityReports + deliverabilityLogic.ts (98%/90% grading) + deliverability.ts handlers + 2 HTTP routes + 12 tests"
-    },
-    {
-      "id": "US-006",
-      "title": "Per-Character Agent Zero Computer Orchestrator Script & Tests",
-      "description": "As an operator running mikee-eq, I want a hardened Python orchestrator (scripts/computer_orchestrator.py) that provisions per-character directories, enforces container limits and security flags, runs ephemeral Agent Zero jobs, and reports results back to Convex.",
-      "acceptanceCriteria": [
-        "Create scripts/computer_orchestrator.py supporting --ch <N> --prompt <text> --dry-run and --once (poll Convex /admin-api/computer/claim and report to /admin-api/computer/complete)",
-        "Provision persistent subdirectories work_dir, memory, browser-profile, and knowledge under base dir (default /home/mikee/aitown-computers/chXXXX)",
-        "Assemble hardened docker run command with --rm, --memory=512m, --cpus=0.5, --security-opt=no-new-privileges, --cap-drop=ALL, bind mounts, and optional HTTP_PROXY/HTTPS_PROXY without printing secrets",
-        "Create scripts/test_computer_orchestrator.py using unittest covering workspace provisioning, docker command security flags/mounts, secret redaction, and dry-run mode",
-        "Tests pass: python3 -m unittest scripts/test_computer_orchestrator.py",
-        "Typecheck passes: npx tsc --noEmit"
-      ],
-      "priority": 6,
-      "passes": true,
-      "notes": "scripts/computer_orchestrator.py (workspace provisioning, hardened docker run, Convex claim/complete, dry-run) + 32 unittest cases in scripts/test_computer_orchestrator.py"
-    },
-    {
-      "id": "US-007",
-      "title": "Stalwart Outbox Daemon & Relay Bounce Monitor Scripts + Tests",
-      "description": "As an operator, I want Python scripts bridging Convex stalwartOutbox to stalwart_send.py and monitoring herz-vps Postfix logs for 5xx hard bounces or 421 throttling.",
-      "acceptanceCriteria": [
-        "Create scripts/stalwart_outbox_daemon.py supporting --once and --dry-run to claim jobs from /admin-api/comms/stalwart/claim, invoke stalwart_send.py, and ack results to /admin-api/comms/stalwart/ack",
-        "Create scripts/relay_bounce_monitor.py with pure parse_postfix_log_lines(lines) returning sent, hard_bounces (5xx), deferred_421, and bounce_rate, plus ntfy alert emission when threshold breached",
-        "Create scripts/test_mail_daemons.py using unittest verifying Postfix log parsing for 250 OK, 550 5.1.1 hard bounces, 421 throttling, and outbox ack payload shaping",
-        "Tests pass: python3 -m unittest scripts/test_mail_daemons.py",
-        "Typecheck passes: npx tsc --noEmit"
-      ],
-      "priority": 7,
-      "passes": true,
-      "notes": "stalwart_outbox_daemon.py (claim->send->ack, --once/--dry-run) + relay_bounce_monitor.py (parse_postfix_log_lines, ntfy dealradar-ntfy) + 41 unittest cases in scripts/test_mail_daemons.py"
+      "passes": false,
+      "notes": ""
     }
   ]
 }

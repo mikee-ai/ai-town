@@ -438,3 +438,166 @@ describe('computer handlers (US-002)', () => {
     expect(anyChannel.job.channelNumber).toBe(442);
   });
 });
+
+/* ============================================================
+ * US-001: stuck-job & stale-claim reclaimer.
+ * ============================================================ */
+
+const RECLAIM_NOW = 1_760_000_000_000;
+
+function staleJobSeed(overrides: Record<string, any> = {}) {
+  return {
+    _id: 'characterComputerJobs:stale1',
+    jobId: 'ch0110-job-0001',
+    hubSlug: 'ballantyne',
+    idx: 1,
+    channelNumber: 110,
+    prompt: 'summarize the inbox',
+    mode: 'task',
+    status: 'running',
+    timeoutSec: 120,
+    memoryMb: 512,
+    workerId: 'orchestrator-eq',
+    attempts: 1,
+    createdAt: RECLAIM_NOW - 600_000,
+    claimedAt: RECLAIM_NOW - 500_000,
+    startedAt: RECLAIM_NOW - 500_000,
+    updatedAt: RECLAIM_NOW - 500_000,
+    ...overrides,
+  };
+}
+
+function runningComputerSeed(overrides: Record<string, any> = {}) {
+  return {
+    _id: 'characterComputers:110',
+    hubSlug: 'ballantyne',
+    idx: 1,
+    channelNumber: 110,
+    status: 'running',
+    activeJobId: 'ch0110-job-0001',
+    lastJobId: 'ch0110-job-0001',
+    totalJobs: 3,
+    createdAt: RECLAIM_NOW - 900_000,
+    updatedAt: RECLAIM_NOW - 500_000,
+    ...overrides,
+  };
+}
+
+describe('reclaimStaleComputerJobs (US-001)', () => {
+  test('requeues a claimed/running job past timeout+60s and returns the computer to idle', async () => {
+    const { db, rows } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      characterComputers: [runningComputerSeed()],
+      characterComputerJobs: [staleJobSeed()],
+    });
+
+    // 120s timeout + 60s grace = 180s; the job has been silent for 500s.
+    const res = await characterComputersHandlers.reclaimStaleComputerJobs(db, {
+      nowMs: RECLAIM_NOW,
+    });
+    expect(res.ok).toBe(true);
+    expect(res.reclaimedCount).toBe(1);
+    expect(res.requeuedCount).toBe(1);
+    expect(res.failedCount).toBe(0);
+    expect(res.computersIdled).toBe(1);
+    expect(res.reclaimed[0].jobId).toBe('ch0110-job-0001');
+    expect(res.reclaimed[0].previousStatus).toBe('running');
+    expect(res.reclaimed[0].staleForMs).toBe(500_000);
+
+    const job = rows.characterComputerJobs[0];
+    expect(job.status).toBe('queued');
+    expect(job.workerId).toBeUndefined();
+    expect(job.claimedAt).toBeUndefined();
+    expect(job.startedAt).toBeUndefined();
+
+    const computer = rows.characterComputers[0];
+    expect(computer.status).toBe('idle');
+    expect(computer.activeJobId).toBeUndefined();
+    expect(computer.totalJobs).toBe(3);
+
+    // The requeued job is immediately claimable again by a healthy worker.
+    const claimed = await characterComputersHandlers.claimNextComputerJob(db, {
+      workerId: 'orchestrator-fresh',
+      nowMs: RECLAIM_NOW + 1000,
+    });
+    expect(claimed.ok).toBe(true);
+    if (!claimed.ok) throw new Error('claim failed');
+    expect(claimed.job.jobId).toBe('ch0110-job-0001');
+    expect(claimed.job.attempts).toBe(2);
+  });
+
+  test('fails the job once attempts are exhausted so poison work cannot loop forever', async () => {
+    const { db, rows } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      characterComputers: [runningComputerSeed()],
+      characterComputerJobs: [staleJobSeed({ status: 'claimed', attempts: 2 })],
+    });
+
+    const res = await characterComputersHandlers.reclaimStaleComputerJobs(db, {
+      nowMs: RECLAIM_NOW,
+    });
+    expect(res.reclaimedCount).toBe(1);
+    expect(res.requeuedCount).toBe(0);
+    expect(res.failedCount).toBe(1);
+    expect(res.computersIdled).toBe(1);
+
+    expect(rows.characterComputerJobs[0].status).toBe('failed');
+    expect(rows.characterComputerJobs[0].exitCode).toBe(1);
+    expect(rows.characterComputerJobs[0].error).toContain('reclaimed');
+    expect(rows.characterComputerJobs[0].finishedAt).toBe(RECLAIM_NOW);
+  });
+
+  test('leaves fresh jobs and unrelated computers untouched', async () => {
+    const freshJob = staleJobSeed({
+      _id: 'characterComputerJobs:fresh1',
+      jobId: 'ch0442-job-0001',
+      channelNumber: 442,
+      status: 'claimed',
+      startedAt: RECLAIM_NOW - 5_000,
+      claimedAt: RECLAIM_NOW - 5_000,
+      updatedAt: RECLAIM_NOW - 5_000,
+    });
+    const staleOther = staleJobSeed({
+      _id: 'characterComputerJobs:stale-other',
+      jobId: 'ch0110-job-0002',
+      channelNumber: 110,
+    });
+    const { db, rows } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      characterComputers: [
+        // This computer is busy with a *different*, healthy job.
+        runningComputerSeed({ activeJobId: 'ch0442-job-0001', lastJobId: 'ch0442-job-0001' }),
+      ],
+      characterComputerJobs: [freshJob, staleOther],
+    });
+
+    const res = await characterComputersHandlers.reclaimStaleComputerJobs(db, {
+      nowMs: RECLAIM_NOW,
+    });
+    expect(res.reclaimedCount).toBe(1);
+    expect(res.reclaimed[0].jobId).toBe('ch0110-job-0002');
+    expect(res.computersIdled).toBe(0);
+
+    const fresh = rows.characterComputerJobs.find((r) => r.jobId === 'ch0442-job-0001');
+    expect(fresh?.status).toBe('claimed');
+    expect(fresh?.workerId).toBe('orchestrator-eq');
+    expect(rows.characterComputers[0].status).toBe('running');
+    expect(rows.characterComputers[0].activeJobId).toBe('ch0442-job-0001');
+  });
+
+  test('is a no-op with an empty queue and honors a custom grace window', async () => {
+    const empty = makeFakeDb({});
+    const noop = await characterComputersHandlers.reclaimStaleComputerJobs(empty.db, {
+      nowMs: RECLAIM_NOW,
+    });
+    expect(noop.reclaimedCount).toBe(0);
+    expect(noop.computersIdled).toBe(0);
+
+    const { db } = makeFakeDb({ characterComputerJobs: [staleJobSeed()] });
+    const bigGrace = await characterComputersHandlers.reclaimStaleComputerJobs(db, {
+      nowMs: RECLAIM_NOW,
+      graceSec: 10_000,
+    });
+    expect(bigGrace.reclaimedCount).toBe(0);
+  });
+});

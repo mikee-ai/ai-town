@@ -1174,6 +1174,19 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
     }),
   });
 
+  http.route({
+    path: '/admin-api/computer/reclaim-stale',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation((api.geo as any).characterComputers.reclaimStaleComputerJobs, {
+        token,
+        graceSec: body.graceSec !== undefined ? Number(body.graceSec) : undefined,
+        maxAttempts: body.maxAttempts !== undefined ? Number(body.maxAttempts) : undefined,
+      });
+    }),
+  });
+
   /* ==================== STALWART @aitown.tv OUTBOUND OUTBOX ==================== */
 
   http.route({
@@ -1235,6 +1248,30 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
     handler: withAdminAuth((ctx, _req, token) =>
       ctx.runQuery((api.geo as any).stalwartOutbox.getStalwartHealth, { token }),
     ),
+  });
+
+  http.route({
+    path: '/admin-api/comms/stalwart/reclaim-stale',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation((api.geo as any).stalwartOutbox.reclaimStaleStalwartClaims, {
+        token,
+        staleAfterMs: body.staleAfterMs !== undefined ? Number(body.staleAfterMs) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/stalwart/reset-brake',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      return ctx.runMutation((api.geo as any).stalwartOutbox.resetStalwartBounceBrake, {
+        token,
+        resetBy: typeof body.resetBy === 'string' ? body.resetBy : undefined,
+      });
+    }),
   });
 
   /* ==================== DMARC / TLS-RPT DELIVERABILITY ==================== */

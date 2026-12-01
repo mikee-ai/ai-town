@@ -1,5 +1,11 @@
 import { v } from 'convex/values';
-import { mutation, query, type DatabaseReader, type DatabaseWriter } from '../_generated/server';
+import {
+  internalMutation,
+  mutation,
+  query,
+  type DatabaseReader,
+  type DatabaseWriter,
+} from '../_generated/server';
 import { requireAdminToken, resolveResident } from './admin';
 import {
   canLaunchCharacterComputer,
@@ -31,6 +37,10 @@ const MAX_OUTPUT_CHARS = 8000;
 const MAX_ERROR_CHARS = 2000;
 const DEFAULT_JOB_LIMIT = 30;
 const MAX_JOB_LIMIT = 100;
+/** A claim counts as stuck when it is older than the job's timeout plus this grace. */
+const STALE_JOB_GRACE_SEC = 60;
+/** A reclaimed job is retried once, then failed so it cannot wedge the pool. */
+const MAX_RECLAIM_ATTEMPTS = 2;
 
 function clampLimit(value: number | undefined): number {
   const n = Math.floor(value ?? DEFAULT_JOB_LIMIT);
@@ -357,6 +367,117 @@ export const characterComputersHandlers = {
     };
   },
 
+  /**
+   * Crash recovery: reclaim `claimed`/`running` jobs whose worker went silent past
+   * (timeoutSec + graceSec). Stale jobs are requeued once (attempts < maxAttempts)
+   * and failed afterwards, and the owning computer is returned to `idle` so the
+   * 15-PC pool is never permanently wedged.
+   *
+   * `nextJobStatus` is intentionally bypassed: a crashed worker never reported a
+   * transition, so the normal state machine would reject `running -> requeue`.
+   */
+  async reclaimStaleComputerJobs(
+    db: DatabaseWriter,
+    args: { nowMs?: number; graceSec?: number; maxAttempts?: number },
+  ) {
+    const nowMs = args.nowMs ?? Date.now();
+    const graceSec = Math.max(0, Math.floor(args.graceSec ?? STALE_JOB_GRACE_SEC));
+    const maxAttempts = Math.max(1, Math.floor(args.maxAttempts ?? MAX_RECLAIM_ATTEMPTS));
+
+    const candidates = [
+      ...(await db
+        .query('characterComputerJobs')
+        .withIndex('status', (q) => q.eq('status', 'claimed'))
+        .collect()),
+      ...(await db
+        .query('characterComputerJobs')
+        .withIndex('status', (q) => q.eq('status', 'running'))
+        .collect()),
+    ];
+
+    const reclaimed: Array<{
+      jobId: string;
+      channelNumber: number;
+      previousStatus: string;
+      status: 'queued' | 'failed';
+      attempts: number;
+      staleForMs: number;
+    }> = [];
+
+    for (const job of candidates as any[]) {
+      const lastProgressAt =
+        job.startedAt ?? job.claimedAt ?? job.updatedAt ?? job.createdAt ?? 0;
+      const deadlineMs = (Number(job.timeoutSec) + graceSec) * 1000;
+      const staleForMs = nowMs - lastProgressAt;
+      if (!Number.isFinite(staleForMs) || staleForMs <= deadlineMs) continue;
+
+      const attempts = job.attempts ?? 0;
+      const status: 'queued' | 'failed' = attempts < maxAttempts ? 'queued' : 'failed';
+
+      if (status === 'queued') {
+        await db.patch(job._id, {
+          status: 'queued',
+          workerId: undefined,
+          claimedAt: undefined,
+          startedAt: undefined,
+          updatedAt: nowMs,
+        });
+      } else {
+        await db.patch(job._id, {
+          status: 'failed',
+          finishedAt: nowMs,
+          exitCode: 1,
+          error: `reclaimed: no worker progress for ${Math.round(staleForMs / 1000)}s (timeout ${job.timeoutSec}s + ${graceSec}s grace)`.slice(
+            0,
+            MAX_ERROR_CHARS,
+          ),
+          updatedAt: nowMs,
+        });
+      }
+
+      reclaimed.push({
+        jobId: job.jobId,
+        channelNumber: job.channelNumber,
+        previousStatus: job.status,
+        status,
+        attempts,
+        staleForMs,
+      });
+    }
+
+    const reclaimedIds = new Set(reclaimed.map((r) => r.jobId));
+    const channelNumbers = Array.from(new Set(reclaimed.map((r) => r.channelNumber)));
+    let computersIdled = 0;
+    for (const channelNumber of channelNumbers) {
+      const computer = await loadComputer(db, channelNumber);
+      if (!computer) continue;
+      const activeJobId = String(computer.activeJobId ?? '');
+      const lastJobId = String(computer.lastJobId ?? '');
+      const ownsReclaimedJob =
+        reclaimedIds.has(activeJobId) ||
+        (computer.status === 'running' && reclaimedIds.has(lastJobId));
+      if (!ownsReclaimedJob) continue;
+      await db.patch(computer._id, {
+        status: 'idle',
+        activeJobId: undefined,
+        updatedAt: nowMs,
+      });
+      computersIdled += 1;
+    }
+
+    return {
+      ok: true as const,
+      nowMs,
+      graceSec,
+      maxAttempts,
+      reclaimedCount: reclaimed.length,
+      requeuedCount: reclaimed.filter((r) => r.status === 'queued').length,
+      failedCount: reclaimed.filter((r) => r.status === 'failed').length,
+      computersIdled,
+      reclaimed,
+    };
+  },
+
   async listComputerJobs(
     db: DatabaseReader,
     args: { channelNumber?: number; status?: string; limit?: number },
@@ -454,5 +575,28 @@ export const listComputerJobs = query({
   handler: async (ctx, args) => {
     requireAdminToken(args.token);
     return await characterComputersHandlers.listComputerJobs(ctx.db, args);
+  },
+});
+
+export const reclaimStaleComputerJobs = mutation({
+  args: {
+    token: v.string(),
+    graceSec: v.optional(v.number()),
+    maxAttempts: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token);
+    return await characterComputersHandlers.reclaimStaleComputerJobs(ctx.db, {
+      graceSec: args.graceSec,
+      maxAttempts: args.maxAttempts,
+    });
+  },
+});
+
+/** Cron entrypoint (convex/crons.ts) — no admin token needed inside the deployment. */
+export const reclaimStaleComputerJobsInternal = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    return await characterComputersHandlers.reclaimStaleComputerJobs(ctx.db, {});
   },
 });

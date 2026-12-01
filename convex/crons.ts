@@ -107,6 +107,22 @@ crons.daily(
   {},
 );
 
+// Autonomy wave 2: reclaim computer jobs stuck past (timeoutSec + 60s) and idle their PC.
+crons.interval(
+  'reclaim stale computer jobs',
+  { minutes: 10 },
+  (internal.geo as any).characterComputers.reclaimStaleComputerJobsInternal,
+  {},
+);
+
+// Autonomy wave 2: requeue Stalwart outbox rows claimed >10 min ago by a dead mail daemon.
+crons.interval(
+  'reclaim stale stalwart claims',
+  { minutes: 10 },
+  (internal.geo as any).stalwartOutbox.reclaimStaleStalwartClaimsInternal,
+  {},
+);
+
 export default crons;
 
 const TablesToVacuum: TableNames[] = [

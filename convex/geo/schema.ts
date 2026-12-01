@@ -805,6 +805,18 @@ export const geoTables = {
     .index('statusCreatedAt', ['status', 'createdAt']),
 
   /**
+   * Stalwart outbound brake state. Single row (`key = 'stalwart_outbox_brake'`) holding the
+   * operator `brakeResetAt` cutoff: deliveries finished before it no longer count toward
+   * the 3% hard-bounce / 0.1% complaint brake.
+   */
+  stalwartBrakeState: defineTable({
+    key: v.string(),
+    brakeResetAt: v.number(),
+    updatedAt: v.number(),
+    updatedBy: v.string(),
+  }).index('key', ['key']),
+
+  /**
    * Self-hosted DMARC aggregate + TLS-RPT summaries (US-005). One row per ingested
    * report (deduplicated by `reportId`); counters only, never raw report XML.
    */

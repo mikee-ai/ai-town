@@ -1,5 +1,11 @@
 import { v } from 'convex/values';
-import { mutation, query, type DatabaseReader, type DatabaseWriter } from '../_generated/server';
+import {
+  internalMutation,
+  mutation,
+  query,
+  type DatabaseReader,
+  type DatabaseWriter,
+} from '../_generated/server';
 import { requireAdminToken, resolveResident } from './admin';
 import { characterWorkspacePaths } from './characterComputersLogic';
 import {
@@ -24,6 +30,10 @@ const MAX_SUBJECT_CHARS = 200;
 const MAX_BODY_CHARS = 50_000;
 const MAX_SMTP_RESPONSE_CHARS = 500;
 const MAX_ERROR_CHARS = 1000;
+/** A claim with no ack inside this window is considered abandoned by the mail daemon. */
+export const STALE_CLAIM_MS = 10 * 60_000;
+/** Singleton row key in `stalwartBrakeState` holding the operator reset cutoff. */
+export const BRAKE_STATE_KEY = 'stalwart_outbox_brake';
 
 const ACK_STATUSES = ['sent', 'bounced', 'complained', 'failed'] as const;
 type AckStatus = (typeof ACK_STATUSES)[number];
@@ -36,17 +46,34 @@ async function rowsByStatus(db: DatabaseReader, status: string): Promise<any[]> 
     .collect();
 }
 
-/** Brake inputs: terminal attempts = sent + bounced + complained. */
+/**
+ * Operator-set cutoff: deliveries finished before `brakeResetAt` no longer count
+ * toward the brake, so an acknowledged bad batch cannot keep claims frozen.
+ */
+async function loadBrakeResetAt(db: DatabaseReader): Promise<number> {
+  const row = await db
+    .query('stalwartBrakeState')
+    .withIndex('key', (q) => q.eq('key', BRAKE_STATE_KEY))
+    .first();
+  return Number(row?.brakeResetAt ?? 0);
+}
+
+/** Brake inputs: terminal attempts = sent + bounced + complained since the last reset. */
 async function loadBrake(db: DatabaseReader): Promise<BounceBrakeResult> {
-  const [sent, bounced, complained] = await Promise.all([
+  const [sent, bounced, complained, brakeResetAt] = await Promise.all([
     rowsByStatus(db, 'sent'),
     rowsByStatus(db, 'bounced'),
     rowsByStatus(db, 'complained'),
+    loadBrakeResetAt(db),
   ]);
+  const counted = (rows: any[]) => rows.filter((r) => Number(r.updatedAt ?? 0) >= brakeResetAt);
+  const sentInWindow = counted(sent);
+  const bouncedInWindow = counted(bounced);
+  const complainedInWindow = counted(complained);
   return evaluateBounceBrake({
-    sentCount: sent.length + bounced.length + complained.length,
-    hardBounceCount: bounced.filter((r) => r.bounceType === 'hard').length,
-    complaintCount: complained.length,
+    sentCount: sentInWindow.length + bouncedInWindow.length + complainedInWindow.length,
+    hardBounceCount: bouncedInWindow.filter((r) => r.bounceType === 'hard').length,
+    complaintCount: complainedInWindow.length,
   });
 }
 
@@ -338,6 +365,115 @@ export const stalwartOutboxHandlers = {
     };
   },
 
+  /**
+   * Crash recovery: requeue rows claimed more than `staleAfterMs` (default 10 min) ago.
+   * The mail daemon may have died mid-send, so the row goes back to `queued` with its
+   * claim cleared; `attempts` is preserved so poison mail still shows up in the queue.
+   */
+  async reclaimStaleStalwartClaims(
+    db: DatabaseWriter,
+    args: { staleAfterMs?: number; nowMs?: number },
+  ) {
+    const nowMs = args.nowMs ?? Date.now();
+    const staleAfterMs = Math.max(1000, Math.floor(args.staleAfterMs ?? STALE_CLAIM_MS));
+    const claimedRows = await rowsByStatus(db, 'claimed');
+
+    const reclaimed: Array<{
+      mailId: string;
+      channelNumber: number;
+      workerId: string | null;
+      attempts: number;
+      claimedAt: number;
+      staleForMs: number;
+    }> = [];
+
+    for (const row of claimedRows) {
+      const claimedAt = Number(row.claimedAt ?? row.updatedAt ?? row.createdAt ?? 0);
+      const staleForMs = nowMs - claimedAt;
+      if (!Number.isFinite(staleForMs) || staleForMs < staleAfterMs) continue;
+
+      await db.patch(row._id, {
+        status: 'queued',
+        workerId: undefined,
+        claimedAt: undefined,
+        error: `reclaimed stale claim: worker ${
+          row.workerId ?? 'unknown'
+        } silent for ${Math.round(staleForMs / 1000)}s`.slice(0, MAX_ERROR_CHARS),
+        updatedAt: nowMs,
+      });
+
+      reclaimed.push({
+        mailId: row.mailId,
+        channelNumber: row.channelNumber,
+        workerId: row.workerId ?? null,
+        attempts: row.attempts ?? 0,
+        claimedAt,
+        staleForMs,
+      });
+    }
+
+    return {
+      ok: true as const,
+      nowMs,
+      staleAfterMs,
+      reclaimedCount: reclaimed.length,
+      reclaimed,
+    };
+  },
+
+  /**
+   * Operator brake reset: resolves every open `stalwart_bounce_brake` alert and records
+   * `brakeResetAt`, the cutoff before which prior bounces/complaints no longer count.
+   * New bounces after the reset re-trip the brake normally.
+   */
+  async resetStalwartBounceBrake(
+    db: DatabaseWriter,
+    args: { nowMs?: number; resetBy?: string },
+  ) {
+    const nowMs = args.nowMs ?? Date.now();
+    const resetBy = (args.resetBy ?? 'operator').trim().slice(0, 120) || 'operator';
+
+    const existing = await db
+      .query('stalwartBrakeState')
+      .withIndex('key', (q) => q.eq('key', BRAKE_STATE_KEY))
+      .first();
+    if (existing) {
+      await db.patch(existing._id, { brakeResetAt: nowMs, updatedAt: nowMs, updatedBy: resetBy });
+    } else {
+      await db.insert('stalwartBrakeState', {
+        key: BRAKE_STATE_KEY,
+        brakeResetAt: nowMs,
+        updatedAt: nowMs,
+        updatedBy: resetBy,
+      });
+    }
+
+    const openAlerts = await db
+      .query('operatorAlerts')
+      .withIndex('statusTime', (q) => q.eq('status', 'open'))
+      .collect();
+    const brakeAlerts = openAlerts.filter((a: any) => a.category === BRAKE_ALERT_CATEGORY);
+    for (const alert of brakeAlerts as any[]) {
+      await db.patch(alert._id, {
+        status: 'resolved',
+        resolvedAt: nowMs,
+        resolvedBy: resetBy,
+        updatedAt: nowMs,
+      });
+    }
+
+    const brake = await loadBrake(db);
+    return {
+      ok: true as const,
+      brakeResetAt: nowMs,
+      resetBy,
+      resolvedAlerts: brakeAlerts.length,
+      alertIds: brakeAlerts.map((a: any) => String(a._id)),
+      tripped: brake.tripped,
+      brake,
+    };
+  },
+
   async getStalwartHealth(db: DatabaseReader) {
     const brake = await loadBrake(db);
     const [queued, claimed, failed, cancelled] = await Promise.all([
@@ -417,5 +553,33 @@ export const getStalwartHealth = query({
   handler: async (ctx, args) => {
     requireAdminToken(args.token);
     return await stalwartOutboxHandlers.getStalwartHealth(ctx.db);
+  },
+});
+
+export const reclaimStaleStalwartClaims = mutation({
+  args: { token: v.string(), staleAfterMs: v.optional(v.number()) },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token);
+    return await stalwartOutboxHandlers.reclaimStaleStalwartClaims(ctx.db, {
+      staleAfterMs: args.staleAfterMs,
+    });
+  },
+});
+
+export const resetStalwartBounceBrake = mutation({
+  args: { token: v.string(), resetBy: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token);
+    return await stalwartOutboxHandlers.resetStalwartBounceBrake(ctx.db, {
+      resetBy: args.resetBy,
+    });
+  },
+});
+
+/** Cron entrypoint (convex/crons.ts) — no admin token needed inside the deployment. */
+export const reclaimStaleStalwartClaimsInternal = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    return await stalwartOutboxHandlers.reclaimStaleStalwartClaims(ctx.db, {});
   },
 });

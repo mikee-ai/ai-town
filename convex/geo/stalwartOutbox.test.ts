@@ -535,3 +535,190 @@ describe('stalwart outbox handlers (US-004)', () => {
     expect(trippedHealth.deliverability.sampled).toBe(true);
   });
 });
+
+/* ============================================================
+ * US-001: stale-claim reclaimer + operator brake reset.
+ * ============================================================ */
+
+describe('stale claim reclaim & bounce brake reset (US-001)', () => {
+  test('requeues claims older than 10 minutes and leaves fresh claims alone', async () => {
+    const { db, rows } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      stalwartOutbox: [
+        {
+          _id: 'stalwartOutbox:stale',
+          mailId: 'ch0110-mail-0001',
+          channelNumber: 110,
+          status: 'claimed',
+          attempts: 1,
+          workerId: 'outbox-daemon-eq',
+          claimedAt: NOW - 11 * 60_000,
+          createdAt: NOW - 20 * 60_000,
+          updatedAt: NOW - 11 * 60_000,
+        },
+        {
+          _id: 'stalwartOutbox:fresh',
+          mailId: 'ch0110-mail-0002',
+          channelNumber: 110,
+          status: 'claimed',
+          attempts: 1,
+          workerId: 'outbox-daemon-eq',
+          claimedAt: NOW - 60_000,
+          createdAt: NOW - 5 * 60_000,
+          updatedAt: NOW - 60_000,
+        },
+      ],
+    });
+
+    const res = await stalwartOutboxHandlers.reclaimStaleStalwartClaims(db, { nowMs: NOW });
+    expect(res.ok).toBe(true);
+    expect(res.staleAfterMs).toBe(10 * 60_000);
+    expect(res.reclaimedCount).toBe(1);
+    expect(res.reclaimed[0].mailId).toBe('ch0110-mail-0001');
+    expect(res.reclaimed[0].workerId).toBe('outbox-daemon-eq');
+
+    const stale = rows.stalwartOutbox.find((r) => r.mailId === 'ch0110-mail-0001');
+    expect(stale?.status).toBe('queued');
+    expect(stale?.claimedAt).toBeUndefined();
+    expect(stale?.workerId).toBeUndefined();
+    expect(stale?.attempts).toBe(1);
+    expect(stale?.error).toContain('reclaimed stale claim');
+
+    const fresh = rows.stalwartOutbox.find((r) => r.mailId === 'ch0110-mail-0002');
+    expect(fresh?.status).toBe('claimed');
+    expect(fresh?.claimedAt).toBe(NOW - 60_000);
+
+    // The reclaimed row is claimable again by a restarted daemon.
+    const reclaimed = await stalwartOutboxHandlers.claimStalwartOutbox(db, {
+      workerId: 'outbox-daemon-restarted',
+      nowMs: NOW + 1000,
+    });
+    expect(reclaimed.ok).toBe(true);
+    if (!reclaimed.ok) throw new Error('claim failed');
+    expect(reclaimed.job.mailId).toBe('ch0110-mail-0001');
+    expect(reclaimed.job.attempts).toBe(2);
+  });
+
+  test('reclaim is a no-op with nothing claimed', async () => {
+    const { db } = makeFakeDb({});
+    const res = await stalwartOutboxHandlers.reclaimStaleStalwartClaims(db, { nowMs: NOW });
+    expect(res.reclaimedCount).toBe(0);
+    expect(res.reclaimed).toEqual([]);
+  });
+
+  test('resetStalwartBounceBrake resolves the alert, records a cutoff, and unfreezes claims', async () => {
+    const { db, rows } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      stalwartOutbox: historySeed(40, 2),
+    });
+
+    // 2/42 hard bounces = 4.76% -> brake tripped and an alert raised.
+    const blocked = await stalwartOutboxHandlers.claimStalwartOutbox(db, {
+      workerId: 'w1',
+      nowMs: NOW,
+    });
+    expect(blocked.ok).toBe(false);
+    if (blocked.ok) throw new Error('brake should have blocked the claim');
+    expect(blocked.tripped).toBe(true);
+    expect(rows.operatorAlerts).toHaveLength(1);
+
+    const reset = await stalwartOutboxHandlers.resetStalwartBounceBrake(db, {
+      nowMs: NOW + 5000,
+      resetBy: 'mikee',
+    });
+    expect(reset.ok).toBe(true);
+    expect(reset.brakeResetAt).toBe(NOW + 5000);
+    expect(reset.resolvedAlerts).toBe(1);
+    expect(reset.tripped).toBe(false);
+
+    const alert = rows.operatorAlerts[0];
+    expect(alert.status).toBe('resolved');
+    expect(alert.resolvedAt).toBe(NOW + 5000);
+    expect(alert.resolvedBy).toBe('mikee');
+
+    expect(rows.stalwartBrakeState).toHaveLength(1);
+    expect(rows.stalwartBrakeState[0].key).toBe('stalwart_outbox_brake');
+    expect(rows.stalwartBrakeState[0].brakeResetAt).toBe(NOW + 5000);
+
+    // Health no longer counts the pre-reset bounces.
+    const health = await stalwartOutboxHandlers.getStalwartHealth(db);
+    expect(health.tripped).toBe(false);
+    expect(health.deliverability.hardBounceCount).toBe(0);
+    expect(health.deliverability.sentCount).toBe(0);
+
+    // Enqueue + claim flow again.
+    const enqueued = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
+      channelNumber: 110,
+      toAddress: 'neighbor@example.com',
+      subject: 'back online',
+      body: 'queue resumed after the brake reset',
+      nowMs: NOW + 6000,
+    });
+    if (!enqueued.ok) throw new Error('enqueue failed');
+    const claimed = await stalwartOutboxHandlers.claimStalwartOutbox(db, {
+      workerId: 'w1',
+      nowMs: NOW + 7000,
+    });
+    expect(claimed.ok).toBe(true);
+    if (!claimed.ok) throw new Error('claim should succeed after the reset');
+    expect(claimed.job.mailId).toBe(enqueued.mailId);
+
+    // Deliveries recorded AFTER the cutoff count again: 20 clean sends + 1 new hard
+    // bounce = 1/21 = 4.76% > 3% -> the brake re-trips on fresh evidence.
+    for (let i = 0; i < 20; i++) {
+      await db.insert('stalwartOutbox', {
+        mailId: `ch0110-mail-after-${i}`,
+        channelNumber: 110,
+        status: 'sent',
+        attempts: 1,
+        createdAt: NOW + 8000,
+        updatedAt: NOW + 8000,
+      });
+    }
+    const bad = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
+      channelNumber: 110,
+      toAddress: 'gone@example.com',
+      subject: 'hello',
+      body: 'are you there?',
+      nowMs: NOW + 9000,
+    });
+    if (!bad.ok) throw new Error('enqueue failed');
+    const badClaim = await stalwartOutboxHandlers.claimStalwartOutbox(db, {
+      workerId: 'w1',
+      nowMs: NOW + 9500,
+    });
+    if (!badClaim.ok) throw new Error('claim failed');
+    const acked = await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+      mailId: bad.mailId,
+      status: 'bounced',
+      bounceType: 'hard',
+      smtpCode: 550,
+      smtpResponse: '550 5.1.1 User unknown',
+      nowMs: NOW + 10_000,
+    });
+    expect(acked.ok).toBe(true);
+    if (!acked.ok) throw new Error('ack failed');
+    expect(acked.brake.tripped).toBe(true);
+
+    const afterReset = await stalwartOutboxHandlers.getStalwartHealth(db);
+    expect(afterReset.deliverability.hardBounceCount).toBe(1);
+    expect(afterReset.deliverability.sentCount).toBe(21);
+    expect(afterReset.tripped).toBe(true);
+  });
+
+  test('a reset with no open alert is still recorded and idempotent', async () => {
+    const { db, rows } = makeFakeDb({});
+    const first = await stalwartOutboxHandlers.resetStalwartBounceBrake(db, { nowMs: NOW });
+    expect(first.resolvedAlerts).toBe(0);
+    expect(first.tripped).toBe(false);
+
+    const second = await stalwartOutboxHandlers.resetStalwartBounceBrake(db, {
+      nowMs: NOW + 60_000,
+      resetBy: 'mikee',
+    });
+    expect(second.resolvedAlerts).toBe(0);
+    expect(rows.stalwartBrakeState).toHaveLength(1);
+    expect(rows.stalwartBrakeState[0].brakeResetAt).toBe(NOW + 60_000);
+    expect(rows.stalwartBrakeState[0].updatedBy).toBe('mikee');
+  });
+});
