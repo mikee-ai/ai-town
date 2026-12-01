@@ -805,6 +805,31 @@ export const geoTables = {
     .index('statusCreatedAt', ['status', 'createdAt']),
 
   /**
+   * Self-hosted DMARC aggregate + TLS-RPT summaries (US-005). One row per ingested
+   * report (deduplicated by `reportId`); counters only, never raw report XML.
+   */
+  emailDeliverabilityReports: defineTable({
+    reportId: v.string(),
+    reportType: v.string(), // 'dmarc_aggregate' | 'tls_rpt'
+    orgName: v.string(),
+    domain: v.string(),
+    reporterEmail: v.optional(v.string()),
+    dateRangeBegin: v.optional(v.number()),
+    dateRangeEnd: v.optional(v.number()),
+    totalMessages: v.number(),
+    spfPassCount: v.number(),
+    dkimPassCount: v.number(),
+    dmarcAlignedCount: v.number(),
+    tlsSuccessCount: v.number(),
+    tlsFailureCount: v.number(),
+    receivedAt: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('reportType', ['reportType'])
+    .index('receivedAt', ['receivedAt']),
+
+  /**
    * Queued/claimed/completed tasks for per-character computers (US-001/US-002).
    * `status` follows queued -> claimed -> running -> completed | failed (see nextJobStatus).
    */

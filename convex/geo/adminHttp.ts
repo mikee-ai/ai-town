@@ -1236,4 +1236,52 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
       ctx.runQuery((api.geo as any).stalwartOutbox.getStalwartHealth, { token }),
     ),
   });
+
+  /* ==================== DMARC / TLS-RPT DELIVERABILITY ==================== */
+
+  http.route({
+    path: '/admin-api/email/deliverability/ingest',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const num = (value: unknown) => (value === undefined || value === null ? undefined : Number(value));
+      return ctx.runMutation((api.geo as any).deliverability.ingestDeliverabilityReport, {
+        token,
+        reportType: String(body.reportType ?? body.type ?? ''),
+        reportId: body.reportId !== undefined ? String(body.reportId) : undefined,
+        orgName: body.orgName !== undefined ? String(body.orgName) : undefined,
+        domain: body.domain !== undefined ? String(body.domain) : undefined,
+        reporterEmail: body.reporterEmail !== undefined ? String(body.reporterEmail) : undefined,
+        dateRangeBegin: num(body.dateRangeBegin),
+        dateRangeEnd: num(body.dateRangeEnd),
+        totalMessages: num(body.totalMessages),
+        spfPassCount: num(body.spfPassCount),
+        dkimPassCount: num(body.dkimPassCount),
+        dmarcAlignedCount: num(body.dmarcAlignedCount),
+        tlsSuccessCount: num(body.tlsSuccessCount),
+        tlsFailureCount: num(body.tlsFailureCount),
+        receivedAt: num(body.receivedAt),
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/email/deliverability/summary',
+    method: 'GET',
+    handler: withAdminAuth((ctx, req, token) => {
+      const params = new URL(req.url).searchParams;
+      const sinceMsRaw = params.get('sinceMs');
+      const daysRaw = params.get('days');
+      let sinceMs: number | undefined;
+      if (sinceMsRaw !== null && Number.isFinite(Number(sinceMsRaw))) {
+        sinceMs = Number(sinceMsRaw);
+      } else if (daysRaw !== null && Number.isFinite(Number(daysRaw))) {
+        sinceMs = Date.now() - Number(daysRaw) * 86_400_000;
+      }
+      return ctx.runQuery((api.geo as any).deliverability.getDeliverabilitySummary, {
+        token,
+        sinceMs,
+      });
+    }),
+  });
 }

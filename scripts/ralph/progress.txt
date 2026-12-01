@@ -71,3 +71,19 @@ Started: 2026-12-01
   - Brake denominator is terminal attempts = `sent` + `bounced` + `complained`; `complained` is a real status now (schema comment updated) and counts toward complaints, not hard bounces.
   - US-007 daemon should send `{ mailId, status, bounceType, smtpCode, smtpResponse, channelNumber }` to `/admin-api/comms/stalwart/ack`; `claimed` rows with no ack are re-claimable only if explicitly requeued (no auto-timeout yet).
 ---
+
+## 2026-12-01 15:35 - US-005
+- Added `emailDeliverabilityReports` to `geoTables` in `convex/geo/schema.ts` (counters only, no raw XML): `reportId`, `reportType` ('dmarc_aggregate' | 'tls_rpt'), `orgName`, `domain`, `reporterEmail?`, `dateRangeBegin?`, `dateRangeEnd?`, `totalMessages`, `spfPassCount`, `dkimPassCount`, `dmarcAlignedCount`, `tlsSuccessCount`, `tlsFailureCount`, `receivedAt`, `createdAt`, `updatedAt`; indexes `reportType`, `receivedAt`.
+- Created `convex/geo/deliverabilityLogic.ts`: `summarizeDeliverabilityReports(reports)` -> `{ reportCount, dmarcReportCount, tlsReportCount, totalMessages, spf/dkim/dmarc counts+rates, tlsSessionCount, tlsSuccessRate, healthGrade, reasons, hasData }`. DMARC messages and TLS sessions are folded separately; pass counts are clamped to each report's `totalMessages`.
+  - Grade = worst of the graded dimensions: DMARC alignment (when messages > 0) and TLS success (when sessions > 0). `>= 0.98` healthy, `>= 0.90` warning, else critical. No data -> `warning` (`hasData: false`), never a false "healthy".
+- Created `convex/geo/deliverability.ts`: `deliverabilityHandlers.ingestDeliverabilityReport` (validates reportType + non-negative finite counts, derives a deterministic `reportId` when omitted, upserts by `reportId` within the `reportType` index) and `getDeliverabilitySummary` (latest 5000 rows via `receivedAt` desc, optional `sinceMs` window). Thin Convex `mutation`/`query` exports gated by `requireAdminToken(args.token)`.
+- Wired `POST /admin-api/email/deliverability/ingest` and `GET /admin-api/email/deliverability/summary` (accepts `?sinceMs=` or `?days=`) at the end of `registerAdminHttpRoutes` via `(api.geo as any).deliverability.*`.
+- Created `convex/geo/deliverability.test.ts` (12 tests): thresholds, empty state, healthy/warning/critical grades, 98%/90% boundaries, multi-report folding + clamp of over-reported/negative counts, TLS-only grading, ingest->summary, reportId replay upsert, fail-closed validation, sinceMs window.
+- Files changed: `convex/geo/schema.ts`, `convex/geo/deliverabilityLogic.ts` (new), `convex/geo/deliverability.ts` (new), `convex/geo/deliverability.test.ts` (new), `convex/geo/adminHttp.ts`.
+- Checks: `bun test convex/geo/deliverability.test.ts` -> 12 pass / 0 fail; `npx tsc --noEmit` -> exit 0.
+- **Learnings for future iterations:**
+  - TLS-RPT rows must never contribute to `totalMessages`/SPF/DKIM/DMARC rates — only `dmarc_aggregate` rows do. Keep the two folds separate.
+  - Grade thresholds are inclusive (`>= 0.98` healthy, `>= 0.90` warning); a test that expects a DMARC *reason* needs alignment strictly below 98%, e.g. 195/200 = 97.5%.
+  - `receivedAt` is the ingest/mailbox time used by the summary window; `dateRangeBegin/End` is the reporter's own reporting period. The ingest route maps `sinceMs`/`days` query params -> `sinceMs` before calling the Convex query.
+  - Dedupe is by `reportId` scoped to a `reportType` index scan; replaying a report patches counters in place (no duplicate message counts).
+---
