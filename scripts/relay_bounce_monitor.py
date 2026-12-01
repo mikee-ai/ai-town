@@ -32,8 +32,8 @@ import urllib.request
 from typing import Any, Iterable, Mapping, Sequence
 
 DEFAULT_BOUNCE_THRESHOLD = 0.03
-DEFAULT_NTFY_URL = "https://ntfy.sh"
-DEFAULT_NTFY_TOPIC = "dealradar-ntfy"
+DEFAULT_NTFY_URL = "http://127.0.0.1:8486"
+DEFAULT_NTFY_TOPIC = "aitown-alerts"
 NTFY_TIMEOUT_SEC = 10.0
 GMAIL_DOMAINS = ("gmail.com", "googlemail.com")
 

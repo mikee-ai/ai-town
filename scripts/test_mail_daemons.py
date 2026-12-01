@@ -157,7 +157,7 @@ class AlertTests(unittest.TestCase):
         summary = monitor.parse_postfix_log_lines([SENT_LINE] * 30 + [HARD_BOUNCE_LINE])
         request = monitor.build_ntfy_request(summary)
         self.assertIsNotNone(request)
-        self.assertEqual(request.full_url, "https://ntfy.sh/dealradar-ntfy")
+        self.assertEqual(request.full_url, "http://127.0.0.1:8486/aitown-alerts")
         self.assertEqual(request.get_method(), "POST")
         self.assertEqual(request.get_header("Title"), "aitown.tv relay bounce alert")
         self.assertIn(b"hard bounce rate", request.data)
@@ -177,7 +177,7 @@ class AlertTests(unittest.TestCase):
         result = monitor.emit_ntfy(summary, opener=opener)
         self.assertTrue(result["sent"])
         self.assertEqual(result["status"], 200)
-        self.assertEqual(captured["url"], "https://ntfy.sh/dealradar-ntfy")
+        self.assertEqual(captured["url"], "http://127.0.0.1:8486/aitown-alerts")
 
     def test_emit_ntfy_swallows_network_errors(self):
         summary = monitor.parse_postfix_log_lines([SENT_LINE] * 30 + [HARD_BOUNCE_LINE])

@@ -245,8 +245,11 @@ def build_docker_command(
         f"A0_PROMPT={prompt}",
         "-e",
         f"A0_MODE={mode}",
-        image,
     ]
+    if mode == "shell":
+        command += ["--entrypoint", "/bin/bash", image, "-c", prompt]
+    else:
+        command.append(image)
     return command
 
 
