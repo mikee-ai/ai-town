@@ -93,8 +93,8 @@
         "Typecheck passes: npx tsc --noEmit"
       ],
       "priority": 6,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "scripts/computer_orchestrator.py (workspace provisioning, hardened docker run, Convex claim/complete, dry-run) + 32 unittest cases in scripts/test_computer_orchestrator.py"
     },
     {
       "id": "US-007",

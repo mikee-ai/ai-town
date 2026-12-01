@@ -87,3 +87,21 @@ Started: 2026-12-01
   - `receivedAt` is the ingest/mailbox time used by the summary window; `dateRangeBegin/End` is the reporter's own reporting period. The ingest route maps `sinceMs`/`days` query params -> `sinceMs` before calling the Convex query.
   - Dedupe is by `reportId` scoped to a `reportType` index scan; replaying a report patches counters in place (no duplicate message counts).
 ---
+
+## 2026-12-01 15:45 - US-006
+- Created `scripts/computer_orchestrator.py` (stdlib only, no deps): the worker daemon for `characterComputerJobs`.
+  - `workspace_paths(channel, base_dir)` -> `/home/mikee/aitown-computers/chXXXX/{work_dir,memory,browser-profile,knowledge}` (channels 1..1620 only, mirrors `characterWorkspacePaths` in `convex/geo/characterComputersLogic.ts`); `provision_workspace` creates the four dirs `0700` and is idempotent.
+  - `build_docker_command` -> `docker run --rm --name aitown-chXXXX --memory=512m --memory-swap=512m --cpus=0.5 --pids-limit=256 --security-opt=no-new-privileges --cap-drop=ALL`, `--network=none` when networking is off, 4 `type=bind` mounts onto `/a0/...`, `-w /a0/work_dir`, optional `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` forwarded from the env, prompt/mode via `A0_PROMPT`/`A0_MODE` env (no invented image CLI flags). Memory clamped 128..512 MiB, CPUs to <= 0.5.
+  - `run_docker` normalizes results: `{exit_code, output (8k cap), error (2k cap)}`, timeout -> exit 124, missing docker -> 127, everything redacted.
+  - `ComputerClient` posts to `/admin-api/computer/claim` and `/admin-api/computer/complete` with `X-Admin-Token`; `claim_payload`/`complete_payload` are pure and unit-tested. `claim_and_run_once` = claim (no job -> `{claimed: false}`) -> run -> complete.
+  - CLI: `--ch N --prompt TEXT [--dry-run]` runs one local job; `--once` polls Convex; dry-run creates nothing and calls nothing. Token from `AITOWN_ADMIN_TOKEN`/`ADMIN_TOKEN` or `~/.aitown-admin-token` (explicit token files must be `0600`); non-loopback plain `http://` base URLs refused.
+- Created `scripts/test_computer_orchestrator.py` (32 unittest cases): slug/path formatting, invalid channels, `0700` provisioning + idempotency, dry-run touching nothing, all security flags/limits/mounts, budget clamping, `--network=none`, proxy forwarding order, credential/bearer/X-Admin-Token/known-secret redaction, dry-run without a runner call, exit 0/137/124/127 paths, token file `0600` enforcement, URL validation, claim/complete payload shaping, CLI exit codes.
+- Files changed: `scripts/computer_orchestrator.py` (new), `scripts/test_computer_orchestrator.py` (new), `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`.
+- Checks: `python3 -m unittest scripts/test_computer_orchestrator.py` -> 32 pass (exit 0); `npx tsc --noEmit` -> exit 0.
+- **Learnings for future iterations:**
+  - Python scripts in this repo are stdlib-only and live directly in `scripts/`; tests are `scripts/test_<module>.py` and import the module by inserting `Path(__file__).parent` into `sys.path` (no package, no `__init__.py`).
+  - The orchestrator passes the prompt through `A0_PROMPT`/`A0_MODE` env rather than inventing an Agent Zero CLI; if the real entrypoint differs, only that env block in `build_docker_command` and `test_image_and_prompt` change.
+  - Container mounts use `--mount type=bind,source=...,target=/a0/<dir>`; the browser profile dir on disk is `browser-profile` (hyphen) but the Python key is `browser_profile`.
+  - US-007 should follow the same shape: reuse `redact_secrets`, `load_admin_token`, `validate_base_url` from `computer_orchestrator.py` (import it; no copy-paste of the token loader).
+  - Admin token must always travel in the `X-Admin-Token` header; `convex/geo/adminHttp.ts` rejects it in query params.
+---
