@@ -12,6 +12,8 @@ Started: 2026-12-01
 - `resolveResident(ctx.db, { channelNumber })` returns `channelNumber?: number`; always normalize with `const chNum = resident.channelNumber ?? Math.floor(args.channelNumber);`.
 - `operatorAlerts` table already exists in `convex/geo/schema.ts` — inspect its exact fields in `convex/geo/schema.ts` before inserting alerts in `US-003`.
 - Follow Karpathy guidelines: keep every module minimal, surgical, zero speculative abstractions, zero secrets in code or logs.
+- New daemons should `from computer_orchestrator import OrchestratorError, load_admin_token, redact_secrets, validate_base_url` instead of re-implementing token loading/redaction; tests insert `scripts/` into `sys.path` and import both modules directly.
+- Never scrape a bare 3-digit SMTP code out of a Postfix line — relay IP octets (`142.250.1.2`) collide. Match `said: NNN`, `(NNN d.d.d` or `NNN d.d.d` only.
 ---
 
 ## 2026-12-01 14:16 - US-001
@@ -104,4 +106,20 @@ Started: 2026-12-01
   - Container mounts use `--mount type=bind,source=...,target=/a0/<dir>`; the browser profile dir on disk is `browser-profile` (hyphen) but the Python key is `browser_profile`.
   - US-007 should follow the same shape: reuse `redact_secrets`, `load_admin_token`, `validate_base_url` from `computer_orchestrator.py` (import it; no copy-paste of the token loader).
   - Admin token must always travel in the `X-Admin-Token` header; `convex/geo/adminHttp.ts` rejects it in query params.
+---
+
+## 2026-12-01 15:58 - US-007
+- Created `scripts/stalwart_outbox_daemon.py`: the `stalwartOutbox` worker (stdlib only).
+  - `outbox_claim_payload` / `outbox_ack_payload` (pure, validated: mailId required, status in sent|bounced|complained|failed, `bounceType` required when `bounced`, smtpResponse capped at 500 / error at 1000 chars) and `dry_run_report` returning the claim body plus sent/bounced ack templates.
+  - `send_job_payload` streams `{mailId, channelNumber, fromAddress, toAddress, subject, body}` as JSON on stdin to `stalwart_send.py` (default `<repo>/scripts/stalwart_send.py`, `--send-script` override); `parse_send_output` prefers a JSON line (`{"ok","smtpCode","smtpResponse"}`) and falls back to scraping `said:`/`(NNN d.d.d`/`NNN d.d.d` replies plus the exit code. Missing script -> 127, timeout -> 124, OSError -> 126.
+  - `classify_send_result`: 5xx -> `bounced/hard`, 4xx -> `bounced/soft`, ok -> `sent`, else `failed` (with a redacted error). `StalwartClient` posts claim/ack with `X-Admin-Token`; `claim_and_send_once` skips send+ack when the brake is tripped and always acks a claimed job. CLI: `--once`, `--dry-run`, `--interval-sec` (default 30), `--channel`, `--timeout-sec`.
+- Created `scripts/relay_bounce_monitor.py`: `parse_postfix_log_lines(lines)` -> `{lines_seen, sent, hard_bounces, soft_bounces, deferred_421, other_deferred, total_attempts, bounce_rate, throttled_domains, gmail_421}`; `bounce_rate = hard / (sent + hard)` (soft/deferred still in flight). `alert_reasons` fires on rate > 3% (strict) or any Gmail 421; `build_ntfy_request`/`emit_ntfy` POST plain text to `https://ntfy.sh/dealradar-ntfy` with a Title/Priority/Tags header set, swallowing network errors. CLI: `--log` (default stdin), `--threshold`, `--topic`, `--ntfy-url`, `--json`, `--dry-run`.
+- Created `scripts/test_mail_daemons.py` (41 unittest cases): 250 OK sent, 550 5.1.1 hard bounce, 421 Gmail throttling (not a bounce), 452 soft bounce, non-421 deferral, mixed-log rate math, exactly-3% vs 30/31 boundary, ntfy request URL/body/None-when-healthy/error swallowing, CLI dry-run JSON, claim/ack payload shaping + validation, JSON/plain-text/421/failed send classification, missing-script 127, stdin JSON streaming with a temp sender, claim->send->ack sent/hard/soft/failed, tripped brake and empty queue, client header/URL checks, plain-HTTP refusal, CLI dry-run without a token.
+- Files changed: `scripts/stalwart_outbox_daemon.py` (new), `scripts/relay_bounce_monitor.py` (new), `scripts/test_mail_daemons.py` (new), `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`.
+- Checks: `python3 -m unittest scripts/test_mail_daemons.py` -> 41 pass (exit 0); `npx tsc --noEmit` -> exit 0; manual pipe of 3 realistic Postfix lines -> sent=1 hard=1 deferred421=1, bounce_rate 50%, both alert reasons; daemon `--dry-run` prints claim/ack/send command.
+- **Learnings for future iterations:**
+  - `stalwart_send.py` does not exist in the repo yet. The daemon defines the contract (`--send-script`, JSON on stdin, JSON `{ok,smtpCode,smtpResponse}` on stdout, exit 0 = handed off) and fails closed with exit 127 plus a clear message when it is missing; whatever sender lands next must follow that contract or only `parse_send_output` needs to change.
+  - A deferred 421 is acknowledged as `bounced/soft` because the Convex ack has no `deferred` status; the row is terminal, so a retry needs an explicit re-enqueue.
+  - Postfix code extraction must be context-anchored (see Codebase Patterns): `142.250.1.2` contains a `250` that would otherwise be read as an OK.
+  - `bounce_rate` deliberately excludes soft bounces and 421 deferrals from both numerator and denominator; keep that when wiring the monitor output into alerts.
 ---

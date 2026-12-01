@@ -108,8 +108,8 @@
         "Typecheck passes: npx tsc --noEmit"
       ],
       "priority": 7,
-      "passes": false,
-      "notes": ""
+      "passes": true,
+      "notes": "stalwart_outbox_daemon.py (claim->send->ack, --once/--dry-run) + relay_bounce_monitor.py (parse_postfix_log_lines, ntfy dealradar-ntfy) + 41 unittest cases in scripts/test_mail_daemons.py"
     }
   ]
 }
