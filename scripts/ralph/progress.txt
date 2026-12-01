@@ -1,23 +1,26 @@
-# Ralph Progress Log
-Started: Thu Nov 26 00:51:08 EST 2026
----
+# Ralph Progress Log — Per-Character Computers & Autonomous Email Hardening
+Started: 2026-12-01
 
 ## Codebase Patterns
-- Town time is absolute sim minutes since day 0 midnight: `minuteOfDay(m)` + `dayOf(m)` from `convex/geo/geometry.ts`; `MINUTES_PER_DAY = 1440`.
-- Time is threaded down as a single `minute` prop from `src/geo/GeoApp.tsx` into every view (`TvChannelView`, `MultiCamView`, `ChannelGuide`, `MapCanvas`, `ResidentPanel`, `TownPanel`, then `SimsStage`). Override the clock in GeoApp only — do not change backend queries.
-- Mutations (`life.tuneIn`, `life.tuneInBatch`, `chat.askAgent`, `life.producerNudge`, `showbiz.postViewerChat`) take no time argument; the server uses its own `easternMinute(now)`. Any client clock override is therefore display-only by construction.
-- QA visual clock override: `?minute=<0-1439>` and optional `?day=<n>` (absolute town day, `dayOf` scale). Chip renders `PREVIEW 09:20`.
-- The whole `src/geo` tree is currently untracked on `main`; `npx tsc --noEmit` (project root) is the typecheck — there is no `npm run typecheck` script.
+- New geo modules follow the `*Logic.ts` (pure, bun-testable) + `*.ts` (Convex handlers) + `*.test.ts` split; schema tables are appended inside the `geoTables` object in `convex/geo/schema.ts` (last entry currently `characterComputerJobs`).
+- Pure policy modules are imported directly by their `*.test.ts` — no Convex runtime needed, so `bun test convex/geo/<x>.test.ts` runs in ~40ms.
+- Branch is `ralph/character-computers-and-autonomy` (already checked out from latest HEAD). Do NOT switch back to `main`.
+- Run TypeScript verification with `npx tsc --noEmit`.
+- Run Convex geo unit tests with `bun test convex/geo/<file>.test.ts` (uses `bun:test`, fast and zero-crash when tests are focused).
+- Run Python unit tests with `python3 -m unittest scripts/<file>.py`.
+- `convex/_generated/api.d.ts` is only regenerated when `convex deploy` runs against `mikee-eq`. In `convex/geo/adminHttp.ts`, call new modules under `convex/geo/` via `(api.geo as any).<module>.<fn>` (matching `operatorAlerts` and `groundedPresence`).
+- `resolveResident(ctx.db, { channelNumber })` returns `channelNumber?: number`; always normalize with `const chNum = resident.channelNumber ?? Math.floor(args.channelNumber);`.
+- `operatorAlerts` table already exists in `convex/geo/schema.ts` — inspect its exact fields in `convex/geo/schema.ts` before inserting alerts in `US-003`.
+- Follow Karpathy guidelines: keep every module minimal, surgical, zero speculative abstractions, zero secrets in code or logs.
+---
 
-## 2026-11-26 00:51 - US-001 (I3: Inspect any hour of the town day)
-- Added a QA-only visual clock override parsed from the URL: `?minute=<0-1439>` plus optional `?day=<n>`, read once at mount in `readPreviewClock()`.
-- `minute` state stays REAL town time and keeps ticking; a derived `shownMinute = viewMinute ?? minute` is what is passed to every view, so `minuteOfDay`/`dayOf`/`statusAt`/`computeSkyState`/`dayScheduleFor` all render the preview hour while tuneIn heartbeats and every mutation keep real time.
-- Added an amber `PREVIEW 09:20` chip (plus `· DAY n` when `?day` is used) in the header and in the TV video topline; header date switches to `townDate(previewDay)` when `?day` is set.
-- The shareable-URL effect (`history.replaceState`) now re-emits `minute`/`day`, so the override survives mode/channel changes and reloads.
-- Files changed: `src/geo/GeoApp.tsx`, `src/geo/TvChannelView.tsx` (new optional `previewLabel` prop + topline chip), `src/geo/geo.css` (`.tv-preview-chip`), `CLAUDE.md`, `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`.
-- Checks: `npx tsc --noEmit` exits 0. Browser verification of 09:00/13:00/19:00/02:00 on one channel still needs a human/dev-browser pass (no browser tool in the worker).
+## 2026-12-01 14:16 - US-001
+- Added `characterComputers` + `characterComputerJobs` tables (indexes on `channelNumber`, `status`, `createdAt`; jobs also `statusCreatedAt`) to `convex/geo/schema.ts`.
+- Created `convex/geo/characterComputersLogic.ts`: `characterWorkspacePaths` (ch0001..ch1620 -> `/home/mikee/aitown-computers/chXXXX/{work_dir,memory,browser-profile,knowledge}`), `canLaunchCharacterComputer` (quarantine, 15-concurrency, residential/mobile-only egress when `networkEnabled`), `validateComputerJobRequest` (prompt <=4000, mode task|shell|browser, timeout 10..1800s, memory 128..512MB), `nextJobStatus` (throws on illegal transitions).
+- Created `convex/geo/characterComputers.test.ts` (9 tests).
+- Files changed: `convex/geo/schema.ts`, `convex/geo/characterComputersLogic.ts`, `convex/geo/characterComputers.test.ts`.
 - **Learnings for future iterations:**
-  - Grep for an existing partial implementation before editing a story: an earlier aborted run had already half-added `previewMinute`/`previewDay` to `readInitialUrl`, which produced a duplicate `previewActive`/`previewLabel` (TS redeclare). Keep one parser (`readPreviewClock`) and one `shownMinute` derivation.
-  - Never freeze the `minute` state to implement a preview — the clock effect must keep real time alive so nothing downstream can accidentally ship the override.
-  - Most look/motion stories end with "verify in browser"; load any hour with `?mode=tv&ch=110&minute=560` (09:20), 780 (13:00), 1140 (19:00), 120 (02:00).
+  - US-002 should call `(api.geo as any).characterComputers.*` from `adminHttp.ts`; `characterComputers` table is the per-character singleton row (status 'idle' | 'running' | 'paused' | 'quarantined'), jobs reference it by `channelNumber` + `jobId`.
+  - `nextJobStatus` throws on invalid transitions — US-002 handlers should wrap in try/catch and return a `{ ok: false, error }` shape rather than propagating.
+  - Run checks as `bun test convex/geo/characterComputers.test.ts; echo "BUN_EXIT=$?"; npx tsc --noEmit; echo "TSC_EXIT=$?"` (both must print 0).
 ---

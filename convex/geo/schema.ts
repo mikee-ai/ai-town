@@ -740,4 +740,66 @@ export const geoTables = {
     .index('character', ['channelNumber', 'createdAt'])
     .index('placeKey', ['placeKey', 'createdAt'])
     .index('decision', ['decision', 'createdAt']),
+
+  /**
+   * Hibernating per-character Agent Zero computer (US-001). One row per resident;
+   * the persistent NVMe workspace lives under /home/mikee/aitown-computers/chXXXX.
+   */
+  characterComputers: defineTable({
+    hubSlug: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    characterName: v.string(),
+    slug: v.string(), // 'ch0001'
+    baseDir: v.string(),
+    status: v.string(), // 'idle' | 'running' | 'paused' | 'quarantined'
+    runtimeKind: v.string(), // 'agent_zero_ephemeral'
+    image: v.string(),
+    memoryMb: v.number(),
+    cpus: v.number(),
+    networkEnabled: v.boolean(),
+    ipClass: v.string(),
+    quarantineReason: v.optional(v.string()),
+    activeJobId: v.optional(v.string()),
+    lastJobId: v.optional(v.string()),
+    lastBootAt: v.optional(v.number()),
+    lastJobAt: v.optional(v.number()),
+    totalJobs: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('channelNumber', ['channelNumber'])
+    .index('status', ['status'])
+    .index('createdAt', ['createdAt']),
+
+  /**
+   * Queued/claimed/completed tasks for per-character computers (US-001/US-002).
+   * `status` follows queued -> claimed -> running -> completed | failed (see nextJobStatus).
+   */
+  characterComputerJobs: defineTable({
+    jobId: v.string(),
+    hubSlug: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    prompt: v.string(),
+    mode: v.string(), // 'task' | 'shell' | 'browser'
+    status: v.string(),
+    timeoutSec: v.number(),
+    memoryMb: v.number(),
+    workerId: v.optional(v.string()),
+    claimedAt: v.optional(v.number()),
+    startedAt: v.optional(v.number()),
+    finishedAt: v.optional(v.number()),
+    exitCode: v.optional(v.number()),
+    output: v.optional(v.string()),
+    artifacts: v.optional(v.array(v.string())),
+    error: v.optional(v.string()),
+    attempts: v.number(),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('channelNumber', ['channelNumber'])
+    .index('status', ['status'])
+    .index('createdAt', ['createdAt'])
+    .index('statusCreatedAt', ['status', 'createdAt']),
 };
