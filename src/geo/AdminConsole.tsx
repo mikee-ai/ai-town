@@ -16,6 +16,7 @@ import {
   type DayLocationHistory,
   type LiveGpsFix,
 } from '../../convex/geo/locationHistoryLogic';
+import AutonomyMailPanel from './AutonomyMailPanel';
 import FaceImage from './FaceImage';
 import { formatCh } from './types';
 
@@ -610,6 +611,7 @@ export default function AdminConsole({
   const [allowlistDraft, setAllowlistDraft] = useState('');
   const [flash, setFlash] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [adminView, setAdminView] = useState<'identity' | 'autonomy'>('identity');
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -1854,6 +1856,20 @@ export default function AdminConsole({
         <div className="adm-actions">
           <button
             type="button"
+            className={`geo-btn${adminView === 'identity' ? ' active' : ''}`}
+            onClick={() => setAdminView('identity')}
+          >
+            Identity Vault
+          </button>
+          <button
+            type="button"
+            className={`geo-btn${adminView === 'autonomy' ? ' active' : ''}`}
+            onClick={() => setAdminView('autonomy')}
+          >
+            Autonomy &amp; Mail
+          </button>
+          <button
+            type="button"
             className="geo-btn"
             disabled={busyAction !== null}
             onClick={handleSyncAllDevices}
@@ -1918,6 +1934,9 @@ export default function AdminConsole({
         </div>
       </div>
 
+      {adminView === 'autonomy' ? (
+        <AutonomyMailPanel token={token} initialChannel={selectedCh} />
+      ) : (
       <div className="adm-workspace">
         {/* Left pane: 1,620-resident searchable/filterable roster */}
         <aside className="adm-roster">
@@ -4314,6 +4333,7 @@ export default function AdminConsole({
           )}
         </section>
       </div>
+      )}
 
       {showImportModal ? (
         <BulkImportModal

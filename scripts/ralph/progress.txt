@@ -146,3 +146,38 @@ Started: 2026-12-01
   - Read routes are token-gated too, so `--dry-run` still needs the admin token for the
     GETs even though it performs no POST.
 ---
+
+## 2026-12-01 16:58 - US-005 (/admin Console Autonomy & Mail Operations Panel)
+- Added `src/geo/AutonomyMailPanel.tsx`: operator panel over GET `/admin-api/computer/jobs`,
+  `/admin-api/presence/drafts`, `/admin-api/comms/stalwart/health`, and
+  `/admin-api/email/deliverability/summary?days=30` (Promise.allSettled so one bad route
+  never blanks the other three; failures surface as a red banner).
+- Deliverability card: health-grade badge (healthy→ok, warning→warn, critical→err), SPF /
+  DKIM / DMARC-aligned / TLS-success rates, message + session counts, the summary `reasons`
+  list, and an explicit "no reports yet" hint (unknown is never rendered as healthy).
+- Stalwart card: brake badge + reason banner, queue counts (queued/claimed/failed/cancelled),
+  sent/hard-bounce/complaint rates + min sample, `Reclaim Stale Claims` button, and
+  `Reset Bounce Brake` (danger) only when `tripped`.
+- Run Computer Job form (ch, mode task|shell|browser, prompt) → POST
+  `/admin-api/computer/run`, plus `Reclaim Stale Jobs` → POST `/admin-api/computer/reclaim-stale`.
+- Recent `# A` drafts list (decision/passed badge, platform, place, reasons) and the last 25
+  computer jobs (status/mode badge, attempts, prompt, error, output excerpt).
+- `src/geo/AdminConsole.tsx`: new `adminView` state + `Identity Vault` / `Autonomy & Mail`
+  toggle buttons in `.adm-actions`; the Autonomy view renders the panel in place of
+  `.adm-workspace` (identity view unchanged).
+- `src/geo/admin.css`: `.adm-autonomy`, `.adm-autonomy-head`, `.adm-reason-list` styles.
+- Files changed: src/geo/AutonomyMailPanel.tsx (new), src/geo/AdminConsole.tsx,
+  src/geo/admin.css.
+- Verified: `npx tsc --noEmit` (exit 0) and `npm run build` (exit 0, built in ~5s).
+  No browser verification was run (no browser tooling in this loop) — the tab and cards
+  need a manual click-through on https://aitown.tv/admin.
+- **Learnings for future iterations:**
+  - The admin UI uses Convex `useQuery` for most data, but the Autonomy panel talks to
+    `/admin-api/*` directly. Relative paths work in production because aitown.tv proxies
+    `/admin-api` to the Convex HTTP router; `API_BASE` falls back to `VITE_CONVEX_SITE_URL`.
+  - `listGroundedDrafts` returns a bare array, while `listComputerJobs`, `getStalwartHealth`
+    and the deliverability summary return `{ ok: true, ... }`. `adminFetch` tolerates both
+    and turns `ok: false` into a thrown error.
+  - Brake-reset correctness depends on `loadBrake` honouring `brakeResetAt`; the panel just
+    POSTs and re-reads health, so any new brake input still has to go through `loadBrake`.
+---

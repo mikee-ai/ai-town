@@ -656,3 +656,43 @@
     min-height: 44px;
   }
 }
+
+/* ===== Autonomy & Mail operations panel (US-005) ===== */
+
+.adm-autonomy {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 18px 20px 40px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.adm-autonomy-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.adm-reason-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--warm);
+}
+
+.adm-autonomy .adm-cards-grid {
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .adm-autonomy {
+    padding: 14px 12px 32px;
+  }
+}
