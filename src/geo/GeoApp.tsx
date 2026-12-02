@@ -2,8 +2,10 @@ import './geo.css';
 import './juice.css';
 import { Component, lazy, Suspense, type ReactNode, useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery } from 'convex/react';
+import { makeFunctionReference } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import { formatTownTime, minuteOfDay, statusAt, dayOf, townDate, MINUTES_PER_DAY } from '../../convex/geo/geometry';
+import NetworkTicker from './NetworkTicker';
 import TvChannelView from './TvChannelView';
 import { formatCh, type HubSummary, type ViewMode } from './types';
 
@@ -15,8 +17,10 @@ const ResidentPanel = lazy(() => import('./ResidentPanel'));
 const RecapsPanel = lazy(() => import('./RecapsPanel'));
 const TownPanel = lazy(() => import('./TownPanel'));
 
-function readInitialUrl(): { mode: ViewMode; ch: number; town: string | null; cam: string | null } {
-  if (typeof window === 'undefined') return { mode: 'tv', ch: 1, town: null, cam: null };
+const hubsQueryRef = makeFunctionReference<'query', Record<string, never>, HubSummary[]>('geo/queries:hubs');
+
+function readInitialUrl(): { mode: ViewMode; ch: number; town: string | null } {
+  if (typeof window === 'undefined') return { mode: 'tv', ch: 1, town: null };
   const sp = new URLSearchParams(window.location.search);
   const pathIsAdmin =
     window.location.pathname === '/admin' || window.location.pathname.startsWith('/admin/');
@@ -32,9 +36,7 @@ function readInitialUrl(): { mode: ViewMode; ch: number; town: string | null; ca
       : 'tv';
   const ch = Math.max(1, Math.min(1620, Number(sp.get('ch')) || 1));
   const town = sp.get('town') || null;
-  // H6 reaction cut: `?cam=close` tunes straight into the Close (reaction) camera.
-  const cam = sp.get('cam') === 'close' ? 'close' : null;
-  return { mode, ch, town, cam };
+  return { mode, ch, town };
 }
 
 type PreviewClock = { minuteOfDay: number | null; day: number | null };
@@ -119,7 +121,7 @@ function GeoAppInner() {
     mode === 'guide' || mode === 'multicam' || (!autoPickedInitial && mode !== 'admin');
   const needHubs = (mode !== 'tv' && mode !== 'admin') || showRecaps;
 
-  const hubsQ = useQuery(api.geo.queries.hubs, needHubs ? {} : 'skip');
+  const hubsQ = useQuery(hubsQueryRef, needHubs ? {} : 'skip');
   const stats = useQuery(api.geo.queries.stats, mode === 'map' ? {} : 'skip');
   const clock = useQuery(api.geo.sim.clock);
   // Split 1,620-channel directory into 4 indexed parallel chunks (~90ms each, never hits Convex 1s cap)
@@ -146,7 +148,7 @@ function GeoAppInner() {
       activeKeys: chMeta?.activeKeys ?? [],
     };
   }, [chunk1, chunk2, chunk3, chunk4, chMeta]);
-  const netFeed = useQuery(api.geo.queries.networkFeed, mode === 'map' ? {} : 'skip');
+  const netFeed = useQuery(api.geo.queries.networkFeed, mode !== 'admin' ? {} : 'skip');
 
   const [pinnedChannels, setPinnedChannels] = useState<number[]>(() => {
     try {
@@ -193,8 +195,6 @@ function GeoAppInner() {
     [],
   );
   const [navChDraft, setNavChDraft] = useState(String(initial.ch));
-  // H6 reaction cut: when set to 'close', the next/TV view mounts in Close camera.
-  const [camHint, setCamHint] = useState<string | null>(initial.cam);
   useEffect(() => setNavChDraft(String(channel)), [channel]);
 
   // `minute` is always REAL town time; the ?minute/?day preview below only overrides
@@ -272,11 +272,9 @@ function GeoAppInner() {
     // I3: keep the visual override shareable/reloadable on every nav.
     if (previewClock.minuteOfDay != null) sp.set('minute', String(previewClock.minuteOfDay));
     if (previewClock.day != null) sp.set('day', String(previewClock.day));
-    // H6: keep the reaction-cut camera hint shareable/reloadable across nav rewrites.
-    if (camHint === 'close') sp.set('cam', 'close');
     if (new URLSearchParams(window.location.search).get('perf') === '1') sp.set('perf', '1');
     window.history.replaceState(null, '', `/?${sp.toString()}`);
-  }, [mode, channel, slug, previewClock, camHint]);
+  }, [mode, channel, slug, previewClock]);
 
   function togglePin(ch: number) {
     setPinnedChannels((prev) => {
@@ -290,10 +288,9 @@ function GeoAppInner() {
     });
   }
 
-  function tuneToChannel(ch: number, opts?: { cam?: 'close' }) {
+  function tuneToChannel(ch: number) {
     setChannel(ch);
     setMode('tv');
-    setCamHint(opts?.cam ?? null);
   }
 
   const hubs: HubSummary[] = useMemo(() => (hubsQ ?? []) as unknown as HubSummary[], [hubsQ]);
@@ -305,8 +302,25 @@ function GeoAppInner() {
   const shownDate = previewActive && previewClock.day != null ? townDate(dayOf(shownMinute)) : clock?.date;
   const dateLabel = shownDate ? `${shownDate.label} · ${shownDate.short}` : '';
 
+  function surfRandomHeader() {
+    const list = directory?.channels;
+    if (!list?.length) {
+      const next = ((channel + 37) % 1620) + 1;
+      tuneToChannel(next);
+      return;
+    }
+    const m = minuteOfDay(shownMinute);
+    const d = dayOf(shownMinute);
+    const hot = list.filter(
+      (c) => activeKeys.has(`${c.hubSlug}:${c.idx}`) || statusAt(c as never, m, d).state !== 'home',
+    );
+    const pool = hot.length > 4 ? hot : list;
+    const pick = pool[Math.floor(Math.random() * pool.length)];
+    if (pick) tuneToChannel(pick.channelNumber);
+  }
+
   return (
-    <div className="geo-app">
+    <div className={`geo-app geo-mode-${mode}`}>
       <header className="geo-header geo-header-one">
         <div className="geo-brand">
           <h1 className="serif">
@@ -319,9 +333,11 @@ function GeoAppInner() {
         {/* Channel cluster — the tuner lives in the ONE nav. */}
         <div className="geo-navch">
           <button
+            type="button"
             className="geo-btn"
             onClick={() => tuneToChannel(channel <= 1 ? 1620 : channel - 1)}
             title="Previous channel (←)"
+            aria-label="Previous channel"
           >
             ◀
           </button>
@@ -331,22 +347,43 @@ function GeoAppInner() {
               e.preventDefault();
               const n = Number(navChDraft.replace(/[^\d]/g, ''));
               if (n >= 1 && n <= 1620) tuneToChannel(n);
+              if (document.activeElement instanceof HTMLElement) {
+                document.activeElement.blur();
+              }
             }}
           >
             <span className="mono">CH</span>
             <input
               className="mono"
+              type="text"
+              inputMode="numeric"
+              pattern="[0-9]*"
+              enterKeyHint="go"
+              autoComplete="off"
+              autoCorrect="off"
               value={navChDraft}
+              onFocus={(e) => e.currentTarget.select()}
               onChange={(e) => setNavChDraft(e.target.value)}
               aria-label="Channel number"
             />
           </form>
           <button
+            type="button"
             className="geo-btn"
             onClick={() => tuneToChannel(channel >= 1620 ? 1 : channel + 1)}
             title="Next channel (→)"
+            aria-label="Next channel"
           >
             ▶
+          </button>
+          <button
+            type="button"
+            className="geo-btn geo-surf-mobile"
+            onClick={surfRandomHeader}
+            title="Surf to random live channel"
+            aria-label="Random live channel"
+          >
+            🔀
           </button>
         </div>
 
@@ -438,7 +475,6 @@ function GeoAppInner() {
             hubs={hubs}
             minute={shownMinute}
             previewLabel={previewLabel}
-            camHint={camHint}
             pinnedChannels={pinnedChannels}
             activeKeys={activeKeys}
             onTuneChannel={tuneToChannel}
@@ -589,6 +625,18 @@ function GeoAppInner() {
             }}
           />
         </Suspense>
+      ) : null}
+
+      {mode !== 'admin' && netFeed ? (
+        <NetworkTicker
+          chats={netFeed.chats ?? []}
+          posts={netFeed.posts ?? []}
+          events={netFeed.events ?? []}
+          weather={netFeed.weather ?? []}
+          localFeeds={netFeed.localFeeds ?? []}
+          channels={directory?.channels ?? []}
+          onTuneChannel={tuneToChannel}
+        />
       ) : null}
 
       <footer className="geo-footer" />

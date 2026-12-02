@@ -221,6 +221,10 @@ function makeFakeDb(seed: Record<string, any[]> = {}) {
       }
       return null;
     },
+    normalizeId: (_table: string, id: string) => {
+      if (typeof id !== 'string' || !id.includes(':')) return null;
+      return id;
+    },
   };
 
   return { db, rows };
@@ -665,15 +669,32 @@ describe('stale claim reclaim & bounce brake reset (US-001)', () => {
 
     // Deliveries recorded AFTER the cutoff count again: 20 clean sends + 1 new hard
     // bounce = 1/21 = 4.76% > 3% -> the brake re-trips on fresh evidence.
-    for (let i = 0; i < 20; i++) {
-      await db.insert('stalwartOutbox', {
-        mailId: `ch0110-mail-after-${i}`,
+    const firstSent = await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+      mailId: enqueued.mailId,
+      status: 'sent',
+      nowMs: NOW + 7500,
+    });
+    expect(firstSent.ok).toBe(true);
+    for (let i = 0; i < 19; i++) {
+      const m = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
         channelNumber: 110,
-        status: 'sent',
-        attempts: 1,
-        createdAt: NOW + 8000,
-        updatedAt: NOW + 8000,
+        toAddress: 'neighbor@example.com',
+        subject: `clean-${i}`,
+        body: 'clean delivery',
+        nowMs: NOW + 8000 + i * 10,
       });
+      if (!m.ok) throw new Error('enqueue failed');
+      const c = await stalwartOutboxHandlers.claimStalwartOutbox(db, {
+        workerId: 'w1',
+        nowMs: NOW + 8001 + i * 10,
+      });
+      if (!c.ok) throw new Error('claim failed');
+      const a = await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+        mailId: m.mailId,
+        status: 'sent',
+        nowMs: NOW + 8002 + i * 10,
+      });
+      if (!a.ok) throw new Error('ack failed');
     }
     const bad = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
       channelNumber: 110,
@@ -720,5 +741,226 @@ describe('stale claim reclaim & bounce brake reset (US-001)', () => {
     expect(rows.stalwartBrakeState).toHaveLength(1);
     expect(rows.stalwartBrakeState[0].brakeResetAt).toBe(NOW + 60_000);
     expect(rows.stalwartBrakeState[0].updatedBy).toBe('mikee');
+  });
+});
+
+describe('stalwart outbox F8 & /boost hardening', () => {
+  test('incremental counters avoid stalwartOutbox scans in getStalwartHealth and track sent/bounced/complained accurately', async () => {
+    const { db, rows } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      stalwartOutbox: historySeed(10, 0),
+    });
+
+    // Enqueue bootstraps countersVersion = 1 from pre-existing rows
+    const enq = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
+      channelNumber: 110,
+      toAddress: 'ch0442@aitown.tv',
+      subject: 'Counter test',
+      body: 'Testing incremental counters',
+      nowMs: NOW,
+    });
+    expect(enq.ok).toBe(true);
+    if (!enq.ok) throw new Error('enqueue failed');
+    expect(rows.stalwartBrakeState).toHaveLength(1);
+    expect(rows.stalwartBrakeState[0].countersVersion).toBe(1);
+    expect(rows.stalwartBrakeState[0].sentCount).toBe(10);
+    expect(rows.stalwartBrakeState[0].queuedCount).toBe(1);
+
+    // Claim updates queued -> claimed
+    const claimed = await stalwartOutboxHandlers.claimStalwartOutbox(db, {
+      workerId: 'w-inc',
+      nowMs: NOW + 1000,
+    });
+    expect(claimed.ok).toBe(true);
+    expect(rows.stalwartBrakeState[0].queuedCount).toBe(0);
+    expect(rows.stalwartBrakeState[0].claimedCount).toBe(1);
+
+    // Ack sent updates claimed -> sent
+    const ackSent = await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+      mailId: enq.mailId,
+      status: 'sent',
+      smtpCode: 250,
+      nowMs: NOW + 2000,
+    });
+    expect(ackSent.ok).toBe(true);
+    expect(rows.stalwartBrakeState[0].claimedCount).toBe(0);
+    expect(rows.stalwartBrakeState[0].sentCount).toBe(11);
+
+    // Spy on db.query to assert getStalwartHealth reads ONLY stalwartBrakeState (zero stalwartOutbox scans)
+    const queriedTables: string[] = [];
+    const origQuery = db.query.bind(db);
+    db.query = (table: string) => {
+      queriedTables.push(table);
+      return origQuery(table);
+    };
+
+    const health = await stalwartOutboxHandlers.getStalwartHealth(db);
+    expect(health.queue).toEqual({
+      queued: 0,
+      claimed: 0,
+      sent: 11,
+      bounced: 0,
+      complained: 0,
+      failed: 0,
+      cancelled: 0,
+    });
+    expect(health.deliverability.sentCount).toBe(11);
+    expect(queriedTables).toEqual(['stalwartBrakeState']);
+  });
+
+  test('ackStalwartDelivery supports async sent -> bounced/complained without channelNumber and preserves sentAt', async () => {
+    const { db, rows } = makeFakeDb({ townsfolk: [RESIDENT_110] });
+
+    const enq1 = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
+      channelNumber: 110,
+      toAddress: 'ch0442@aitown.tv',
+      subject: 'Async bounce',
+      body: 'Body 1',
+      nowMs: NOW,
+    });
+    const enq2 = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
+      channelNumber: 110,
+      toAddress: 'ch0443@aitown.tv',
+      subject: 'Async complaint',
+      body: 'Body 2',
+      nowMs: NOW + 100,
+    });
+    if (!enq1.ok || !enq2.ok) throw new Error('enqueue failed');
+
+    await stalwartOutboxHandlers.claimStalwartOutbox(db, { workerId: 'w1', nowMs: NOW + 200 });
+    await stalwartOutboxHandlers.claimStalwartOutbox(db, { workerId: 'w1', nowMs: NOW + 300 });
+
+    const sentAt1 = NOW + 1000;
+    const sentAt2 = NOW + 1100;
+    await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+      mailId: enq1.mailId,
+      status: 'sent',
+      smtpCode: 250,
+      nowMs: sentAt1,
+    });
+    await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+      mailId: enq2.mailId,
+      status: 'sent',
+      smtpCode: 250,
+      nowMs: sentAt2,
+    });
+
+    // Later DSN arrives: sent -> bounced (without channelNumber)
+    const bounced = await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+      mailId: enq1.mailId,
+      status: 'bounced',
+      bounceType: 'hard',
+      smtpCode: 550,
+      smtpResponse: '550 5.1.1 Mailbox unavailable',
+      nowMs: NOW + 50_000,
+    });
+    expect(bounced.ok).toBe(true);
+    const row1 = rows.stalwartOutbox.find((r) => r.mailId === enq1.mailId)!;
+    expect(row1.status).toBe('bounced');
+    expect(row1.sentAt).toBe(sentAt1); // Preserved!
+
+    // Later FBL arrives: sent -> complained (without channelNumber)
+    const complained = await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+      mailId: enq2.mailId,
+      status: 'complained',
+      nowMs: NOW + 60_000,
+    });
+    expect(complained.ok).toBe(true);
+    const row2 = rows.stalwartOutbox.find((r) => r.mailId === enq2.mailId)!;
+    expect(row2.status).toBe('complained');
+    expect(row2.sentAt).toBe(sentAt2); // Preserved, not overwritten!
+
+    // Counters did NOT double count window terminal sends (still 2 terminal deliveries: 1 bounce, 1 complaint)
+    const health = await stalwartOutboxHandlers.getStalwartHealth(db);
+    expect(health.queue.sent).toBe(0);
+    expect(health.queue.bounced).toBe(1);
+    expect(health.queue.complained).toBe(1);
+    expect(health.deliverability.sentCount).toBe(2);
+    expect(health.deliverability.hardBounceCount).toBe(1);
+    expect(health.deliverability.complaintCount).toBe(1);
+  });
+
+  test('threaded reply enqueue resolves omitted toAddress/subject/headers from parent comm, logs characterComms, claims with threading, and lists outbox', async () => {
+    const { db, rows } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      characterComms: [
+        {
+          _id: 'characterComms:parent1',
+          hubSlug: 'ballantyne',
+          idx: 1,
+          channelNumber: 110,
+          characterName: 'Luca Floyd',
+          direction: 'inbound',
+          channel: 'gmail',
+          peerAddress: 'ch0442@aitown.tv',
+          fromAddress: 'ch0442@aitown.tv',
+          toAddress: 'ch0110@aitown.tv',
+          subject: 'Coffee on Tryon?',
+          body: 'Free at 3pm?',
+          externalId: '<msg-parent-1@aitown.tv>',
+          references: '<msg-root-0@aitown.tv>',
+          status: 'received',
+          createdAt: NOW - 5000,
+          updatedAt: NOW - 5000,
+        },
+      ],
+    });
+
+    // Omitting toAddress & subject resolves from parent comm
+    const enq = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
+      channelNumber: 110,
+      body: 'Yes, 3pm works great!',
+      replyToCommId: 'characterComms:parent1',
+      nowMs: NOW,
+    });
+    expect(enq.ok).toBe(true);
+    if (!enq.ok) throw new Error('enqueue failed');
+    expect(enq.toAddress).toBe('ch0442@aitown.tv');
+    expect(enq.subject).toBe('Re: Coffee on Tryon?');
+    expect(enq.inReplyTo).toBe('<msg-parent-1@aitown.tv>');
+    expect(enq.references).toBe('<msg-root-0@aitown.tv> <msg-parent-1@aitown.tv>');
+    expect(enq.replyToCommId).toBe('characterComms:parent1');
+
+    // Outbound characterComms row logged
+    const outboundComm = rows.characterComms.find(
+      (c) => c.direction === 'outbound' && c.mailId === enq.mailId,
+    );
+    expect(outboundComm).toBeDefined();
+    expect(outboundComm.status).toBe('queued');
+    expect(outboundComm.replyToCommId).toBe('characterComms:parent1');
+    expect(outboundComm.inReplyTo).toBe('<msg-parent-1@aitown.tv>');
+    expect(outboundComm.peerAddress).toBe('ch0442@aitown.tv');
+
+    // listStalwartOutbox filters & clamps
+    const list1 = await stalwartOutboxHandlers.listStalwartOutbox(db, {
+      channelNumber: 110,
+      status: 'queued',
+      limit: 500,
+    });
+    expect(list1.ok).toBe(true);
+    expect(list1.count).toBe(1);
+    expect(list1.items[0].mailId).toBe(enq.mailId);
+    expect(list1.items[0].inReplyTo).toBe('<msg-parent-1@aitown.tv>');
+
+    // Unknown replyToCommId returns ok: false with not found
+    const missingParent = await stalwartOutboxHandlers.enqueueStalwartMail(db, {
+      channelNumber: 110,
+      body: 'Hello',
+      replyToCommId: 'comm-does-not-exist-999',
+      nowMs: NOW,
+    });
+    expect(missingParent.ok).toBe(false);
+    if (!missingParent.ok) expect(missingParent.error).toMatch(/not found/i);
+
+    // claimStalwartOutbox returns threading fields in job payload
+    const claimed = await stalwartOutboxHandlers.claimStalwartOutbox(db, {
+      workerId: 'w-thread',
+      nowMs: NOW + 1000,
+    });
+    expect(claimed.ok).toBe(true);
+    if (!claimed.ok) throw new Error('claim failed');
+    expect(claimed.job.replyToCommId).toBe('characterComms:parent1');
+    expect(claimed.job.inReplyTo).toBe('<msg-parent-1@aitown.tv>');
+    expect(claimed.job.references).toBe('<msg-root-0@aitown.tv> <msg-parent-1@aitown.tv>');
   });
 });

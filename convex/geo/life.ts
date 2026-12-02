@@ -2,6 +2,7 @@ import { v } from 'convex/values';
 import { api, internal } from '../_generated/api';
 import { action, internalAction, internalMutation, internalQuery, mutation, type DatabaseWriter } from '../_generated/server';
 import { Doc } from '../_generated/dataModel';
+import { requireAdminToken } from './admin';
 import { baselineVitals, dayOf, formatTownTime, minuteOfDay, statusAt, townDate } from './geometry';
 import { chat, llmConfigured, parseJsonBlock } from './llm';
 import { buildBaselinePersona, buildHome, buildRichSchedules, classifyArchetype, hashUnit } from './schedules';
@@ -289,12 +290,28 @@ export const pickPulseTargets = internalQuery({
 });
 
 export const pulseContext = internalQuery({
-  args: { targets: v.array(v.object({ hubSlug: v.string(), idx: v.number() })) },
+  args: {
+    targets: v.array(v.object({ hubSlug: v.string(), idx: v.number() })),
+    atMinute: v.optional(v.number()),
+    dryRun: v.optional(v.boolean()),
+    collect: v.optional(v.boolean()),
+    forceWatched: v.optional(v.boolean()),
+  },
   handler: async (ctx, args) => {
-    const simMin = easternMinute(Date.now());
+    const nowMs = Date.now();
+    const simMin = args.atMinute ?? easternMinute(nowMs);
     const m = minuteOfDay(simMin);
     const d = dayOf(simMin);
     const timeLabel = `${formatTownTime(m)} (${townDate(d).label})`;
+
+    const feedsRaw = await (ctx.db as any)
+      .query('localFeedItems')
+      .withIndex('publishedAt')
+      .order('desc')
+      .take(30);
+    const activeFeeds = (Array.isArray(feedsRaw) ? feedsRaw : []).filter(
+      (f: any) => !f.expiresAt || f.expiresAt > nowMs,
+    );
 
     const items = [];
     for (const t of args.targets) {
@@ -342,6 +359,17 @@ export const pulseContext = internalQuery({
         .filter((q) => q.eq(q.field('status'), 'active'))
         .first();
 
+      const hubFeeds = [
+        ...activeFeeds.filter((f: any) => f.hubSlug === t.hubSlug),
+        ...activeFeeds.filter((f: any) => f.hubSlug === 'network'),
+      ].slice(0, 2);
+      const localNews = hubFeeds.length
+        ? hubFeeds
+            .map((f: any) => `${String(f.source ?? '').toUpperCase()}: ${String(f.title ?? '')}`)
+            .join('; ')
+            .slice(0, 220)
+        : undefined;
+
       items.push({
         hubSlug: agent.hubSlug,
         hubName: agent.hubName,
@@ -364,6 +392,7 @@ export const pulseContext = internalQuery({
         householdNote: agent.householdNote ?? '',
         stopActivity: status.state === 'at' || status.state === 'home' ? status.activity : undefined,
         activeStory: activeArc ? `${activeArc.title} (${activeArc.stageName}): ${activeArc.beat}` : undefined,
+        localNews,
       });
     }
     return { simMin, timeLabel, items };
@@ -503,6 +532,7 @@ type PulseContextData = {
     householdNote?: string;
     stopActivity?: string;
     activeStory?: string;
+    localNews?: string;
   }[];
 };
 
@@ -511,13 +541,37 @@ type PulseContextData = {
  * a batch of residents in a single fast-tier LLM call.
  */
 export const pulseResidents = internalAction({
-  args: { targets: v.array(v.object({ hubSlug: v.string(), idx: v.number() })) },
-  handler: async (ctx, args): Promise<{ ok: boolean; count?: number; reason?: string; error?: string }> => {
-    if (!args.targets.length) return { ok: true, count: 0 };
-    const data: PulseContextData = await ctx.runQuery(internal.geo.life.pulseContext, {
+  args: {
+    targets: v.array(v.object({ hubSlug: v.string(), idx: v.number() })),
+    atMinute: v.optional(v.number()),
+    dryRun: v.optional(v.boolean()),
+    collect: v.optional(v.boolean()),
+    forceWatched: v.optional(v.boolean()),
+  },
+  handler: async (
+    ctx,
+    args,
+  ): Promise<{
+    ok: boolean;
+    count?: number;
+    reason?: string;
+    error?: string;
+    ticks?: any[];
+    tally?: Record<string, any>;
+  }> => {
+    if (!args.targets.length) {
+      return args.collect ? { ok: true, count: 0, ticks: [], tally: {} } : { ok: true, count: 0 };
+    }
+    const data: PulseContextData = await (ctx.runQuery as any)(internal.geo.life.pulseContext, {
       targets: args.targets,
+      atMinute: args.atMinute,
+      dryRun: args.dryRun,
+      collect: args.collect,
+      forceWatched: args.forceWatched,
     });
-    if (!data.items.length) return { ok: true, count: 0 };
+    if (!data.items.length) {
+      return args.collect ? { ok: true, count: 0, ticks: [], tally: {} } : { ok: true, count: 0 };
+    }
 
     if (!llmConfigured('fast')) {
       return { ok: false, reason: 'LLM not configured' };
@@ -534,6 +588,7 @@ export const pulseResidents = internalAction({
         it.bio ? `backstory="${it.bio}"` : '',
         it.householdNote ? `home="${it.householdNote}"` : '',
         it.activeStory ? `story="${it.activeStory}"` : '',
+        it.localNews ? `localNews="${it.localNews}"` : '',
         it.goal ? `goal="${it.goal}"` : '',
         it.lastMemory ? `memory="${it.lastMemory}"` : '',
         it.friendName ? `friend="${it.friendName}"` : '',
@@ -552,7 +607,7 @@ export const pulseResidents = internalAction({
     ].join('\n');
 
     try {
-      const { text } = await chat(
+      const { text, model } = await chat(
         [
           { role: 'system', content: system },
           { role: 'user', content: promptRows.join('\n') },
@@ -561,6 +616,12 @@ export const pulseResidents = internalAction({
         0.9,
         'fast',
         'batch',
+        {
+          ctx,
+          channelNumber:
+            data.items.length === 1 ? data.items[0].channelNumber : undefined,
+          operation: 'life_pulse',
+        },
       );
       const parsed = parseJsonBlock<
         {
@@ -572,7 +633,25 @@ export const pulseResidents = internalAction({
           feedText?: string;
         }[]
       >(text);
-      if (!Array.isArray(parsed)) return { ok: false, reason: 'unparseable JSON' };
+      if (!Array.isArray(parsed)) {
+        return args.collect
+          ? {
+              ok: false,
+              reason: 'unparseable JSON',
+              ticks: [],
+              tally: {
+                chooseCalls: 1,
+                parseMisses: data.items.length,
+                driftOverrides: 0,
+                voiceCalls: 0,
+                voiceOk: 0,
+                voiceBlocked: 0,
+                reasons: { unparseable_json: 1 },
+                models: model ? { [model]: 1 } : {},
+              },
+            }
+          : { ok: false, reason: 'unparseable JSON' };
+      }
 
       const updates = [];
       for (let i = 0; i < data.items.length; i++) {
@@ -600,11 +679,28 @@ export const pulseResidents = internalAction({
           friendName: item.friendName,
         });
       }
-      if (updates.length) {
+      if (!args.dryRun && updates.length) {
         await ctx.runMutation(internal.geo.life.applyPulseBatch, {
           simMin: data.simMin,
           updates,
         });
+      }
+      if (args.collect) {
+        return {
+          ok: true,
+          count: updates.length,
+          ticks: updates.map((u) => ({ ...u, simMin: data.simMin })),
+          tally: {
+            chooseCalls: 1,
+            parseMisses: Math.max(0, data.items.length - updates.length),
+            driftOverrides: 0,
+            voiceCalls: 0,
+            voiceOk: 0,
+            voiceBlocked: 0,
+            reasons: {},
+            models: model ? { [model]: 1 } : {},
+          },
+        };
       }
       return { ok: true, count: updates.length };
     } catch (err) {
@@ -634,8 +730,7 @@ export const producerNudge = action({
     prompt: v.string(),
   },
   handler: async (ctx, args): Promise<{ ok: boolean; thought?: string }> => {
-    const expected = process.env.ADMIN_TOKEN;
-    if (!expected || args.token !== expected) throw new Error('Admin token rejected');
+    requireAdminToken(args.token);
     const clean = args.prompt.trim().slice(0, 280);
     if (!clean) throw new Error('Enter a producer cue first.');
 
@@ -1040,6 +1135,7 @@ export const evolveGoalTick = internalAction({
           0.7,
           'fast',
           'batch',
+          { ctx, operation: 'evolve_goal' },
         );
         const parsed = parseJsonBlock<{ goal?: string }>(text);
         const goal = (parsed?.goal ?? '').trim().slice(0, 100);

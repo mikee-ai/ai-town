@@ -9,16 +9,25 @@ import {
 import { requireAdminToken, resolveResident } from './admin';
 import {
   canLaunchCharacterComputer,
+  canQueueCharacterComputer,
   characterWorkspacePaths,
   DEFAULT_MEMORY_MB,
   DEFAULT_TIMEOUT_SEC,
   MAX_CONCURRENT_COMPUTERS,
+  MAX_MEMORY_WRITEBACK_CHARS,
   nextJobStatus,
+  normalizeMemoryWritebacks,
+  sanitizeCharacterfileForSeed,
+  stripMarkdownSecrets,
   validateComputerJobRequest,
   type ComputerJobEvent,
   type ComputerJobStatus,
   type IpClass,
+  type MemoryWritebackInput,
 } from './characterComputersLogic';
+import { deriveVoiceProfile } from './groundedPresenceLogic';
+import { scrubPublicCommsSummary } from './realComms';
+import { bumpSimStats, easternMinute } from './sim';
 
 /**
  * Per-Character Hibernating Computers — Convex handlers (US-002).
@@ -192,12 +201,13 @@ export const characterComputersHandlers = {
     const workspace = characterWorkspacePaths(chNum);
     const row = await ensureComputer(db, resident, chNum, nowMs);
 
-    const guard = canLaunchCharacterComputer({
-      activeRunningCount: await activeJobCount(db),
-      maxConcurrent: args.maxConcurrent ?? MAX_CONCURRENT_COMPUTERS,
+    const effectiveIpClass = (args.ipClass ?? row.ipClass ?? 'residential_home') as IpClass;
+    const effectiveNetworkEnabled = args.networkEnabled ?? row.networkEnabled !== false;
+
+    const guard = canQueueCharacterComputer({
       isQuarantined: row.status === 'quarantined',
-      ipClass: (args.ipClass ?? row.ipClass ?? 'residential_home') as IpClass,
-      networkEnabled: args.networkEnabled ?? row.networkEnabled !== false,
+      ipClass: effectiveIpClass,
+      networkEnabled: effectiveNetworkEnabled,
     });
     if (!guard.allowed) {
       return { ok: false as const, error: guard.reasons.join('; '), reasons: guard.reasons };
@@ -222,6 +232,8 @@ export const characterComputersHandlers = {
       status: 'queued',
       timeoutSec,
       memoryMb,
+      ipClass: effectiveIpClass,
+      networkEnabled: effectiveNetworkEnabled,
       attempts: 0,
       createdAt: nowMs,
       updatedAt: nowMs,
@@ -235,6 +247,8 @@ export const characterComputersHandlers = {
       mode,
       timeoutSec,
       memoryMb,
+      ipClass: effectiveIpClass,
+      networkEnabled: effectiveNetworkEnabled,
       workspace,
       createdAt: nowMs,
     };
@@ -261,25 +275,62 @@ export const characterComputersHandlers = {
     }
 
     let candidate: any = null;
+    let candidateComputer: any = null;
+    let blockedReason: string | null = null;
     if (args.channelNumber !== undefined) {
       const chNum = Math.floor(args.channelNumber);
       const rows = await db
         .query('characterComputerJobs')
         .withIndex('channelNumber', (q) => q.eq('channelNumber', chNum))
         .collect();
-      candidate =
+      const firstQueued =
         rows
           .filter((r) => r.status === 'queued')
           .sort((a, b) => a.createdAt - b.createdAt)[0] ?? null;
+      if (firstQueued) {
+        const comp = await loadComputer(db, firstQueued.channelNumber);
+        const guard = canLaunchCharacterComputer({
+          activeRunningCount: active,
+          maxConcurrent,
+          isQuarantined: comp?.status === 'quarantined',
+          ipClass: (firstQueued.ipClass ?? comp?.ipClass ?? 'residential_home') as IpClass,
+          networkEnabled: firstQueued.networkEnabled ?? (comp ? comp.networkEnabled !== false : true),
+        });
+        if (!guard.allowed) {
+          return { ok: false as const, job: null, reason: guard.reasons.join('; ') };
+        }
+        candidate = firstQueued;
+        candidateComputer = comp;
+      }
     } else {
-      candidate = await db
+      const queuedBatch = await db
         .query('characterComputerJobs')
         .withIndex('statusCreatedAt', (q) => q.eq('status', 'queued'))
         .order('asc')
-        .first();
+        .take(50);
+      for (const row of queuedBatch) {
+        const comp = await loadComputer(db, row.channelNumber);
+        const guard = canLaunchCharacterComputer({
+          activeRunningCount: active,
+          maxConcurrent,
+          isQuarantined: comp?.status === 'quarantined',
+          ipClass: (row.ipClass ?? comp?.ipClass ?? 'residential_home') as IpClass,
+          networkEnabled: row.networkEnabled ?? (comp ? comp.networkEnabled !== false : true),
+        });
+        if (guard.allowed) {
+          candidate = row;
+          candidateComputer = comp;
+          break;
+        }
+        blockedReason = guard.reasons.join('; ');
+      }
     }
     if (!candidate) {
-      return { ok: false as const, job: null, reason: 'No queued computer job available' };
+      return {
+        ok: false as const,
+        job: null,
+        reason: blockedReason ?? 'No queued computer job available',
+      };
     }
 
     const status = nextJobStatus(candidate.status as ComputerJobStatus, 'claim');
@@ -292,7 +343,7 @@ export const characterComputersHandlers = {
       updatedAt: nowMs,
     });
 
-    const computer = await loadComputer(db, candidate.channelNumber);
+    const computer = candidateComputer ?? (await loadComputer(db, candidate.channelNumber));
     if (computer) {
       await db.patch(computer._id, {
         status: 'running',
@@ -306,6 +357,62 @@ export const characterComputersHandlers = {
     const workspace = characterWorkspacePaths(candidate.channelNumber);
     const egressHint = await loadEgressHint(db, candidate.channelNumber);
 
+    const resident: any = await db
+      .query('townsfolk')
+      .withIndex('channel', (q) => q.eq('channelNumber', candidate.channelNumber))
+      .first();
+    const hubSlug = String(resident?.hubSlug ?? candidate.hubSlug ?? computer?.hubSlug ?? 'charlotte');
+    const idx = Number(resident?.idx ?? candidate.idx ?? computer?.idx ?? 0);
+
+    const [recentMemRows, hubRelRows] = await Promise.all([
+      db
+        .query('geoMemories')
+        .withIndex('resident', (q) => q.eq('hubSlug', hubSlug).eq('idx', idx))
+        .order('desc')
+        .take(10),
+      db
+        .query('relationships')
+        .withIndex('hub', (q) => q.eq('hubSlug', hubSlug))
+        .order('desc')
+        .take(100),
+    ]);
+
+    const recentMemories = recentMemRows.map((m: any) => ({
+      kind: m.kind,
+      text: m.text,
+      importance: m.importance,
+      placeName: m.placeName ?? null,
+      simMinute: m.simMinute,
+      createdAt: m.createdAt,
+    }));
+
+    const relationships = hubRelRows
+      .filter((rel: any) => rel.aIdx === idx || rel.bIdx === idx)
+      .slice(0, 10)
+      .map((rel: any) => ({
+        otherIdx: rel.aIdx === idx ? rel.bIdx : rel.aIdx,
+        otherName: rel.aIdx === idx ? rel.bName : rel.aName,
+        label: rel.label,
+        affinity: rel.affinity,
+        familiarity: rel.familiarity,
+        summary: rel.summary,
+        lastChatAt: rel.lastChatAt,
+      }));
+
+    const identitySeed = {
+      channelNumber: candidate.channelNumber,
+      chId: workspace.slug,
+      name: String(resident?.name ?? computer?.characterName ?? workspace.slug),
+      hubSlug,
+      role: String(resident?.role ?? 'Resident'),
+      personaMarkdown: stripMarkdownSecrets(resident?.persona?.protocolMarkdown),
+      characterfile: sanitizeCharacterfileForSeed(resident?.persona?.characterfile),
+      voiceProfile: deriveVoiceProfile(candidate.channelNumber, hubSlug),
+      recentMemories,
+      relationships,
+      currentGoal: resident?.currentGoal ?? null,
+    };
+
     return {
       ok: true as const,
       job: {
@@ -315,6 +422,7 @@ export const characterComputersHandlers = {
         idx: candidate.idx,
         characterEmail: `${workspace.slug}@aitown.tv`,
         egressHint,
+        identitySeed,
         prompt: candidate.prompt,
         mode: candidate.mode,
         status,
@@ -337,6 +445,8 @@ export const characterComputersHandlers = {
       artifacts?: string[];
       error?: string;
       workerId?: string;
+      memoryWritebacks?: MemoryWritebackInput[];
+      goalUpdate?: string;
       nowMs?: number;
     },
   ) {
@@ -389,12 +499,80 @@ export const characterComputersHandlers = {
       });
     }
 
+    const resident: any = await db
+      .query('townsfolk')
+      .withIndex('channel', (q) => q.eq('channelNumber', chNum))
+      .first();
+    const hubSlug = String(job.hubSlug ?? resident?.hubSlug ?? computer?.hubSlug ?? 'charlotte');
+    const idx = Number(job.idx ?? resident?.idx ?? computer?.idx ?? 0);
+    const simMin = easternMinute(nowMs);
+
+    const writebacks = normalizeMemoryWritebacks(args.memoryWritebacks);
+    let memoriesWritten = 0;
+    for (const wb of writebacks) {
+      const scrubbed = scrubPublicCommsSummary(wb.text, MAX_MEMORY_WRITEBACK_CHARS);
+      if (!scrubbed) continue;
+      const placeName = wb.placeName ? scrubPublicCommsSummary(wb.placeName, 120) : undefined;
+      await db.insert('geoMemories', {
+        hubSlug,
+        idx,
+        kind: wb.kind,
+        text: scrubbed,
+        importance: wb.importance,
+        ...(placeName ? { placeName } : {}),
+        simMinute: simMin,
+        createdAt: nowMs,
+      });
+      memoriesWritten += 1;
+    }
+    if (memoriesWritten > 0) {
+      await bumpSimStats({ db }, { memories: memoriesWritten });
+    }
+
+    if (resident && typeof args.goalUpdate === 'string' && args.goalUpdate.trim()) {
+      const scrubbedGoal = scrubPublicCommsSummary(args.goalUpdate.trim(), 240);
+      if (scrubbedGoal) {
+        await db.patch(resident._id, {
+          currentGoal: scrubbedGoal,
+          currentGoalSince: nowMs,
+        });
+      }
+    }
+
     return {
       ok: true as const,
       jobId: job.jobId,
       channelNumber: chNum,
       status,
       exitCode: args.exitCode ?? (failed ? 1 : 0),
+      memoriesWritten,
+    };
+  },
+
+  async listCharacterMemories(
+    db: DatabaseReader,
+    args: { channelNumber: number; limit?: number },
+  ) {
+    const resident = await resolveResident(db, { channelNumber: args.channelNumber });
+    const chNum = resident.channelNumber ?? Math.floor(args.channelNumber);
+    const limit = clampLimit(args.limit);
+    const rows = await db
+      .query('geoMemories')
+      .withIndex('resident', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+      .order('desc')
+      .take(limit);
+    return {
+      ok: true as const,
+      channelNumber: chNum,
+      items: rows.map((m: any) => ({
+        channelNumber: chNum,
+        kind: m.kind,
+        text: m.text,
+        importance: m.importance,
+        placeName: m.placeName ?? null,
+        simMinute: m.simMinute,
+        createdAt: m.createdAt,
+      })),
     };
   },
 
@@ -589,10 +767,36 @@ export const completeComputerJob = mutation({
     artifacts: v.optional(v.array(v.string())),
     error: v.optional(v.string()),
     workerId: v.optional(v.string()),
+    memoryWritebacks: v.optional(
+      v.array(
+        v.object({
+          kind: v.optional(v.string()),
+          text: v.string(),
+          importance: v.optional(v.number()),
+          placeName: v.optional(v.string()),
+        }),
+      ),
+    ),
+    goalUpdate: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     requireAdminToken(args.token);
     return await characterComputersHandlers.completeComputerJob(ctx.db, args);
+  },
+});
+
+export const listCharacterMemories = query({
+  args: {
+    token: v.string(),
+    channelNumber: v.number(),
+    limit: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token);
+    return await characterComputersHandlers.listCharacterMemories(ctx.db, {
+      channelNumber: args.channelNumber,
+      limit: args.limit,
+    });
   },
 });
 

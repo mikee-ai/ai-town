@@ -1,7 +1,57 @@
 import { v } from 'convex/values';
 import { query } from '../_generated/server';
+import { stripMarkdownSecrets } from './characterComputersLogic';
 import { dayOf, minuteOfDay, statusAt } from './geometry';
 import { easternMinute } from './sim';
+
+/**
+ * Explicitly projects safe public resident fields and sanitizes `persona`:
+ * strips `persona.characterfile.secrets` (`secrets: []` preserved for UI shape)
+ * and `## Secrets` from `protocolMarkdown`, while omitting all admin, device,
+ * eSIM, GPS-history, Google/calendar, email, and phone fields.
+ */
+export function sanitizePublicResident(resident: any, hubOrder: number) {
+  const persona = resident.persona
+    ? {
+        ...resident.persona,
+        characterfile: {
+          ...resident.persona.characterfile,
+          secrets: [] as string[],
+        },
+        protocolMarkdown: stripMarkdownSecrets(resident.persona.protocolMarkdown),
+      }
+    : undefined;
+
+  return {
+    _id: resident._id,
+    idx: resident.idx,
+    channelNumber: resident.channelNumber ?? hubOrder * 108 + resident.idx + 1,
+    hubSlug: resident.hubSlug,
+    hubName: resident.hubName,
+    name: resident.name,
+    age: resident.age,
+    role: resident.role,
+    workplace: resident.workplace,
+    bio: resident.bio,
+    traits: resident.traits,
+    color: resident.color,
+    avatar: resident.avatar,
+    day: resident.day,
+    weekendDay: resident.weekendDay,
+    homeName: resident.homeName,
+    homeLat: resident.homeLat,
+    homeLng: resident.homeLng,
+    archetype: resident.archetype,
+    showTitle: resident.showTitle,
+    currentGoal: resident.currentGoal,
+    favoritePlaceId: resident.favoritePlaceId,
+    favoritePlaceName: resident.favoritePlaceName,
+    householdNote: resident.householdNote,
+    website: resident.website,
+    socials: resident.socials,
+    persona,
+  };
+}
 
 /** All 15 hubs + current live weather. */
 export const hubs = query({
@@ -298,10 +348,7 @@ export const watchChannel = query({
     const events = eventsRaw.filter((e) => e.activeUntil > nowMs);
 
     return {
-      resident: {
-        ...resident,
-        channelNumber: resident.channelNumber ?? hub.order * 108 + resident.idx + 1,
-      },
+      resident: sanitizePublicResident(resident, hub.order),
       hub,
       weather,
       state,
@@ -390,20 +437,45 @@ export const multiCam = query({
 export const networkFeed = query({
   args: {},
   handler: async (ctx) => {
-    const chats = await ctx.db
-      .query('geoChats')
-      .withIndex('statusRecent', (q) => q.eq('status', 'done'))
-      .order('desc')
-      .take(12);
-    const posts = await ctx.db.query('feedPosts').withIndex('recent').order('desc').take(20);
-    const events = await ctx.db.query('townEvents').withIndex('recent').order('desc').take(10);
-    const weather = await ctx.db.query('hubWeather').collect();
+    const now = Date.now();
+    const [chats, posts, events, weather, feedsRaw] = await Promise.all([
+      ctx.db
+        .query('geoChats')
+        .withIndex('statusRecent', (q) => q.eq('status', 'done'))
+        .order('desc')
+        .take(12),
+      ctx.db.query('feedPosts').withIndex('recent').order('desc').take(20),
+      ctx.db.query('townEvents').withIndex('recent').order('desc').take(10),
+      ctx.db.query('hubWeather').collect(),
+      (ctx.db as any)
+        .query('localFeedItems')
+        .withIndex('publishedAt')
+        .order('desc')
+        .take(25),
+    ]);
+
+    const localFeeds = (Array.isArray(feedsRaw) ? feedsRaw : [])
+      .filter((f: any) => !f.expiresAt || f.expiresAt > now)
+      .slice(0, 10)
+      .map((f: any) => ({
+        _id: f._id,
+        externalId: f.externalId,
+        source: f.source,
+        hubSlug: f.hubSlug,
+        title: f.title,
+        summary: f.summary,
+        severity: f.severity,
+        url: f.url,
+        publishedAt: f.publishedAt,
+        expiresAt: f.expiresAt,
+      }));
 
     return {
       chats: chats.filter((c) => c.transcript.length > 0).slice(0, 8),
       posts: posts.slice(0, 12),
-      events: events.filter((e) => e.activeUntil > Date.now()).slice(0, 6),
+      events: events.filter((e) => e.activeUntil > now).slice(0, 6),
       weather,
+      localFeeds,
     };
   },
 });
@@ -444,41 +516,7 @@ export const hub = query({
       residents: residents.map((r) => {
         const st = stateMap.get(r.idx);
         return {
-          _id: r._id,
-          idx: r.idx,
-          channelNumber: r.channelNumber ?? hub.order * 108 + r.idx + 1,
-          name: r.name,
-          age: r.age,
-          role: r.role,
-          workplace: r.workplace,
-          bio: r.bio,
-          traits: r.traits,
-          color: r.color,
-          avatar: r.avatar,
-          day: r.day,
-          weekendDay: r.weekendDay,
-          homeName: r.homeName,
-          homeLat: r.homeLat,
-          homeLng: r.homeLng,
-          archetype: r.archetype,
-          showTitle: r.showTitle,
-          currentGoal: r.currentGoal,
-          favoritePlaceName: r.favoritePlaceName,
-          householdNote: r.householdNote,
-          contactEmail: r.contactEmail,
-          phone: r.phone,
-          googleEmail: r.googleEmail,
-          googleAttached: r.googleAttached,
-          locationHistoryAttached: r.locationHistoryAttached,
-          esimAttached: r.esimAttached,
-          androidDeviceAttached: r.androidDeviceAttached,
-          handsetModel: r.handsetModel,
-          googleCalendarId: r.googleCalendarId,
-          website: r.website,
-          socials: r.socials,
-          adminNotes: r.adminNotes,
-          profileUpdatedAt: r.profileUpdatedAt,
-          persona: r.persona,
+          ...sanitizePublicResident(r, hub.order),
           mood: st?.mood,
           currentActivity: st?.currentActivity,
           currentThought: st?.currentThought,

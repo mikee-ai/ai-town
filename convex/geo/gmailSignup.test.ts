@@ -11,6 +11,33 @@ import {
 } from './gmailSignupLogic';
 import { haversineMeters } from './locationHistoryLogic';
 
+const TEST_VAULT_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+let savedVaultKey: string | undefined;
+
+beforeAll(() => {
+  savedVaultKey = process.env.VAULT_MASTER_KEY;
+  process.env.VAULT_MASTER_KEY = TEST_VAULT_KEY;
+});
+
+afterAll(() => {
+  if (savedVaultKey === undefined) delete process.env.VAULT_MASTER_KEY;
+  else process.env.VAULT_MASTER_KEY = savedVaultKey;
+});
+
+async function expectRejectsMatch(promise: Promise<unknown>, pattern: RegExp) {
+  let caught: unknown;
+  let rejected = false;
+  try {
+    await promise;
+  } catch (err) {
+    rejected = true;
+    caught = err;
+  }
+  expect(rejected).toBe(true);
+  const msg = caught instanceof Error ? caught.message : String(caught);
+  expect(msg).toMatch(pattern);
+}
+
 class FakeQuery {
   private rows: any[];
 
@@ -360,7 +387,7 @@ describe('GSL-1: Home-Locked Gmail Signup & Lifetime Origin Continuity', () => {
     expect(maskedPlan.profile.maskedWifiBssid).toMatch(/:?\*\*:\*\*:\*\*$/);
 
     // Cannot seal before prepareHomeGmailSignup!
-    await expect(
+    await expectRejectsMatch(
       gmailSignupHandlers.sealHomeGmailSignup(db as any, {
         channelNumber: 110,
         email: 'luca.floyd.69@gmail.com',
@@ -370,7 +397,8 @@ describe('GSL-1: Home-Locked Gmail Signup & Lifetime Origin Continuity', () => {
         ipRegionState: 'NC',
         nowMs: 1_764_300_010_000,
       }),
-    ).rejects.toThrow(/prepare/i);
+      /prepare/i,
+    );
 
     // Step 1: Prepare & lock home origin
     const prep = await gmailSignupHandlers.prepareHomeGmailSignup(db as any, {
@@ -411,7 +439,7 @@ describe('GSL-1: Home-Locked Gmail Signup & Lifetime Origin Continuity', () => {
     expect(auditDump).toContain('174.196.*.*/24');
 
     // Second seal or swapping email / clearing proxyEndpoint on CH 0110 is refused
-    await expect(
+    await expectRejectsMatch(
       gmailSignupHandlers.sealHomeGmailSignup(db as any, {
         channelNumber: 110,
         email: 'another.handle@gmail.com',
@@ -420,50 +448,56 @@ describe('GSL-1: Home-Locked Gmail Signup & Lifetime Origin Continuity', () => {
         ipRegionState: 'NC',
         nowMs: 1_764_300_070_000,
       }),
-    ).rejects.toThrow(/Immutable Origin Seal/i);
+      /Immutable Origin Seal/i,
+    );
 
-    await expect(
+    await expectRejectsMatch(
       adminHandlers.connectGmail(db as any, {
         channelNumber: 110,
         email: 'different.person@gmail.com',
         nowMs: 1_764_300_080_000,
       }),
-    ).rejects.toThrow(/Immutable Origin Seal/i);
+      /Immutable Origin Seal/i,
+    );
 
-    await expect(
+    await expectRejectsMatch(
       adminHandlers.connectGmail(db as any, {
         channelNumber: 110,
         email: 'luca.floyd.69@gmail.com',
         proxyEndpoint: '',
         nowMs: 1_764_300_090_000,
       }),
-    ).rejects.toThrow(/Immutable Origin Seal/i);
+      /Immutable Origin Seal/i,
+    );
 
     // 3. Immutable Birthplace Lock: cannot reassign to CH 0111, return to shared pool, or change device stickyIpCidr to a different subnet!
-    await expect(
+    await expectRejectsMatch(
       adminHandlers.connectGmail(db as any, {
         channelNumber: 111,
         email: 'luca.floyd.69@gmail.com',
         reassign: true,
         nowMs: 1_764_300_100_000,
       }),
-    ).rejects.toThrow(/Immutable Origin Seal/i);
+      /Immutable Origin Seal/i,
+    );
 
-    await expect(
+    await expectRejectsMatch(
       adminHandlers.disconnectGmail(db as any, {
         channelNumber: 110,
         mode: 'pool',
         nowMs: 1_764_300_110_000,
       }),
-    ).rejects.toThrow(/Immutable Origin Seal/i);
+      /Immutable Origin Seal/i,
+    );
 
-    await expect(
+    await expectRejectsMatch(
       androidDevicesHandlers.configureCharacterDevice(db as any, {
         channelNumber: 110,
         stickyIpCidr: '71.44.88.0/24',
         nowMs: 1_764_300_120_000,
       }),
-    ).rejects.toThrow(/Immutable Origin Seal/i);
+      /Immutable Origin Seal/i,
+    );
 
     // 4. Device session heartbeat blocks immediately if IP or GPS drifts from Gmail seal
     const badHeartbeat = await androidDevicesHandlers.recordDeviceSessionHeartbeat(db as any, {
@@ -540,8 +574,15 @@ describe('GSL-1: Home-Locked Gmail Signup & Lifetime Origin Continuity', () => {
     };
     let imapConnections = 0;
     let smtpConnections = 0;
+    const trackedSockets = new Set<any>();
+    const trackSocket = (sock: any) => {
+      trackedSockets.add(sock);
+      sock.once('close', () => trackedSockets.delete(sock));
+      return sock;
+    };
 
     const ipinfoServer = tls.createServer({ key: keyPem, cert: certPem }, (sock) => {
+      trackSocket(sock);
       sock.once('data', () => {
         const body = JSON.stringify(ipinfoPayload);
         sock.end(
@@ -551,6 +592,7 @@ describe('GSL-1: Home-Locked Gmail Signup & Lifetime Origin Continuity', () => {
     });
 
     const imapServer = tls.createServer({ key: keyPem, cert: certPem }, (sock) => {
+      trackSocket(sock);
       imapConnections++;
       sock.setEncoding('utf8');
       sock.write('* OK Gimap ready\r\n');
@@ -571,6 +613,7 @@ describe('GSL-1: Home-Locked Gmail Signup & Lifetime Origin Continuity', () => {
     });
 
     const smtpServer = tls.createServer({ key: keyPem, cert: certPem }, (sock) => {
+      trackSocket(sock);
       smtpConnections++;
       sock.setEncoding('utf8');
       sock.write('220 smtp.gmail.com ESMTP ready\r\n');
@@ -597,6 +640,7 @@ describe('GSL-1: Home-Locked Gmail Signup & Lifetime Origin Continuity', () => {
     ]);
 
     const socksServer = net.createServer((client) => {
+      trackSocket(client);
       client.once('data', () => {
         client.write(Buffer.from([0x05, 0x00]));
         client.once('data', (req) => {
@@ -608,13 +652,17 @@ describe('GSL-1: Home-Locked Gmail Signup & Lifetime Origin Continuity', () => {
             port = req.readUInt16BE(5 + len);
           }
           const mappedPort = host === 'ipinfo.io' ? ipinfoPort : port === 993 ? imapPort : smtpPort;
-          const upstream = net.connect({ host: '127.0.0.1', port: mappedPort }, () => {
-            client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x00]));
-            client.pipe(upstream);
-            upstream.pipe(client);
-          });
+          const upstream = trackSocket(
+            net.connect({ host: '127.0.0.1', port: mappedPort }, () => {
+              client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x00]));
+              client.pipe(upstream);
+              upstream.pipe(client);
+            }),
+          );
           upstream.on('error', () => client.destroy());
           client.on('error', () => upstream.destroy());
+          upstream.on('close', () => client.destroy());
+          client.on('close', () => upstream.destroy());
         });
       });
     });
@@ -729,12 +777,13 @@ describe('GSL-1: Home-Locked Gmail Signup & Lifetime Origin Continuity', () => {
 
       // 4. Even WITH warm SOCKS5 cache, if character GPS drifts >25km from home, access is refused with 0 new IMAP/SMTP sockets!
       liveOverrideFix = { lat: 35.5951, lng: -82.5515 }; // Asheville (>150km away)
-      await expect(
+      await expectRejectsMatch(
         realCommsNode.testGmailConnection._handler(fakeActionCtx, {
           token: 'test-gsl-admin-token',
           channelNumber: 110,
         }),
-      ).rejects.toThrow(/Immutable Origin Seal|blocked_geo_drift/i);
+        /Immutable Origin Seal|blocked_geo_drift/i,
+      );
       expect(imapConnections).toBe(2);
       expect(smtpConnections).toBe(2);
 
@@ -752,22 +801,32 @@ describe('GSL-1: Home-Locked Gmail Signup & Lifetime Origin Continuity', () => {
         region: 'NC',
         timezone: 'America/New_York',
       };
-      await expect(
+      await expectRejectsMatch(
         realCommsNode.testGmailConnection._handler(fakeActionCtx, {
           token: 'test-gsl-admin-token',
           channelNumber: 110,
         }),
-      ).rejects.toThrow(/outside|Immutable Origin Seal|blocked_ip_mismatch/i);
+        /outside|Immutable Origin Seal|blocked_ip_mismatch/i,
+      );
       expect(imapConnections).toBe(2);
       expect(smtpConnections).toBe(2);
     } finally {
       realCommsNode.setTestTlsCaCertForTests(undefined);
       if (origAdminToken === undefined) delete process.env.ADMIN_TOKEN;
       else process.env.ADMIN_TOKEN = origAdminToken;
-      socksServer.close();
-      ipinfoServer.close();
-      imapServer.close();
-      smtpServer.close();
+      for (const sock of trackedSockets) {
+        try {
+          sock.destroy();
+        } catch {}
+      }
+      const closeServer = (srv: any) =>
+        new Promise<void>((resolve) => srv.close(() => resolve()));
+      await Promise.all([
+        closeServer(socksServer),
+        closeServer(ipinfoServer),
+        closeServer(imapServer),
+        closeServer(smtpServer),
+      ]);
       rmSync(certDir, { recursive: true, force: true });
     }
   });

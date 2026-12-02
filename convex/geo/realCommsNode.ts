@@ -21,6 +21,7 @@ import {
 } from './gmailSignupLogic';
 import { generateTotpCode, normalizeGmailAddress } from './identityVault';
 import { chat, llmConfigured, parseJsonBlock } from './llm';
+import { isAitownEmailAddress, resolveResidentAitownMailbox } from './realComms';
 import { isQuarantineTriggerError } from './warmupLogic';
 
 const DEFAULT_SMTP_HOST = 'smtp.gmail.com';
@@ -1082,6 +1083,11 @@ export const sendCharacterGmail = action({
         0.75,
         'hero',
         'normal',
+        {
+          ctx,
+          channelNumber: context.resident?.channelNumber ?? args.channelNumber,
+          operation: 'email_draft',
+        },
       );
       const parsed = parseJsonBlock<{ subject?: string; body?: string }>(reply.text);
       if (parsed?.subject && !finalSubject) finalSubject = parsed.subject.trim();
@@ -1361,6 +1367,11 @@ export const draftInboundReplyInternal = internalAction({
           0.7,
           'fast',
           'batch',
+          {
+            ctx,
+            channelNumber: resident?.channelNumber ?? inbound?.channelNumber,
+            operation: 'inbound_reply_draft',
+          },
         );
         const parsed = parseJsonBlock<{ subject?: string; body?: string }>(llmRes.text);
         if (parsed?.body?.trim()) {
@@ -1395,7 +1406,7 @@ export const draftInboundReplyInternal = internalAction({
   },
 });
 
-async function runDispatchApprovedGmailById(ctx: ActionCtx, commId: string) {
+export async function runDispatchApprovedGmailById(ctx: ActionCtx, commId: string) {
   const claim: any = await ctx.runMutation(
     internal.geo.realComms.claimApprovedGmailForSendInternal,
     { commId },
@@ -1411,6 +1422,55 @@ async function runDispatchApprovedGmailById(ctx: ActionCtx, commId: string) {
     internal.geo.realComms.getCharacterCommsContextInternal,
     { hubSlug: claim.hubSlug, idx: claim.idx },
   );
+
+  const fromClaimAitown = isAitownEmailAddress(claim.fromAddress);
+  const inboundAitown = isAitownEmailAddress(claim.inboundToAddress);
+  const residentAitownMailbox = resolveResidentAitownMailbox(
+    context.resident,
+    claim.channelNumber,
+  );
+  const shouldRouteViaStalwart =
+    fromClaimAitown ||
+    inboundAitown ||
+    (!context.gmail && Boolean(residentAitownMailbox));
+
+  if (shouldRouteViaStalwart) {
+    const fromAddress = fromClaimAitown
+      ? String(claim.fromAddress).trim().toLowerCase()
+      : inboundAitown
+        ? String(claim.inboundToAddress).trim().toLowerCase()
+        : residentAitownMailbox!;
+    const enq: any = await ctx.runMutation(
+      (internal.geo as any).stalwartOutbox.enqueueStalwartReplyFromCommInternal,
+      {
+        commId,
+        channelNumber: claim.channelNumber ?? context.resident.channelNumber,
+        toAddress: claim.peerAddress,
+        subject: claim.subject || `Re: Note from ${context.resident.name}`,
+        body: claim.body,
+        fromAddress,
+        replyToCommId: claim.replyToCommId ?? commId,
+        inReplyTo: claim.inReplyTo,
+        references: claim.references,
+      },
+    );
+    if (!enq?.ok) {
+      const errMsg = enq?.error || 'Failed to enqueue @aitown.tv reply into stalwartOutbox';
+      await ctx.runMutation(internal.geo.realComms.finalizeApprovedGmailSendInternal, {
+        commId,
+        status: 'failed',
+        fromEmail: fromAddress,
+        error: String(errMsg).slice(0, 280),
+      });
+      throw new Error(errMsg);
+    }
+    return {
+      ...enq,
+      _id: commId,
+      via: 'stalwart',
+    };
+  }
+
   if (!context.gmail) {
     const missingMsg = `No active Gmail connected to ${claim.characterName}`;
     await ctx.runMutation(internal.geo.realComms.finalizeApprovedGmailSendInternal, {
@@ -1915,7 +1975,7 @@ export const approveAndSendCharacterReply = action({
       return { channel: 'sms', status: approved.status, comm: approved };
     }
     const sentComm = await runDispatchApprovedGmailById(ctx, approved._id);
-    return { channel: 'gmail', status: 'sent', comm: sentComm };
+    return { channel: 'gmail', status: sentComm?.status ?? 'sent', comm: sentComm };
   },
 });
 

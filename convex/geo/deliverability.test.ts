@@ -24,7 +24,31 @@ describe('summarizeDeliverabilityReports', () => {
     expect(summary.reasons[0]).toContain('no deliverability reports');
   });
 
-  test('grades healthy at or above 98% DMARC alignment', () => {
+  test('requires TLS-RPT data before grading healthy (DMARC-only grades warning)', () => {
+    const dmarcOnly = summarizeDeliverabilityReports([
+      {
+        reportType: 'dmarc_aggregate',
+        totalMessages: 100,
+        spfPassCount: 100,
+        dkimPassCount: 100,
+        dmarcAlignedCount: 100,
+      },
+    ]);
+    expect(dmarcOnly.healthGrade).toBe('warning');
+    expect(dmarcOnly.hasData).toBe(true);
+    expect(dmarcOnly.tlsReportCount).toBe(0);
+    expect(dmarcOnly.tlsSessionCount).toBe(0);
+    expect(dmarcOnly.reasons.join(' ')).toContain('TLS-RPT');
+
+    const zeroSessionTls = summarizeDeliverabilityReports([
+      { reportType: 'dmarc_aggregate', totalMessages: 100, dmarcAlignedCount: 100 },
+      { reportType: 'tls_rpt', tlsSuccessCount: 0, tlsFailureCount: 0 },
+    ]);
+    expect(zeroSessionTls.healthGrade).toBe('warning');
+    expect(zeroSessionTls.reasons.join(' ')).toContain('TLS-RPT');
+  });
+
+  test('grades healthy at or above 98% DMARC alignment when TLS-RPT is also healthy', () => {
     const summary = summarizeDeliverabilityReports([
       {
         reportType: 'dmarc_aggregate',
@@ -33,6 +57,11 @@ describe('summarizeDeliverabilityReports', () => {
         dkimPassCount: 99,
         dmarcAlignedCount: 100,
       },
+      {
+        reportType: 'tls_rpt',
+        tlsSuccessCount: 50,
+        tlsFailureCount: 0,
+      },
     ]);
     expect(summary.healthGrade).toBe('healthy');
     expect(summary.hasData).toBe(true);
@@ -40,10 +69,11 @@ describe('summarizeDeliverabilityReports', () => {
     expect(summary.dmarcAlignedRate).toBe(1);
     expect(summary.dkimPassRate).toBeCloseTo(0.99, 6);
 
-    // Exactly 98% is still healthy.
+    // Exactly 98% is still healthy when TLS-RPT is present and passing.
     expect(
       summarizeDeliverabilityReports([
         { reportType: 'dmarc_aggregate', totalMessages: 50, dmarcAlignedCount: 49 },
+        { reportType: 'tls_rpt', tlsSuccessCount: 50, tlsFailureCount: 0 },
       ]).healthGrade,
     ).toBe('healthy');
   });
@@ -93,6 +123,11 @@ describe('summarizeDeliverabilityReports', () => {
         spfPassCount: 500, // over-reported -> clamped to 40
         dkimPassCount: -10, // negative -> 0
         dmarcAlignedCount: 38,
+      },
+      {
+        reportType: 'tls_rpt',
+        tlsSuccessCount: 100,
+        tlsFailureCount: 0,
       },
     ]);
     expect(summary.dmarcReportCount).toBe(2);
@@ -280,7 +315,25 @@ describe('deliverability handlers (US-005)', () => {
   });
 
   test('re-ingesting the same reportId upserts instead of double counting', async () => {
-    const { db, rows } = makeFakeDb({ emailDeliverabilityReports: [HEALTHY_REPORT] });
+    const { db, rows } = makeFakeDb({
+      emailDeliverabilityReports: [
+        HEALTHY_REPORT,
+        {
+          _id: 'emailDeliverabilityReports:tls1',
+          reportId: 'google.com-aitown.tv-tls-1',
+          reportType: 'tls_rpt',
+          totalMessages: 0,
+          spfPassCount: 0,
+          dkimPassCount: 0,
+          dmarcAlignedCount: 0,
+          tlsSuccessCount: 50,
+          tlsFailureCount: 0,
+          receivedAt: NOW - 1000,
+          createdAt: NOW - 1000,
+          updatedAt: NOW - 1000,
+        },
+      ],
+    });
 
     const replay = await deliverabilityHandlers.ingestDeliverabilityReport(db, {
       reportType: 'dmarc_aggregate',
@@ -295,7 +348,7 @@ describe('deliverability handlers (US-005)', () => {
     expect(replay.ok).toBe(true);
     if (!replay.ok) throw new Error('replay should be accepted');
     expect(replay.duplicate).toBe(true);
-    expect(rows.emailDeliverabilityReports).toHaveLength(1);
+    expect(rows.emailDeliverabilityReports).toHaveLength(2);
 
     const summary = await deliverabilityHandlers.getDeliverabilitySummary(db);
     expect(summary.totalMessages).toBe(100);
@@ -344,11 +397,25 @@ describe('deliverability handlers (US-005)', () => {
           createdAt: NOW - 30 * 86_400_000,
         },
         { ...HEALTHY_REPORT, _id: 'emailDeliverabilityReports:new', reportId: 'new-report' },
+        {
+          _id: 'emailDeliverabilityReports:new-tls',
+          reportId: 'new-tls-report',
+          reportType: 'tls_rpt',
+          totalMessages: 0,
+          spfPassCount: 0,
+          dkimPassCount: 0,
+          dmarcAlignedCount: 0,
+          tlsSuccessCount: 50,
+          tlsFailureCount: 0,
+          receivedAt: NOW - 1000,
+          createdAt: NOW - 1000,
+          updatedAt: NOW - 1000,
+        },
       ],
     });
 
     const all = await deliverabilityHandlers.getDeliverabilitySummary(db);
-    expect(all.reportCount).toBe(2);
+    expect(all.reportCount).toBe(3);
     expect(all.totalMessages).toBe(1100);
     expect(all.healthGrade).toBe('critical');
 
@@ -356,7 +423,7 @@ describe('deliverability handlers (US-005)', () => {
       sinceMs: NOW - 7 * 86_400_000,
     });
     expect(recent.sinceMs).toBe(NOW - 7 * 86_400_000);
-    expect(recent.reportCount).toBe(1);
+    expect(recent.reportCount).toBe(2);
     expect(recent.totalMessages).toBe(100);
     expect(recent.healthGrade).toBe('healthy');
   });

@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -62,6 +63,7 @@ DEFAULT_PAUSE_SEC = 5.0
 MAX_PROMPT_CHARS = 4000
 BUSY_STATUSES = ("claimed", "running")
 COMPLETED_STATUSES = ("completed", "failed")
+INTERNAL_PEER_EMAIL_RE = re.compile(r"^ch(\d{4})@aitown\.tv$")
 
 
 class DispatcherError(OrchestratorError):
@@ -122,17 +124,21 @@ def local_hour_now(now_ms: int | None = None, timezone: str = DEFAULT_TIMEZONE) 
 
 def normalize_profile(raw: Mapping[str, Any] | None) -> dict[str, Any] | None:
     """Accept `{profile}`, `{voice}`, or a bare voice profile; None when absent."""
-    if not isinstance(raw, Mapping):
+    if not isinstance(raw, Mapping) or raw.get("ok") is False:
         return None
     for key in ("profile", "voice"):
         nested = raw.get(key)
         if isinstance(nested, Mapping):
-            return dict(nested)
+            merged = dict(nested)
+            for top_key in ("hubSlug", "hub", "lastDraftAt", "channelNumber", "characterName"):
+                if top_key in raw and (top_key not in merged or merged[top_key] is None):
+                    merged[top_key] = raw[top_key]
+            return merged
     return dict(raw) if raw else None
 
 
 def normalize_status(raw: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    if not isinstance(raw, Mapping):
+    if not isinstance(raw, Mapping) or raw.get("ok") is False:
         return None
     return dict(raw)
 
@@ -177,8 +183,75 @@ def build_voice_context(profile: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def select_internal_peers(
+    peers_resp: Mapping[str, Any] | None,
+    *,
+    sender_channel: int | None = None,
+    limit: int = 5,
+) -> list[dict[str, Any]]:
+    """Filter peer-graph response strictly to internal `chXXXX@aitown.tv` residents."""
+    if not isinstance(peers_resp, Mapping) or peers_resp.get("ok") is False:
+        return []
+    raw_list: Any = None
+    for key in ("suggestions", "peers"):
+        candidate = peers_resp.get(key)
+        if isinstance(candidate, Sequence) and not isinstance(candidate, (str, bytes)):
+            raw_list = candidate
+            break
+    if raw_list is None:
+        return []
+
+    cap = max(1, int(limit))
+    seen: set[int] = set()
+    selected: list[dict[str, Any]] = []
+    for item in raw_list:
+        if not isinstance(item, Mapping):
+            continue
+        email_addr = str(item.get("email") or "").strip().lower()
+        match = INTERNAL_PEER_EMAIL_RE.match(email_addr)
+        if not match:
+            continue
+        email_ch = int(match.group(1))
+        raw_ch = item.get("channelNumber")
+        if raw_ch is not None and not isinstance(raw_ch, bool):
+            try:
+                ch_num = int(raw_ch)
+            except (TypeError, ValueError):
+                continue
+            if ch_num != email_ch:
+                continue
+        else:
+            ch_num = email_ch
+        if ch_num < 1 or ch_num > CHARACTER_COUNT:
+            continue
+        if sender_channel is not None and ch_num == int(sender_channel):
+            continue
+        if ch_num in seen:
+            continue
+        seen.add(ch_num)
+        selected.append(
+            {
+                "channelNumber": ch_num,
+                "email": email_addr,
+                "name": str(item.get("name") or "").strip()[:60],
+                "hubSlug": str(item.get("hubSlug") or "").strip()[:40],
+                "reason": str(item.get("reason") or "").strip()[:40],
+                "sameHub": bool(item.get("sameHub", False)),
+                "score": _num(item.get("score"), 0.0),
+            }
+        )
+        if len(selected) >= cap:
+            break
+    return selected
+
+
 def build_task_prompt(
-    profile: Mapping[str, Any], inbound: Sequence[Mapping[str, Any]] = ()
+    profile: Mapping[str, Any],
+    inbound: Sequence[Mapping[str, Any]] = (),
+    *,
+    feeds: Sequence[Mapping[str, Any]] = (),
+    extracted_visits: Sequence[Mapping[str, Any]] = (),
+    peers: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """Fail-closed task prompt: draft locally, never publish."""
     subjects = [
@@ -187,12 +260,63 @@ def build_task_prompt(
         if isinstance(item, Mapping)
     ]
     subjects = [s for s in subjects if s][:3]
+
+    visit_notes: list[str] = []
+    for item in extracted_visits:
+        if not isinstance(item, Mapping):
+            continue
+        place = str(item.get("placeName") or "").strip()[:60]
+        draft = str(item.get("draftText") or "").strip()[:100]
+        if place and draft:
+            visit_notes.append(f"{place}: {draft}")
+        elif place or draft:
+            visit_notes.append(place or draft)
+    visit_notes = visit_notes[:3]
+
+    feed_notes: list[str] = []
+    for item in feeds:
+        if not isinstance(item, Mapping):
+            continue
+        title = str(item.get("title") or "").strip()[:100]
+        severity = str(item.get("severity") or "").strip()[:20]
+        if title:
+            feed_notes.append(f"[{severity}] {title}" if severity else title)
+    feed_notes = feed_notes[:3]
+
+    peer_notes: list[str] = []
+    for item in peers:
+        if not isinstance(item, Mapping):
+            continue
+        email_addr = str(item.get("email") or "").strip().lower()
+        if not INTERNAL_PEER_EMAIL_RE.match(email_addr):
+            continue
+        name = str(item.get("name") or "").strip()[:40]
+        hub = str(item.get("hubSlug") or "").strip()[:30]
+        label = email_addr
+        meta = ", ".join(part for part in (name, hub) if part)
+        if meta:
+            label = f"{email_addr} ({meta})"
+        peer_notes.append(label)
+    peer_notes = peer_notes[:5]
+
     parts = [
         build_voice_context(profile),
         "",
         "Task: draft ONE short, authentic local-feed post about something in your own "
         "neighborhood today (a real errand, a place you actually go, a small observation).",
     ]
+    if visit_notes:
+        parts.append(
+            "Recent grounded visits (queued for operator review, never auto-post): "
+            + " | ".join(visit_notes)
+        )
+    if feed_notes:
+        parts.append("Local Carolinas feed context: " + " | ".join(feed_notes))
+    if peer_notes:
+        parts.append(
+            "Suggested internal @aitown.tv neighbor peers (context only): "
+            + " | ".join(peer_notes)
+        )
     if subjects:
         parts.append("Recent inbound messages you may answer privately: " + " | ".join(subjects))
     parts += [
@@ -314,7 +438,11 @@ class DispatcherClient:
         )
         with self._opener(request, timeout=self.timeout) as response:
             body = response.read().decode("utf-8")
-        return json.loads(body) if body.strip() else {}
+        parsed = json.loads(body) if body.strip() else {}
+        if isinstance(parsed, Mapping) and parsed.get("ok") is False:
+            error_msg = parsed.get("error") or parsed.get("reason") or "admin API returned ok=false"
+            raise DispatcherError(str(error_msg))
+        return parsed
 
     def get_profile(self, channel_number: int) -> dict[str, Any]:
         return self._request(
@@ -333,6 +461,91 @@ class DispatcherClient:
             None,
         )
 
+    def get_feeds(self, hub: str | None = None, limit: int = 10) -> dict[str, Any]:
+        params: dict[str, str] = {"limit": str(max(1, min(int(limit), 100)))}
+        if hub:
+            params["hub"] = str(hub)
+        qs = urllib.parse.urlencode(params)
+        return self._request("GET", f"/admin-api/feeds?{qs}", None)
+
+    def get_peers(
+        self,
+        channel_number: int,
+        limit: int = 5,
+        include_cross_hub: bool = True,
+    ) -> dict[str, Any]:
+        params = {
+            "ch": str(int(channel_number)),
+            "limit": str(max(1, min(int(limit), 50))),
+            "includeCrossHub": "true" if include_cross_hub else "false",
+        }
+        qs = urllib.parse.urlencode(params)
+        return self._request("GET", f"/admin-api/comms/peers?{qs}", None)
+
+    def suggest_peers(
+        self,
+        channel_number: int,
+        limit: int = 5,
+        include_cross_hub: bool = True,
+    ) -> dict[str, Any]:
+        return self._request(
+            "POST",
+            "/admin-api/comms/peers/suggest",
+            {
+                "channelNumber": int(channel_number),
+                "limit": max(1, min(int(limit), 50)),
+                "includeCrossHub": bool(include_cross_hub),
+            },
+        )
+
+    def extract_presence(
+        self,
+        ch: int | None = None,
+        limit: int = 10,
+        *,
+        bypass_sampling_for_test: bool | None = None,
+    ) -> dict[str, Any]:
+        """Trigger `locationHistory` -> `# A` draft extraction (never auto-publishes)."""
+        payload: dict[str, Any] = {"limit": max(1, min(int(limit), 50))}
+        if ch is not None:
+            payload["ch"] = int(ch)
+        if bypass_sampling_for_test is not None:
+            payload["bypassSamplingForTest"] = bool(bypass_sampling_for_test)
+        return self._request("POST", "/admin-api/presence/extract", payload)
+
+    def evaluate_presence(
+        self,
+        channel_number: int,
+        draft_text: str,
+        *,
+        platform: str = "local_feed",
+        location: Mapping[str, Any] | None = None,
+        visit: Mapping[str, Any] | None = None,
+        local_hour: int | None = None,
+        scheduled_post_at: int | None = None,
+        rating: float | None = None,
+        bypass_sampling_for_test: bool | None = None,
+    ) -> dict[str, Any]:
+        """Submit a draft to the `# A` pre-post self-check gate (never auto-publishes)."""
+        payload: dict[str, Any] = {
+            "channelNumber": int(channel_number),
+            "platform": str(platform),
+            "draftText": str(draft_text),
+        }
+        if location is not None:
+            payload["location"] = dict(location)
+        if visit is not None:
+            payload["visit"] = dict(visit)
+        if local_hour is not None:
+            payload["localHour"] = int(local_hour)
+        if scheduled_post_at is not None:
+            payload["scheduledPostAt"] = int(scheduled_post_at)
+        if rating is not None:
+            payload["rating"] = float(rating)
+        if bypass_sampling_for_test is not None:
+            payload["bypassSamplingForTest"] = bool(bypass_sampling_for_test)
+        return self._request("POST", "/admin-api/presence/evaluate", payload)
+
     def enqueue_task(self, channel_number: int, prompt: str) -> dict[str, Any]:
         """Enqueue a fail-closed `mode="task"` job (draft-only, never publish)."""
         return self._request(
@@ -349,11 +562,24 @@ class DispatcherClient:
 # ---------------------------------------------------------------- loop
 
 
+def _close_http_error(exc: BaseException) -> None:
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            exc.close()
+        except Exception:
+            pass
+
+
 def _recent_inbound(history: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     if not isinstance(history, Mapping):
         return []
-    items = history.get("messages") or history.get("comms") or history.get("history") or []
-    if not isinstance(items, Sequence):
+    items: Any = None
+    for key in ("items", "messages", "comms", "history"):
+        candidate = history.get(key)
+        if isinstance(candidate, Sequence) and not isinstance(candidate, (str, bytes)):
+            items = candidate
+            break
+    if items is None:
         return []
     inbound = [
         dict(item)
@@ -363,6 +589,24 @@ def _recent_inbound(history: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     return inbound[:3]
 
 
+def _feed_items(feeds: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(feeds, Mapping):
+        return []
+    raw = feeds.get("items")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    return [dict(item) for item in raw if isinstance(item, Mapping)][:3]
+
+
+def _extracted_items(extract_resp: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    if not isinstance(extract_resp, Mapping):
+        return []
+    raw = extract_resp.get("created")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    return [dict(item) for item in raw if isinstance(item, Mapping)][:3]
+
+
 def dispatch_once(
     client: DispatcherClient,
     channels: Sequence[int],
@@ -370,6 +614,7 @@ def dispatch_once(
     now_ms: int | None = None,
     local_hour: int | None = None,
     dry_run: bool = False,
+    extract_presence: bool = False,
     max_jobs: int = DEFAULT_MAX_JOBS,
     pause_sec: float = DEFAULT_PAUSE_SEC,
     sleeper: Callable[[float], None] = time.sleep,
@@ -385,7 +630,8 @@ def dispatch_once(
         try:
             profile_raw = client.get_profile(channel)
             status_raw = client.get_status(channel)
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as exc:
+        except (DispatcherError, urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as exc:
+            _close_http_error(exc)
             results.append(
                 {
                     "channelNumber": int(channel),
@@ -407,10 +653,53 @@ def dispatch_once(
         profile_doc = normalize_profile(profile_raw) or {}
         try:
             inbound = _recent_inbound(client.get_history(channel, limit=5))
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError):
+        except (DispatcherError, urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as exc:
+            _close_http_error(exc)
             inbound = []  # comms are context only; never a reason to publish
-        prompt = build_task_prompt(profile_doc, inbound)
+
+        feed_items: list[dict[str, Any]] = []
+        extracted_visits: list[dict[str, Any]] = []
+        if extract_presence:
+            if hasattr(client, "get_feeds"):
+                try:
+                    feed_items = _feed_items(
+                        client.get_feeds(hub=profile_doc.get("hubSlug"), limit=5)
+                    )
+                except (DispatcherError, urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as exc:
+                    _close_http_error(exc)
+                    feed_items = []
+            if not dry_run and enqueued < limit and hasattr(client, "extract_presence"):
+                try:
+                    ext_resp = client.extract_presence(ch=channel, limit=10)
+                    extracted_visits = _extracted_items(ext_resp)
+                    decision["extractedCount"] = int(
+                        _num(ext_resp.get("extractedCount"), len(extracted_visits))
+                    )
+                except (DispatcherError, urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as exc:
+                    _close_http_error(exc)
+                    decision["extractedCount"] = 0
+
+        peer_suggestions: list[dict[str, Any]] = []
+        if hasattr(client, "suggest_peers"):
+            try:
+                peers_resp = client.suggest_peers(channel, limit=5)
+                peer_suggestions = select_internal_peers(
+                    peers_resp, sender_channel=channel, limit=5
+                )
+            except (DispatcherError, urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as exc:
+                _close_http_error(exc)
+                peer_suggestions = []
+
+        prompt = build_task_prompt(
+            profile_doc,
+            inbound,
+            feeds=feed_items,
+            extracted_visits=extracted_visits,
+            peers=peer_suggestions,
+        )
         decision["prompt"] = prompt
+        if peer_suggestions:
+            decision["suggestedPeers"] = [p["email"] for p in peer_suggestions]
 
         if dry_run:
             decision["action"] = "dry_run"
@@ -424,7 +713,8 @@ def dispatch_once(
 
         try:
             response = client.enqueue_task(channel, prompt)
-        except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as exc:
+        except (DispatcherError, urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError) as exc:
+            _close_http_error(exc)
             decision.update(
                 {
                     "eligible": False,
@@ -436,13 +726,26 @@ def dispatch_once(
             results.append(decision)
             continue
 
-        job = (response or {}).get("job") or {}
+        if not isinstance(response, Mapping) or response.get("ok") is False:
+            err = response.get("error") if isinstance(response, Mapping) else None
+            decision.update(
+                {
+                    "eligible": False,
+                    "action": "skip",
+                    "ok": False,
+                    "reason": f"enqueue_rejected: {err}" if err else "enqueue_rejected",
+                    "prompt": None,
+                }
+            )
+            results.append(decision)
+            continue
+
+        job = response.get("job") or {}
         decision.update(
             {
                 "action": "enqueued",
-                "jobId": job.get("jobId")
-                or (response.get("jobId") if isinstance(response, Mapping) else None),
-                "ok": bool((response or {}).get("ok", True)),
+                "jobId": job.get("jobId") or response.get("jobId"),
+                "ok": bool(response.get("ok", True)),
             }
         )
         results.append(decision)
@@ -488,6 +791,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--token-file", default=None)
     parser.add_argument("--max-jobs", type=int, default=DEFAULT_MAX_JOBS)
     parser.add_argument("--pause-sec", type=float, default=DEFAULT_PAUSE_SEC)
+    parser.add_argument(
+        "--extract-presence",
+        action="store_true",
+        help="trigger /admin-api/presence/extract and include local feed context for eligible channels",
+    )
     parser.add_argument("--json", action="store_true", help="print full decisions as JSON")
     return parser
 
@@ -514,6 +822,7 @@ def main(
             active_client,
             channels,
             dry_run=bool(args.dry_run),
+            extract_presence=bool(args.extract_presence),
             max_jobs=args.max_jobs,
             pause_sec=0.0 if args.dry_run else args.pause_sec,
             sleeper=sleeper,
@@ -524,25 +833,26 @@ def main(
         else:
             for line in format_decisions(decisions):
                 print(redact_secrets(line, secrets))
+            enqueued = sum(1 for item in decisions if item.get("action") == "enqueued")
+            skipped = sum(1 for item in decisions if item.get("action") == "skip")
+            dry = sum(1 for item in decisions if item.get("action") == "dry_run")
+            print(
+                f"summary: {len(decisions)} channel(s), {enqueued} enqueued, "
+                f"{dry} dry-run eligible, {skipped} skipped"
+            )
 
-        enqueued = sum(1 for item in decisions if item.get("action") == "enqueued")
-        skipped = sum(1 for item in decisions if item.get("action") == "skip")
-        dry = sum(1 for item in decisions if item.get("action") == "dry_run")
-        print(
-            f"summary: {len(decisions)} channel(s), {enqueued} enqueued, "
-            f"{dry} dry-run eligible, {skipped} skipped"
-        )
         failures = sum(
             1
             for item in decisions
             if str(item.get("reason") or "").endswith(("fetch_failed: HTTPError", "enqueue_failed: HTTPError"))
         )
         return 1 if failures and not args.dry_run else 0
-    except DispatcherError as exc:
+    except OrchestratorError as exc:
         print(f"error: {redact_secrets(str(exc), secrets)}", file=sys.stderr)
         return 2
     except urllib.error.HTTPError as exc:
         print(f"error: admin API HTTP {exc.code}", file=sys.stderr)
+        _close_http_error(exc)
         return 1
     except urllib.error.URLError as exc:
         print(f"error: cannot reach admin API: {exc.reason}", file=sys.stderr)

@@ -123,6 +123,14 @@ crons.interval(
   {},
 );
 
+// AI Town · Carolinas: real Carolinas local feeds (NWS alerts, NCDOT/SCDOT traffic, local RSS).
+crons.interval(
+  'sync carolinas local feeds',
+  { minutes: 15 },
+  (internal.geo as any).localFeeds.syncAll,
+  {},
+);
+
 export default crons;
 
 const TablesToVacuum: TableNames[] = [

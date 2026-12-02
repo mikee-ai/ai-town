@@ -6,11 +6,19 @@ Run: python3 -m unittest scripts/test_mail_daemons.py
 
 from __future__ import annotations
 
+import datetime
 import io
 import json
+import os
+import shutil
+import socket
+import ssl
+import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import warnings
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
@@ -19,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import relay_bounce_monitor as monitor  # noqa: E402
 import stalwart_outbox_daemon as daemon  # noqa: E402
+import stalwart_send  # noqa: E402
 
 SENT_LINE = (
     "Dec  1 10:00:00 herz-vps postfix/smtp[1234]: 4ABCD: to=<a@gmail.com>, "
@@ -487,6 +496,376 @@ class ClientTests(unittest.TestCase):
         output = buffer.getvalue()
         self.assertIn('"workerId": "w1"', output)
         self.assertIn("stalwart_send.py", output)
+
+
+class ThreadingAndStalwartSendTests(unittest.TestCase):
+    def test_send_job_payload_forwards_optional_threading_headers(self):
+        with_headers = daemon.send_job_payload({
+            **JOB,
+            "inReplyTo": "<msg1@aitown.tv>",
+            "references": "<msg0@aitown.tv> <msg1@aitown.tv>",
+        })
+        self.assertEqual(with_headers["inReplyTo"], "<msg1@aitown.tv>")
+        self.assertEqual(with_headers["references"], "<msg0@aitown.tv> <msg1@aitown.tv>")
+
+        without_headers = daemon.send_job_payload(JOB)
+        self.assertNotIn("inReplyTo", without_headers)
+        self.assertNotIn("references", without_headers)
+
+    def test_stalwart_send_source_has_no_cert_none_and_uses_parseaddr(self):
+        src = (Path(__file__).resolve().parent / "stalwart_send.py").read_text(encoding="utf-8")
+        self.assertNotIn("CERT_NONE", src)
+        self.assertNotIn("check_hostname = False", src)
+        self.assertIn("parseaddr", src)
+
+    def test_is_external_recipient_handles_display_names(self):
+        self.assertFalse(stalwart_send.is_external_recipient("Maya Lin <ch0110@aitown.tv>"))
+        self.assertFalse(stalwart_send.is_external_recipient("ch0442@AITOWN.TV"))
+        self.assertTrue(stalwart_send.is_external_recipient("Alice <alice@gmail.com>"))
+        self.assertTrue(stalwart_send.is_external_recipient(""))
+
+    def test_is_external_recipient_blocks_spoofing_and_multi_recipient(self):
+        self.assertTrue(stalwart_send.is_external_recipient("user@aitown.tv <evil@example.com>"))
+        self.assertTrue(stalwart_send.is_external_recipient("ch0110@aitown.tv, evil@example.com"))
+        self.assertTrue(stalwart_send.is_external_recipient("ch0110@aitown.tv; evil@example.com"))
+        self.assertTrue(stalwart_send.is_external_recipient("@aitown.tv"))
+        self.assertTrue(stalwart_send.is_external_recipient("ch0110@aitown.tv\nBcc: evil@example.com"))
+
+    def test_stalwart_send_rejects_multi_recipient_and_control_char_in_main(self):
+        script_path = str(Path(__file__).resolve().parent / "stalwart_send.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            mb_file = Path(tmp) / "mailboxes.json"
+            mb_file.write_text(
+                json.dumps({"mailboxes": [{"channel": 110, "username": "ch0110", "password": "pw", "primaryEmail": "ch0110@aitown.tv"}]}),
+                encoding="utf-8",
+            )
+            for bad_to in (
+                "ch0442@aitown.tv, evil@example.com",
+                "ch0442@aitown.tv; evil@example.com",
+                "ch0442@aitown.tv\r\nBcc: evil@example.com",
+            ):
+                with self.subTest(bad_to=bad_to):
+                    proc = subprocess.run(
+                        [sys.executable, script_path],
+                        input=json.dumps(
+                            {
+                                "channelNumber": 110,
+                                "toAddress": bad_to,
+                                "subject": "Hi",
+                                "body": "Body",
+                            }
+                        ),
+                        env={**os.environ, "AITOWN_MAILBOXES_PATH": str(mb_file)},
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                    )
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("ValueError", proc.stderr)
+
+
+class RelayBounceBoostFixTests(unittest.TestCase):
+    def test_soft_bounces_excluded_from_attempts_and_bounce_rate(self):
+        summary = monitor.parse_postfix_log_lines(
+            [SENT_LINE] * 9 + [HARD_BOUNCE_LINE] + [SOFT_BOUNCE_LINE] * 5
+        )
+        self.assertEqual(summary["sent"], 9)
+        self.assertEqual(summary["hard_bounces"], 1)
+        self.assertEqual(summary["soft_bounces"], 5)
+        self.assertEqual(summary["total_attempts"], 10)
+        self.assertAlmostEqual(summary["bounce_rate"], 0.10)
+        self.assertEqual(summary["min_sample"], 10)
+        self.assertTrue(summary["sampled"])
+
+    def test_min_sample_guard_suppresses_small_sample_bounce_alert_but_keeps_421(self):
+        small_summary = monitor.parse_postfix_log_lines([SENT_LINE, SENT_LINE, HARD_BOUNCE_LINE])
+        self.assertEqual(small_summary["total_attempts"], 3)
+        self.assertAlmostEqual(small_summary["bounce_rate"], 1 / 3)
+        self.assertFalse(small_summary["sampled"])
+        self.assertEqual(monitor.alert_reasons(small_summary), [])
+        self.assertIsNone(monitor.build_ntfy_request(small_summary))
+
+        # Lowering min_sample explicitly triggers the bounce-rate alert
+        self.assertEqual(len(monitor.alert_reasons(small_summary, min_sample=3)), 1)
+
+        # Gmail 421 must still alert immediately even when total_attempts < min_sample
+        throttled_small = monitor.parse_postfix_log_lines(
+            [SENT_LINE, HARD_BOUNCE_LINE, THROTTLE_421_LINE]
+        )
+        self.assertFalse(throttled_small["sampled"])
+        self.assertEqual(
+            monitor.alert_reasons(throttled_small),
+            ["Gmail 421 throttling observed 1x"],
+        )
+
+    def test_cli_min_sample_flag_and_summary_fields(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False) as handle:
+            handle.write("\n".join([SENT_LINE, SENT_LINE, HARD_BOUNCE_LINE]))
+            path = handle.name
+        try:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = monitor.main(["--log", path, "--json", "--dry-run", "--min-sample", "10"])
+            self.assertEqual(code, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["min_sample"], 10)
+            self.assertFalse(payload["sampled"])
+            self.assertEqual(payload["alert_reasons"], [])
+        finally:
+            Path(path).unlink()
+
+    def test_run_bounce_monitor_sh_fails_nonzero_when_ssh_fails(self):
+        sh_path = Path(__file__).resolve().parent / "run_bounce_monitor.sh"
+        self.assertTrue(os.access(sh_path, os.X_OK), "run_bounce_monitor.sh must be executable")
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            fake_ssh = tmp / "ssh"
+            fake_ssh.write_text("#!/usr/bin/env bash\necho 'ssh: connect failed' >&2\nexit 255\n", encoding="utf-8")
+            os.chmod(fake_ssh, 0o755)
+
+            proc = subprocess.run(
+                [str(sh_path), "--json", "--dry-run"],
+                env={**os.environ, "PATH": f"{tmp}:{os.environ.get('PATH', '')}"},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("connect failed", proc.stderr)
+            self.assertEqual(proc.stdout.strip(), "")
+
+            fake_ssh.write_text(f"#!/usr/bin/env bash\nprintf '%s\\n' {json.dumps(SENT_LINE)}\n", encoding="utf-8")
+            os.chmod(fake_ssh, 0o755)
+            proc_ok = subprocess.run(
+                [str(sh_path), "--json", "--dry-run"],
+                env={**os.environ, "PATH": f"{tmp}:{os.environ.get('PATH', '')}"},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+            parsed = json.loads(proc_ok.stdout)
+            self.assertEqual(parsed["sent"], 1)
+
+    def test_warmup_no_resource_warning_and_monkeypatch_honored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            warmup_file = Path(tmp) / "warmup.json"
+            today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+            warmup_file.write_text(json.dumps({"start_date": today, "counts": {today: 49}}), encoding="utf-8")
+            orig = stalwart_send.WARMUP_STATE_PATH
+            try:
+                stalwart_send.WARMUP_STATE_PATH = str(warmup_file)
+                with warnings.catch_warnings(record=True) as caught:
+                    warnings.simplefilter("always", ResourceWarning)
+                    sent, cap = stalwart_send.check_and_increment_warmup(is_external=True)
+                    self.assertEqual((sent, cap), (50, 50))
+                    with self.assertRaises(RuntimeError):
+                        stalwart_send.check_and_increment_warmup(is_external=True)
+                rw = [w for w in caught if issubclass(w.category, ResourceWarning)]
+                self.assertEqual(rw, [])
+            finally:
+                stalwart_send.WARMUP_STATE_PATH = orig
+
+    def test_allow_insecure_localhost_rejected_for_non_loopback(self):
+        with self.assertRaises(ValueError):
+            stalwart_send.build_smtp_ssl_context(
+                allow_insecure_localhost=True,
+                smtp_host="mail.aitown.tv",
+            )
+        ctx_default = stalwart_send.build_smtp_ssl_context()
+        self.assertEqual(ctx_default.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx_default.check_hostname)
+
+    def test_starttls_send_sets_threading_headers_and_only_increments_after_smtp_ok(self):
+        openssl = shutil.which("openssl")
+        self.assertIsNotNone(openssl, "openssl required for STARTTLS test")
+
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            ca_key = tmp / "ca.key"
+            ca_crt = tmp / "ca.pem"
+            ca_ext = tmp / "ca.ext"
+            ca_ext.write_text(
+                "[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\nprompt=no\n"
+                "[dn]\nCN=TestCA\n"
+                "[v3_ca]\nbasicConstraints=critical,CA:TRUE\n"
+                "keyUsage=critical,keyCertSign,cRLSign\n"
+                "subjectKeyIdentifier=hash\n"
+                "authorityKeyIdentifier=keyid:always,issuer\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key), "-out", str(ca_crt), "-days", "7", "-config", str(ca_ext), "-extensions", "v3_ca"],
+                check=True, capture_output=True,
+            )
+            srv_key = tmp / "srv.key"
+            srv_csr = tmp / "srv.csr"
+            srv_crt = tmp / "srv.pem"
+            ext = tmp / "srv.ext"
+            ext.write_text(
+                "basicConstraints=CA:FALSE\n"
+                "keyUsage=critical,digitalSignature,keyEncipherment\n"
+                "extendedKeyUsage=serverAuth\n"
+                "subjectKeyIdentifier=hash\n"
+                "authorityKeyIdentifier=keyid,issuer\n"
+                "subjectAltName=IP:127.0.0.1,DNS:localhost\n",
+                encoding="utf-8",
+            )
+            subprocess.run([openssl, "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(srv_key), "-out", str(srv_csr), "-subj", "/CN=127.0.0.1"], check=True, capture_output=True)
+            subprocess.run([openssl, "x509", "-req", "-in", str(srv_csr), "-CA", str(ca_crt), "-CAkey", str(ca_key), "-CAcreateserial", "-out", str(srv_crt), "-days", "7", "-extfile", str(ext)], check=True, capture_output=True)
+
+            untrusted_key = tmp / "bad.key"
+            untrusted_crt = tmp / "bad.pem"
+            subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(untrusted_key), "-out", str(untrusted_crt), "-days", "7", "-subj", "/CN=127.0.0.1"], check=True, capture_output=True)
+
+            mb_file = tmp / "mailboxes.json"
+            mb_file.write_text(
+                json.dumps({"mailboxes": [{"channel": 110, "username": "ch0110", "password": "pw", "primaryEmail": "ch0110@aitown.tv", "name": "Maya Lin"}]}),
+                encoding="utf-8",
+            )
+            warmup_file = tmp / "warmup.json"
+
+            received_msgs: list[str] = []
+
+            def run_smtp_server(cert_p: Path, key_p: Path):
+                sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sock.bind(("127.0.0.1", 0))
+                sock.listen(4)
+                port = sock.getsockname()[1]
+                stop = threading.Event()
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.load_cert_chain(certfile=str(cert_p), keyfile=str(key_p))
+
+                def serve():
+                    sock.settimeout(0.2)
+                    while not stop.is_set():
+                        try:
+                            conn, _ = sock.accept()
+                        except TimeoutError:
+                            continue
+                        except OSError:
+                            break
+                        try:
+                            conn.sendall(b"220 localhost ESMTP\r\n")
+                            buf = b""
+                            tconn = conn
+                            in_data = False
+                            data_lines: list[bytes] = []
+                            while True:
+                                chunk = tconn.recv(4096)
+                                if not chunk:
+                                    break
+                                buf += chunk
+                                while b"\r\n" in buf:
+                                    line, buf = buf.split(b"\r\n", 1)
+                                    if in_data:
+                                        if line == b".":
+                                            received_msgs.append(b"\r\n".join(data_lines).decode("utf-8", errors="replace"))
+                                            in_data = False
+                                            data_lines = []
+                                            tconn.sendall(b"250 2.0.0 OK\r\n")
+                                        else:
+                                            data_lines.append(line)
+                                        continue
+                                    upper = line.decode("utf-8", errors="replace").strip().upper()
+                                    if upper.startswith("EHLO"):
+                                        tconn.sendall(b"250-localhost\r\n250-STARTTLS\r\n250 AUTH PLAIN LOGIN\r\n")
+                                    elif upper == "STARTTLS":
+                                        tconn.sendall(b"220 Ready\r\n")
+                                        tconn = ctx.wrap_socket(tconn, server_side=True)
+                                    elif upper.startswith("AUTH"):
+                                        tconn.sendall(b"235 Authentication successful\r\n")
+                                    elif upper.startswith("MAIL FROM:") or upper.startswith("RCPT TO:"):
+                                        tconn.sendall(b"250 OK\r\n")
+                                    elif upper == "DATA":
+                                        in_data = True
+                                        tconn.sendall(b"354 End with <CRLF>.<CRLF>\r\n")
+                                    elif upper == "QUIT":
+                                        tconn.sendall(b"221 Bye\r\n")
+                                        return
+                                    else:
+                                        tconn.sendall(b"250 OK\r\n")
+                        except Exception:
+                            pass
+                        finally:
+                            for s in (tconn, conn):
+                                try:
+                                    s.close()
+                                except OSError:
+                                    pass
+
+                th = threading.Thread(target=serve, daemon=True)
+                th.start()
+                return sock, port, stop, th
+
+            script_path = str(Path(__file__).resolve().parent / "stalwart_send.py")
+
+            # 1. Untrusted cert fails closed AND warmup count stays 0
+            bad_sock, bad_port, bad_stop, bad_th = run_smtp_server(untrusted_crt, untrusted_key)
+            try:
+                proc_bad = subprocess.run(
+                    [sys.executable, "-W", "error::ResourceWarning", script_path],
+                    input=json.dumps({
+                        "channelNumber": 110,
+                        "toAddress": "external@example.com",
+                        "subject": "Fail TLS",
+                        "body": "Should fail",
+                    }),
+                    env={
+                        **os.environ,
+                        "AITOWN_MAILBOXES_PATH": str(mb_file),
+                        "AITOWN_WARMUP_STATE_PATH": str(warmup_file),
+                        "AITOWN_SMTP_HOST": "127.0.0.1",
+                        "AITOWN_SMTP_PORT": str(bad_port),
+                        "SSL_CERT_FILE": str(ca_crt),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(proc_bad.returncode, 0)
+                self.assertFalse(warmup_file.exists())
+            finally:
+                bad_stop.set()
+                bad_sock.close()
+                bad_th.join(timeout=2)
+
+            # 2. Trusted CA cert succeeds, sets In-Reply-To/References, and increments warmup
+            ok_sock, ok_port, ok_stop, ok_th = run_smtp_server(srv_crt, srv_key)
+            try:
+                proc_ok = subprocess.run(
+                    [sys.executable, "-W", "error::ResourceWarning", script_path],
+                    input=json.dumps({
+                        "channelNumber": 110,
+                        "toAddress": "Maya <ch0442@aitown.tv>",
+                        "subject": "Re: Hi",
+                        "body": "Hello neighbor",
+                        "inReplyTo": "<m1@aitown.tv>",
+                        "references": "<m0@aitown.tv> <m1@aitown.tv>",
+                    }),
+                    env={
+                        **os.environ,
+                        "AITOWN_MAILBOXES_PATH": str(mb_file),
+                        "AITOWN_WARMUP_STATE_PATH": str(warmup_file),
+                        "AITOWN_SMTP_HOST": "127.0.0.1",
+                        "AITOWN_SMTP_PORT": str(ok_port),
+                        "SSL_CERT_FILE": str(ca_crt),
+                    },
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+                out = json.loads(proc_ok.stdout)
+                self.assertTrue(out["ok"])
+                self.assertEqual(out["smtpCode"], 250)
+                self.assertEqual(len(received_msgs), 1)
+                self.assertIn("In-Reply-To: <m1@aitown.tv>", received_msgs[0])
+                self.assertIn("References: <m0@aitown.tv> <m1@aitown.tv>", received_msgs[0])
+            finally:
+                ok_stop.set()
+                ok_sock.close()
+                ok_th.join(timeout=2)
 
 
 if __name__ == "__main__":

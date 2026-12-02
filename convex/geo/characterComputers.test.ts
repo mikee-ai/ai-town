@@ -1,10 +1,16 @@
 import { describe, expect, test } from 'bun:test';
 import {
   canLaunchCharacterComputer,
+  canQueueCharacterComputer,
   characterWorkspacePaths,
   COMPUTER_BASE_DIR,
   MAX_CONCURRENT_COMPUTERS,
   nextJobStatus,
+  normalizeMemoryWritebacks,
+  preserveMarkdownSecrets,
+  sanitizeCharacterfileForSeed,
+  SECRET_KEYS_FORBIDDEN_IN_SEEDS,
+  stripMarkdownSecrets,
   validateComputerJobRequest,
   type ComputerJobStatus,
 } from './characterComputersLogic';
@@ -653,5 +659,272 @@ describe('reclaimStaleComputerJobs (US-001)', () => {
       graceSec: 10_000,
     });
     expect(bigGrace.reclaimedCount).toBe(0);
+  });
+});
+
+/* ============================================================
+ * Wave 3 F4: Unified Mind Sync & Queue Fixes.
+ * ============================================================ */
+
+describe('F4: queue past 15 active, identitySeed secret stripping, memoryWritebacks & listCharacterMemories', () => {
+  test('allows queueing jobs when active >= 15 and persists ipClass/networkEnabled on job rows', async () => {
+    const running = Array.from({ length: MAX_CONCURRENT_COMPUTERS }, (_, i) => ({
+      _id: `characterComputerJobs:run${i}`,
+      jobId: `ch0110-job-run-${i}`,
+      hubSlug: 'ballantyne',
+      idx: 1,
+      channelNumber: 110,
+      status: 'running',
+      createdAt: 1_760_000_000_000 + i,
+    }));
+    const { db, rows } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+      characterComputerJobs: running,
+    });
+
+    // Queueing succeeds even though 15 jobs are already running
+    const queued = await characterComputersHandlers.enqueueComputerJob(db, {
+      channelNumber: 110,
+      prompt: 'offline datacenter batch job',
+      ipClass: 'datacenter',
+      networkEnabled: false,
+      nowMs: 1_760_000_100_000,
+    });
+    expect(queued.ok).toBe(true);
+    if (!queued.ok) throw new Error('expected queue to succeed past concurrency cap');
+    expect(queued.status).toBe('queued');
+    expect(queued.ipClass).toBe('datacenter');
+    expect(queued.networkEnabled).toBe(false);
+
+    const inserted = rows.characterComputerJobs.find((j) => j.jobId === queued.jobId);
+    expect(inserted?.ipClass).toBe('datacenter');
+    expect(inserted?.networkEnabled).toBe(false);
+
+    // Claiming is still blocked while active === 15
+    const blocked = await characterComputersHandlers.claimNextComputerJob(db, {
+      workerId: 'w1',
+    });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.reason).toContain('Concurrency limit');
+    expect(canQueueCharacterComputer({ isQuarantined: false, ipClass: 'residential_home', networkEnabled: true }).allowed).toBe(true);
+  });
+
+  test('claimNextComputerJob re-verifies quarantine and ipClass/networkEnabled at claim time', async () => {
+    const { db, rows } = makeFakeDb({
+      townsfolk: [RESIDENT_110],
+    });
+    const q1 = await characterComputersHandlers.enqueueComputerJob(db, {
+      channelNumber: 110,
+      prompt: 'do local research',
+      ipClass: 'residential_home',
+      networkEnabled: true,
+      nowMs: 1_760_000_000_000,
+    });
+    expect(q1.ok).toBe(true);
+
+    // Computer becomes quarantined after job was queued
+    await db.patch(rows.characterComputers[0]._id, { status: 'quarantined' });
+    const blocked = await characterComputersHandlers.claimNextComputerJob(db, {
+      workerId: 'w1',
+      channelNumber: 110,
+    });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.reason).toContain('quarantined');
+
+    // Global claim also skips quarantined computer's job
+    const blockedGlobal = await characterComputersHandlers.claimNextComputerJob(db, {
+      workerId: 'w1',
+    });
+    expect(blockedGlobal.ok).toBe(false);
+  });
+
+  test('claimNextComputerJob returns sanitized identitySeed with voiceProfile, recentMemories, relationships, and zero secrets', async () => {
+    const richResident = {
+      ...RESIDENT_110,
+      role: 'Coffee Roaster',
+      currentGoal: 'Open Saturday pop-up tasting',
+      persona: {
+        characterfile: {
+          bio: ['Roasts small-batch beans in Ballantyne.'],
+          lore: ['Grew up near Charlotte.'],
+          knowledge: ['Knows local espresso spots.'],
+          style: { all: ['Warm and concise'], chat: ['Uses local landmarks'] },
+          secrets: ['SUPER_SECRET_PERSONAL_NOTE', 'Another hidden detail'],
+        },
+        protocolMarkdown: [
+          '# Persona protocol · Luca Floyd',
+          '',
+          '## Bio',
+          '- Roasts small-batch beans.',
+          '',
+          '## Secrets',
+          '- SUPER_SECRET_PERSONAL_NOTE',
+          '',
+          '## Protocol rules',
+          '- Stay in character.',
+        ].join('\n'),
+        bigFive: { openness: 70, conscientiousness: 65, extraversion: 60, agreeableness: 75, neuroticism: 30 },
+        aspects: [],
+        revisions: [],
+        generatedAt: 1_760_000_000_000,
+        generatedBy: 'llm',
+      },
+    };
+    const memories = Array.from({ length: 12 }, (_, i) => ({
+      _id: `geoMemories:${i}`,
+      hubSlug: 'ballantyne',
+      idx: 1,
+      kind: 'observation',
+      text: `Memory entry #${i}`,
+      importance: 5,
+      placeName: 'Roastery',
+      simMinute: 500 + i,
+      createdAt: 1_760_000_000_000 + i * 1000,
+    }));
+    const rels = [
+      {
+        _id: 'relationships:1',
+        hubSlug: 'ballantyne',
+        aIdx: 1,
+        bIdx: 2,
+        aName: 'Luca Floyd',
+        bName: 'Maya Lin',
+        label: 'Regular',
+        affinity: 72,
+        familiarity: 60,
+        summary: 'Talks coffee weekly',
+        lastChatAt: 1_760_000_005_000,
+      },
+    ];
+    const { db } = makeFakeDb({
+      townsfolk: [richResident],
+      geoMemories: memories,
+      relationships: rels,
+    });
+
+    await characterComputersHandlers.enqueueComputerJob(db, {
+      channelNumber: 110,
+      prompt: 'draft morning notes',
+      nowMs: 1_760_000_020_000,
+    });
+    const claimed = await characterComputersHandlers.claimNextComputerJob(db, {
+      workerId: 'w1',
+      nowMs: 1_760_000_025_000,
+    });
+    expect(claimed.ok).toBe(true);
+    if (!claimed.ok) throw new Error('claim failed');
+
+    const seed = claimed.job.identitySeed;
+    expect(seed.channelNumber).toBe(110);
+    expect(seed.chId).toBe('ch0110');
+    expect(seed.name).toBe('Luca Floyd');
+    expect(seed.hubSlug).toBe('ballantyne');
+    expect(seed.role).toBe('Coffee Roaster');
+    expect(seed.currentGoal).toBe('Open Saturday pop-up tasting');
+    expect(seed.voiceProfile.channelNumber).toBe(110);
+    expect(seed.recentMemories).toHaveLength(10);
+    expect(seed.recentMemories[0].text).toBe('Memory entry #11');
+    expect(seed.relationships).toHaveLength(1);
+    expect(seed.relationships[0].otherName).toBe('Maya Lin');
+    expect(seed.personaMarkdown).toContain('## Bio');
+    expect(seed.personaMarkdown).toContain('## Protocol rules');
+    expect(seed.personaMarkdown).not.toContain('## Secrets');
+    expect(seed.personaMarkdown).not.toContain('SUPER_SECRET_PERSONAL_NOTE');
+
+    const serialized = JSON.stringify(seed);
+    expect(serialized).not.toContain('SUPER_SECRET_PERSONAL_NOTE');
+    for (const forbidden of SECRET_KEYS_FORBIDDEN_IN_SEEDS) {
+      expect(Object.prototype.hasOwnProperty.call(seed.characterfile, forbidden)).toBe(false);
+      expect(serialized).not.toContain(`"${forbidden}"`);
+    }
+
+    // Pure helpers check
+    expect(stripMarkdownSecrets('## Bio\n- hi\n## Secrets\n- s1\n## Rules\n- r1')).toBe(
+      '## Bio\n- hi\n## Rules\n- r1',
+    );
+    expect(stripMarkdownSecrets('## Bio\nHello\n### Secrets\n- SECRET_H3\n## Rules\nBe nice')).toBe(
+      '## Bio\nHello\n## Rules\nBe nice',
+    );
+    expect(
+      stripMarkdownSecrets(
+        '## Bio\nHello\n### Secrets\n- SECRET_H3\n#### Nested\n- SECRET_H4\n### Sibling\nKeep me',
+      ),
+    ).toBe('## Bio\nHello\n### Sibling\nKeep me');
+    expect(
+      preserveMarkdownSecrets('## Bio\nEdited\n## Rules\nBe nice', '## Bio\nOld\n### Secrets\n- SECRET_H3\n## Rules\nBe nice'),
+    ).toBe('## Bio\nEdited\n## Rules\nBe nice\n\n### Secrets\n- SECRET_H3');
+    expect(sanitizeCharacterfileForSeed({ bio: ['a'], secrets: ['x'] })).toEqual({
+      bio: ['a'],
+      lore: [],
+      knowledge: [],
+      style: { all: [], chat: [] },
+    });
+  });
+
+  test('completeComputerJob scrubs & persists memoryWritebacks, updates goal, bumps sim stats, and lists newest-first', async () => {
+    const { db, rows } = makeFakeDb({
+      townsfolk: [{ ...RESIDENT_110 }],
+      sim: [{ _id: 'sim:main', key: 'main', statsMemories: 10, statsUpdatedAt: 1_760_000_000_000 }],
+    });
+
+    const enq = await characterComputersHandlers.enqueueComputerJob(db, {
+      channelNumber: 110,
+      prompt: 'check schedule',
+      nowMs: 1_760_000_000_000,
+    });
+    if (!enq.ok) throw new Error('enqueue failed');
+    await characterComputersHandlers.claimNextComputerJob(db, { workerId: 'w1' });
+
+    const manyWritebacks = [
+      {
+        kind: 'reflection',
+        text: '   Met user@example.com at https://secret.example/abc and called 704-555-1234 with OTP 123456   ',
+        importance: 15,
+        placeName: 'Main St Cafe',
+      },
+      { kind: 'observation', text: '    ' }, // empty -> skipped
+      ...Array.from({ length: 25 }, (_, i) => ({
+        kind: 'unknown_kind',
+        text: `Observation ${i + 1}`,
+        importance: 0,
+      })),
+    ];
+
+    const normalized = normalizeMemoryWritebacks(manyWritebacks);
+    expect(normalized).toHaveLength(20);
+
+    const comp = await characterComputersHandlers.completeComputerJob(db, {
+      channelNumber: 110,
+      jobId: enq.jobId,
+      exitCode: 0,
+      output: 'done',
+      memoryWritebacks: manyWritebacks,
+      goalUpdate: 'Host afternoon cupping with luca@example.com',
+      nowMs: 1_760_000_050_000,
+    });
+    expect(comp.ok).toBe(true);
+    if (!comp.ok) throw new Error('complete failed');
+    // 20 normalized (1 empty skipped, capped at 20)
+    expect(comp.memoriesWritten).toBe(20);
+    expect(rows.geoMemories).toHaveLength(20);
+    expect(rows.geoMemories[0].kind).toBe('reflection');
+    expect(rows.geoMemories[0].importance).toBe(10);
+    expect(rows.geoMemories[0].text).not.toContain('user@example.com');
+    expect(rows.geoMemories[0].text).not.toContain('704-555-1234');
+    expect(rows.geoMemories[0].text).not.toContain('123456');
+    expect(rows.geoMemories[0].text).toContain('[email]');
+    expect(rows.geoMemories[0].text).toContain('[link]');
+    expect(rows.geoMemories[1].kind).toBe('observation');
+    expect(rows.geoMemories[1].importance).toBe(1);
+    expect(rows.sim[0].statsMemories).toBe(30);
+    expect(rows.townsfolk[0].currentGoal).toBe('Host afternoon cupping with [email]');
+
+    const listed = await characterComputersHandlers.listCharacterMemories(db, {
+      channelNumber: 110,
+      limit: 5,
+    });
+    expect(listed.ok).toBe(true);
+    expect(listed.items).toHaveLength(5);
+    expect(listed.items[0].channelNumber).toBe(110);
   });
 });

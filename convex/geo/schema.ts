@@ -175,6 +175,7 @@ export const geoTables = {
   })
     .index('recent', ['createdAt'])
     .index('statusRecent', ['status', 'createdAt'])
+    .index('kindTime', ['kind', 'createdAt'])
     .index('hub', ['hubSlug', 'createdAt'])
     .index('place', ['hubSlug', 'placeId', 'createdAt']),
 
@@ -286,6 +287,9 @@ export const geoTables = {
 
   /** World Director events (weather shifts, local happenings, producer interventions). */
   townEvents: defineTable({
+    externalId: v.optional(v.string()),
+    severity: v.optional(v.string()),
+    source: v.optional(v.string()),
     hubSlug: v.string(),
     hubName: v.string(),
     title: v.string(),
@@ -296,7 +300,8 @@ export const geoTables = {
     createdAt: v.number(),
   })
     .index('hub', ['hubSlug', 'activeUntil'])
-    .index('recent', ['createdAt']),
+    .index('recent', ['createdAt'])
+    .index('externalId', ['externalId']),
 
   /** C1 - One TV episode title per channel-day (season S1, episode = town day). */
   geoEpisodes: defineTable({
@@ -559,9 +564,19 @@ export const geoTables = {
     status: v.string(), // 'pending_approval' | 'approved' | 'rejected' | 'queued' | 'sending' | 'sent' | 'received' | 'failed'
     deviceId: v.optional(v.string()),
     fromAddress: v.optional(v.string()),
+    toAddress: v.optional(v.string()),
     externalId: v.optional(v.string()),
     senderAuthenticated: v.optional(v.boolean()),
     replyToCommId: v.optional(v.string()),
+    mailId: v.optional(v.string()),
+    inReplyTo: v.optional(v.string()),
+    references: v.optional(v.string()),
+    mirrorStatus: v.optional(
+      v.union(v.literal('pending'), v.literal('mirrored'), v.literal('skipped')),
+    ),
+    mirroredAt: v.optional(v.number()),
+    imapUid: v.optional(v.number()),
+    mailbox: v.optional(v.string()),
     autoDrafted: v.optional(v.boolean()),
     approvedBy: v.optional(v.string()),
     approvedAt: v.optional(v.number()),
@@ -577,7 +592,9 @@ export const geoTables = {
     .index('outboxDevice', ['channel', 'status', 'deviceId', 'createdAt'])
     .index('statusTime', ['status', 'createdAt'])
     .index('replyTo', ['replyToCommId'])
-    .index('externalId', ['externalId']),
+    .index('externalId', ['externalId'])
+    .index('mirrorStatus', ['direction', 'mirrorStatus', 'createdAt'])
+    .index('createdAt', ['createdAt']),
 
   /**
    * Admin-only per-character outbound reply allowlist (`US-007` fail-closed policy).
@@ -729,17 +746,26 @@ export const geoTables = {
     placeKey: v.optional(v.string()),
     placeName: v.optional(v.string()),
     visitId: v.optional(v.string()),
+    sourceVisitId: v.optional(v.string()),
     draftText: v.string(),
+    editedText: v.optional(v.string()),
     rating: v.optional(v.number()),
     decision: v.string(), // 'approve_draft' | 'delay' | 'rewrite' | 'skip'
     passed: v.boolean(),
     reasons: v.array(v.string()),
+    operatorStatus: v.optional(
+      v.union(v.literal('pending'), v.literal('approved'), v.literal('rejected')),
+    ),
+    reviewedBy: v.optional(v.string()),
+    reviewedAt: v.optional(v.number()),
+    reviewNote: v.optional(v.string()),
     scheduledPostAt: v.number(),
     createdAt: v.number(),
   })
     .index('character', ['channelNumber', 'createdAt'])
     .index('placeKey', ['placeKey', 'createdAt'])
-    .index('decision', ['decision', 'createdAt']),
+    .index('decision', ['decision', 'createdAt'])
+    .index('operatorStatus', ['operatorStatus', 'createdAt']),
 
   /**
    * Hibernating per-character Agent Zero computer (US-001). One row per resident;
@@ -787,6 +813,9 @@ export const geoTables = {
     toAddress: v.string(),
     subject: v.string(),
     body: v.string(),
+    replyToCommId: v.optional(v.string()),
+    inReplyTo: v.optional(v.string()),
+    references: v.optional(v.string()),
     status: v.string(), // 'queued' | 'claimed' | 'sent' | 'bounced' | 'complained' | 'failed' | 'cancelled'
     attempts: v.number(),
     workerId: v.optional(v.string()),
@@ -802,18 +831,31 @@ export const geoTables = {
     .index('status', ['status'])
     .index('channelNumber', ['channelNumber'])
     .index('createdAt', ['createdAt'])
-    .index('statusCreatedAt', ['status', 'createdAt']),
+    .index('statusCreatedAt', ['status', 'createdAt'])
+    .index('mailId', ['mailId'])
+    .index('channelCreatedAt', ['channelNumber', 'createdAt']),
 
   /**
    * Stalwart outbound brake state. Single row (`key = 'stalwart_outbox_brake'`) holding the
-   * operator `brakeResetAt` cutoff: deliveries finished before it no longer count toward
-   * the 3% hard-bounce / 0.1% complaint brake.
+   * operator `brakeResetAt` cutoff and incremental queue/brake counters (`countersVersion = 1`).
    */
   stalwartBrakeState: defineTable({
     key: v.string(),
     brakeResetAt: v.number(),
     updatedAt: v.number(),
     updatedBy: v.string(),
+    queuedCount: v.optional(v.number()),
+    claimedCount: v.optional(v.number()),
+    sentCount: v.optional(v.number()),
+    bouncedCount: v.optional(v.number()),
+    complainedCount: v.optional(v.number()),
+    failedCount: v.optional(v.number()),
+    cancelledCount: v.optional(v.number()),
+    windowSentCount: v.optional(v.number()),
+    windowBouncedCount: v.optional(v.number()),
+    windowHardBounceCount: v.optional(v.number()),
+    windowComplainedCount: v.optional(v.number()),
+    countersVersion: v.optional(v.number()),
   }).index('key', ['key']),
 
   /**
@@ -855,6 +897,8 @@ export const geoTables = {
     status: v.string(),
     timeoutSec: v.number(),
     memoryMb: v.number(),
+    ipClass: v.optional(v.string()),
+    networkEnabled: v.optional(v.boolean()),
     workerId: v.optional(v.string()),
     claimedAt: v.optional(v.number()),
     startedAt: v.optional(v.number()),
@@ -871,4 +915,45 @@ export const geoTables = {
     .index('status', ['status'])
     .index('createdAt', ['createdAt'])
     .index('statusCreatedAt', ['status', 'createdAt']),
+
+  /**
+   * Rolling LLM call telemetry from Convex (`llm.ts`/`tinyLlm.ts`) and
+   * per-character computer workers (`POST /admin-api/llm/telemetry`).
+   */
+  llmTelemetry: defineTable({
+    source: v.string(), // 'convex' | 'computer_worker'
+    tier: v.string(), // 'fast' | 'hero' | 'bridge'
+    model: v.string(),
+    latencyMs: v.number(),
+    fallbackUsed: v.boolean(),
+    ok: v.boolean(),
+    errorKind: v.optional(v.string()),
+    channelNumber: v.optional(v.number()),
+    operation: v.optional(v.string()),
+    createdAt: v.number(),
+  })
+    .index('createdAt', ['createdAt'])
+    .index('sourceTime', ['source', 'createdAt'])
+    .index('tierTime', ['tier', 'createdAt']),
+
+  /**
+   * Carolinas local real-world feeds (NWS alerts, NCDOT/SCDOT traffic, local RSS).
+   * Deduplicated by `externalId` and filtered by `expiresAt` when displayed.
+   */
+  localFeedItems: defineTable({
+    externalId: v.string(),
+    source: v.string(), // 'nws' | 'ncdot' | 'scdot' | 'rss'
+    hubSlug: v.string(),
+    title: v.string(),
+    summary: v.string(),
+    severity: v.string(), // 'extreme' | 'severe' | 'high' | 'moderate' | 'minor' | 'info'
+    url: v.string(),
+    publishedAt: v.number(),
+    expiresAt: v.number(),
+    fetchedAt: v.number(),
+  })
+    .index('externalId', ['externalId'])
+    .index('sourceTime', ['source', 'publishedAt'])
+    .index('hubTime', ['hubSlug', 'publishedAt'])
+    .index('publishedAt', ['publishedAt']),
 };

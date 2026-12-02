@@ -114,6 +114,7 @@ function isGmailSendable(doc: any): boolean {
 
 export interface CommEntryView {
   _id: string;
+  commId: string;
   hubSlug: string;
   idx: number;
   channelNumber: number;
@@ -124,12 +125,21 @@ export interface CommEntryView {
   maskedFromAddress: string | undefined;
   peerAddress?: string;
   fromAddress?: string;
+  toAddress?: string;
   subject: string | undefined;
   body: string;
   status: CommStatus;
   deviceId: string | undefined;
   externalId: string | undefined;
+  senderAuthenticated: boolean | undefined;
   replyToCommId: string | undefined;
+  mailId: string | undefined;
+  inReplyTo: string | undefined;
+  references: string | undefined;
+  mirrorStatus: 'pending' | 'mirrored' | 'skipped' | undefined;
+  mirroredAt: number | undefined;
+  imapUid: number | undefined;
+  mailbox: string | undefined;
   autoDrafted: boolean;
   approvedBy: string | undefined;
   approvedAt: number | undefined;
@@ -138,6 +148,26 @@ export interface CommEntryView {
   error: string | undefined;
   createdAt: number;
   updatedAt: number;
+}
+
+export function isAitownEmailAddress(addr?: string | null): boolean {
+  if (typeof addr !== 'string') return false;
+  const clean = addr.trim().toLowerCase();
+  return /^[^\s@,;<>]+@aitown\.tv$/.test(clean);
+}
+
+export function resolveResidentAitownMailbox(
+  resident: { channelNumber?: number; contactEmail?: string } | null | undefined,
+  fallbackChannelNumber?: number,
+): string | undefined {
+  if (isAitownEmailAddress(resident?.contactEmail)) {
+    return resident!.contactEmail!.trim().toLowerCase();
+  }
+  const ch = resident?.channelNumber ?? fallbackChannelNumber;
+  if (typeof ch === 'number' && Number.isFinite(ch) && ch > 0) {
+    return `ch${String(Math.floor(ch)).padStart(4, '0')}@aitown.tv`;
+  }
+  return undefined;
 }
 
 export function normalizeAllowlistAddress(raw: string): string {
@@ -154,6 +184,7 @@ export function normalizeAllowlistAddress(raw: string): string {
 export function formatCommView(doc: any, includeSecrets = false): CommEntryView {
   const base: CommEntryView = {
     _id: String(doc._id),
+    commId: String(doc._id),
     hubSlug: doc.hubSlug as string,
     idx: doc.idx as number,
     channelNumber: doc.channelNumber as number,
@@ -167,7 +198,15 @@ export function formatCommView(doc: any, includeSecrets = false): CommEntryView 
     status: doc.status as CommStatus,
     deviceId: doc.deviceId as string | undefined,
     externalId: doc.externalId as string | undefined,
+    senderAuthenticated: doc.senderAuthenticated as boolean | undefined,
     replyToCommId: doc.replyToCommId as string | undefined,
+    mailId: doc.mailId as string | undefined,
+    inReplyTo: doc.inReplyTo as string | undefined,
+    references: doc.references as string | undefined,
+    mirrorStatus: doc.mirrorStatus as 'pending' | 'mirrored' | 'skipped' | undefined,
+    mirroredAt: doc.mirroredAt as number | undefined,
+    imapUid: doc.imapUid as number | undefined,
+    mailbox: doc.mailbox as string | undefined,
     autoDrafted: Boolean(doc.autoDrafted),
     approvedBy: doc.approvedBy as string | undefined,
     approvedAt: doc.approvedAt as number | undefined,
@@ -182,6 +221,7 @@ export function formatCommView(doc: any, includeSecrets = false): CommEntryView 
     ...base,
     peerAddress: doc.peerAddress as string,
     fromAddress: doc.fromAddress as string | undefined,
+    toAddress: doc.toAddress as string | undefined,
     subject: doc.subject as string | undefined,
   };
 }
@@ -249,18 +289,156 @@ export const realCommsHandlers = {
     db: DatabaseReader,
     args: CharacterLocator & { limit?: number; includeSecrets?: boolean },
   ) {
-    const resident = await resolveResident(db, args);
-    const limit = Math.min(Math.max(Math.floor(args.limit ?? 30), 1), 100);
+    const rawLimit = args.limit;
+    const limit =
+      typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+        ? Math.min(Math.max(Math.floor(rawLimit), 1), 100)
+        : 30;
     const includeSecrets = Boolean(args.includeSecrets);
+    const hasLocator =
+      args.channelNumber !== undefined || (args.hubSlug !== undefined && args.idx !== undefined);
+    if (hasLocator) {
+      const resident = await resolveResident(db, args);
+      const rows = await db
+        .query('characterComms')
+        .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+        .order('desc')
+        .take(limit);
+      return {
+        channelNumber: resident.channelNumber,
+        characterName: resident.name,
+        items: rows.map((r) => formatCommView(r, includeSecrets)),
+      };
+    }
+
     const rows = await db
       .query('characterComms')
-      .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
+      .withIndex('createdAt')
       .order('desc')
       .take(limit);
     return {
-      channelNumber: resident.channelNumber,
-      characterName: resident.name,
+      channelNumber: undefined,
+      characterName: undefined,
       items: rows.map((r) => formatCommView(r, includeSecrets)),
+    };
+  },
+
+  async listPendingStalwartMirrors(
+    db: DatabaseReader,
+    args: { channelNumber?: number; limit?: number },
+  ) {
+    const rawLimit = args.limit;
+    const limit =
+      typeof rawLimit === 'number' && Number.isFinite(rawLimit)
+        ? Math.min(Math.max(Math.floor(rawLimit), 1), 100)
+        : 30;
+    const chFilter =
+      typeof args.channelNumber === 'number' && Number.isFinite(args.channelNumber)
+        ? Math.floor(args.channelNumber)
+        : undefined;
+
+    let rows: any[];
+    if (chFilter !== undefined) {
+      const fetched = await db
+        .query('characterComms')
+        .withIndex('channelNum', (q) => q.eq('channelNumber', chFilter))
+        .order('asc')
+        .take(Math.max(limit * 5, 200));
+      rows = fetched
+        .filter(
+          (r) =>
+            r.direction === 'inbound' &&
+            r.channel === 'gmail' &&
+            !r.mirroredAt &&
+            (r.mirrorStatus === 'pending' ||
+              (r.mirrorStatus === undefined && isAitownEmailAddress(r.toAddress))),
+        )
+        .slice(0, limit);
+    } else {
+      rows = await db
+        .query('characterComms')
+        .withIndex('mirrorStatus', (q) =>
+          q.eq('direction', 'inbound').eq('mirrorStatus', 'pending'),
+        )
+        .order('asc')
+        .take(limit);
+    }
+
+    const items = rows.map((r) => ({
+      commId: String(r._id),
+      channelNumber: r.channelNumber as number,
+      toAddress:
+        (r.toAddress as string | undefined) ??
+        `ch${String(r.channelNumber).padStart(4, '0')}@aitown.tv`,
+      fromAddress: (r.fromAddress as string | undefined) ?? (r.peerAddress as string),
+      subject: (r.subject as string | undefined) ?? '',
+      body: r.body as string,
+      externalId: r.externalId as string | undefined,
+      senderAuthenticated: Boolean(r.senderAuthenticated),
+      createdAt: r.createdAt as number,
+    }));
+
+    return {
+      ok: true as const,
+      items,
+      count: items.length,
+    };
+  },
+
+  async ackStalwartMirror(
+    db: DatabaseWriter,
+    args: { commId: string; imapUid?: number; mailbox?: string; nowMs?: number },
+  ) {
+    const commId = (args.commId ?? '').trim();
+    if (!commId) {
+      throw new Error('commId is required');
+    }
+    const normalizedId =
+      typeof (db as any).normalizeId === 'function'
+        ? (db as any).normalizeId('characterComms', commId)
+        : commId;
+    if (!normalizedId) {
+      throw new Error(`Comm not found: ${commId}`);
+    }
+    const doc: any = await db.get(normalizedId as any);
+    if (!doc || doc.direction !== 'inbound') {
+      throw new Error(`Comm not found: ${commId}`);
+    }
+
+    const alreadyMirrored = doc.mirrorStatus === 'mirrored' || typeof doc.mirroredAt === 'number';
+    if (alreadyMirrored) {
+      return {
+        ok: true as const,
+        commId: String(doc._id),
+        alreadyMirrored: true,
+        imapUid: (doc.imapUid as number | undefined) ?? null,
+        mailbox: (doc.mailbox as string | undefined) ?? 'INBOX',
+        mirroredAt: (doc.mirroredAt as number | undefined) ?? (doc.updatedAt as number),
+      };
+    }
+
+    const nowMs = args.nowMs ?? Date.now();
+    const imapUid =
+      typeof args.imapUid === 'number' && Number.isFinite(args.imapUid)
+        ? Math.floor(args.imapUid)
+        : undefined;
+    const mailbox = (args.mailbox ?? 'INBOX').trim() || 'INBOX';
+
+    await db.patch(doc._id, {
+      mirrorStatus: 'mirrored',
+      mirroredAt: nowMs,
+      ...(imapUid !== undefined ? { imapUid } : {}),
+      mailbox,
+      updatedAt: nowMs,
+    });
+
+    return {
+      ok: true as const,
+      commId: String(doc._id),
+      alreadyMirrored: false,
+      imapUid: imapUid ?? null,
+      mailbox,
+      mirroredAt: nowMs,
     };
   },
 
@@ -497,6 +675,8 @@ export const realCommsHandlers = {
       body: string;
       externalId?: string;
       senderAuthenticated?: boolean;
+      inReplyTo?: string;
+      references?: string;
       nudgeLive?: boolean;
       autoDraftReply?: boolean;
       actor?: string;
@@ -643,6 +823,35 @@ export const realCommsHandlers = {
         : normalizeGmailAddress(args.fromAddress).email;
     const chNum = resident.channelNumber ?? 1;
 
+    const rawToTrimmed = args.toAddress?.trim();
+    let cleanToAddress: string | undefined;
+    if (chKind === 'gmail') {
+      cleanToAddress = rawToTrimmed
+        ? rawToTrimmed.toLowerCase()
+        : matchedGmail?.email
+          ? String(matchedGmail.email).trim().toLowerCase()
+          : isAitownEmailAddress(resident?.contactEmail)
+            ? String(resident.contactEmail).trim().toLowerCase()
+            : undefined;
+    } else if (rawToTrimmed) {
+      try {
+        cleanToAddress = normalizeNanpPhone(rawToTrimmed);
+      } catch {
+        cleanToAddress = rawToTrimmed;
+      }
+    } else if (matchedEsim?.phoneNumber) {
+      cleanToAddress = matchedEsim.phoneNumber;
+    }
+
+    const isInboundAitownMail =
+      chKind === 'gmail' &&
+      (isAitownEmailAddress(cleanToAddress) ||
+        (!cleanToAddress && isAitownEmailAddress(resident?.contactEmail)));
+    if (isInboundAitownMail && !cleanToAddress && isAitownEmailAddress(resident?.contactEmail)) {
+      cleanToAddress = String(resident.contactEmail).trim().toLowerCase();
+    }
+    const mirrorStatus: 'pending' | 'skipped' = isInboundAitownMail ? 'pending' : 'skipped';
+
     const commId = await db.insert('characterComms', {
       hubSlug: resident.hubSlug,
       idx: resident.idx,
@@ -652,11 +861,15 @@ export const realCommsHandlers = {
       channel: chKind,
       peerAddress: cleanFrom,
       fromAddress: cleanFrom,
+      ...(cleanToAddress ? { toAddress: cleanToAddress } : {}),
       subject: cleanSubject,
       body: cleanBody,
       status: 'received',
       externalId: extId,
       senderAuthenticated: args.senderAuthenticated,
+      ...(args.inReplyTo?.trim() ? { inReplyTo: args.inReplyTo.trim().slice(0, 500) } : {}),
+      ...(args.references?.trim() ? { references: args.references.trim().slice(0, 500) } : {}),
+      mirrorStatus,
       deviceId:
         cleanDeviceId ??
         matchedEsim?.deviceId ??
@@ -870,12 +1083,22 @@ export const realCommsHandlers = {
       fromAddress = activeEsim?.phoneNumber;
       deviceId = activeEsim?.deviceId ?? devDoc?.modemSlot ?? devDoc?.deviceId ?? deviceId;
     } else {
-      const gmails = await db
-        .query('characterGmails')
-        .withIndex('character', (q) => q.eq('hubSlug', inbound.hubSlug).eq('idx', inbound.idx))
-        .collect();
+      const [gmails, resident] = await Promise.all([
+        db
+          .query('characterGmails')
+          .withIndex('character', (q) => q.eq('hubSlug', inbound.hubSlug).eq('idx', inbound.idx))
+          .collect(),
+        db
+          .query('townsfolk')
+          .withIndex('hubIdx', (q) => q.eq('hubSlug', inbound.hubSlug).eq('idx', inbound.idx))
+          .first(),
+      ]);
       const activeGmail = gmails.find((g) => isGmailSendable(g));
-      fromAddress = activeGmail?.email;
+      const inboundToAitown = isAitownEmailAddress(inbound.toAddress);
+      const residentAitown = resolveResidentAitownMailbox(resident, inbound.channelNumber);
+      fromAddress = inboundToAitown
+        ? String(inbound.toAddress).trim().toLowerCase()
+        : activeGmail?.email ?? residentAitown;
       deviceId = activeGmail?.deviceId ?? devDoc?.deviceId ?? deviceId;
     }
 
@@ -897,6 +1120,15 @@ export const realCommsHandlers = {
               : `Re: Note to ${inbound.characterName}`))
         : undefined;
 
+    const replyInReplyTo =
+      chKind === 'gmail'
+        ? (inbound.externalId as string | undefined) || (inbound.inReplyTo as string | undefined)
+        : undefined;
+    const replyReferences =
+      chKind === 'gmail'
+        ? [inbound.references, inbound.externalId].filter(Boolean).join(' ').trim() || undefined
+        : undefined;
+
     const draftId = await db.insert('characterComms', {
       hubSlug: inbound.hubSlug,
       idx: inbound.idx,
@@ -906,11 +1138,14 @@ export const realCommsHandlers = {
       channel: chKind,
       peerAddress: inbound.peerAddress,
       fromAddress,
+      toAddress: chKind === 'gmail' ? String(inbound.peerAddress) : undefined,
       subject: replySubj,
       body: cleanBody,
       status,
       deviceId,
       replyToCommId: String(inbound._id),
+      inReplyTo: replyInReplyTo,
+      references: replyReferences,
       autoDrafted: true,
       approvedBy: isAllowlisted ? 'allowlist' : undefined,
       approvedAt: isAllowlisted ? nowMs : undefined,
@@ -1195,6 +1430,19 @@ export const realCommsHandlers = {
       claimedAt: nowMs,
       updatedAt: nowMs,
     });
+    let inboundToAddress: string | undefined;
+    if (doc.replyToCommId) {
+      const parentId =
+        typeof (db as any).normalizeId === 'function'
+          ? (db as any).normalizeId('characterComms', String(doc.replyToCommId))
+          : String(doc.replyToCommId);
+      if (parentId) {
+        const parentDoc: any = await db.get(parentId as any);
+        if (parentDoc?.toAddress) {
+          inboundToAddress = String(parentDoc.toAddress);
+        }
+      }
+    }
     return {
       claimed: true as const,
       _id: String(doc._id),
@@ -1204,6 +1452,11 @@ export const realCommsHandlers = {
       characterName: doc.characterName as string,
       channel: doc.channel as string,
       peerAddress: doc.peerAddress as string,
+      fromAddress: doc.fromAddress as string | undefined,
+      replyToCommId: doc.replyToCommId as string | undefined,
+      inReplyTo: doc.inReplyTo as string | undefined,
+      references: doc.references as string | undefined,
+      inboundToAddress,
       subject: doc.subject as string | undefined,
       body: doc.body as string,
       status: 'sending',
@@ -1430,13 +1683,49 @@ export const ingestInboundComm = mutation({
     subject: v.optional(v.string()),
     body: v.string(),
     externalId: v.optional(v.string()),
+    senderAuthenticated: v.optional(v.boolean()),
+    inReplyTo: v.optional(v.string()),
+    references: v.optional(v.string()),
     nudgeLive: v.optional(v.boolean()),
+    autoDraftReply: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     requireAdminToken(args.token);
     return realCommsHandlers.ingestInboundComm(ctx.db, ctx.scheduler, {
       ...args,
-      autoDraftReply: true,
+      autoDraftReply: args.autoDraftReply ?? true,
+    });
+  },
+});
+
+export const listPendingStalwartMirrors = query({
+  args: {
+    token: v.string(),
+    channelNumber: v.optional(v.number()),
+    limit: v.optional(v.number()),
+  },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token);
+    return realCommsHandlers.listPendingStalwartMirrors(ctx.db, {
+      channelNumber: args.channelNumber,
+      limit: args.limit,
+    });
+  },
+});
+
+export const ackStalwartMirror = mutation({
+  args: {
+    token: v.string(),
+    commId: v.string(),
+    imapUid: v.optional(v.number()),
+    mailbox: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token);
+    return realCommsHandlers.ackStalwartMirror(ctx.db, {
+      commId: args.commId,
+      imapUid: args.imapUid,
+      mailbox: args.mailbox,
     });
   },
 });
@@ -1613,6 +1902,7 @@ export const getCharacterCommsContextInternal = internalQuery({
         homeName: resident.homeName,
         homeLat: resident.homeLat,
         homeLng: resident.homeLng,
+        contactEmail: resident.contactEmail as string | undefined,
       },
       liveFix: {
         lat: liveFix.lat,
@@ -1767,13 +2057,16 @@ export const ingestInboundInternal = internalMutation({
     body: v.string(),
     externalId: v.optional(v.string()),
     senderAuthenticated: v.optional(v.boolean()),
+    inReplyTo: v.optional(v.string()),
+    references: v.optional(v.string()),
     nudgeLive: v.optional(v.boolean()),
+    autoDraftReply: v.optional(v.boolean()),
     actor: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
     return realCommsHandlers.ingestInboundComm(ctx.db, ctx.scheduler, {
       ...args,
-      autoDraftReply: true,
+      autoDraftReply: args.autoDraftReply ?? true,
     });
   },
 });

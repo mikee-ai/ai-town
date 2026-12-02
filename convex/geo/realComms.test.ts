@@ -1,5 +1,33 @@
 import { adminHandlers } from './admin';
 import { realCommsHandlers, scrubPublicCommsSummary } from './realComms';
+import { stalwartOutboxHandlers } from './stalwartOutbox';
+
+const TEST_VAULT_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+let savedVaultKey: string | undefined;
+
+beforeAll(() => {
+  savedVaultKey = process.env.VAULT_MASTER_KEY;
+  process.env.VAULT_MASTER_KEY = TEST_VAULT_KEY;
+});
+
+afterAll(() => {
+  if (savedVaultKey === undefined) delete process.env.VAULT_MASTER_KEY;
+  else process.env.VAULT_MASTER_KEY = savedVaultKey;
+});
+
+async function expectRejectsMatch(promise: Promise<unknown>, pattern: RegExp) {
+  let caught: unknown;
+  let rejected = false;
+  try {
+    await promise;
+  } catch (err) {
+    rejected = true;
+    caught = err;
+  }
+  expect(rejected).toBe(true);
+  const msg = caught instanceof Error ? caught.message : String(caught);
+  expect(msg).toMatch(pattern);
+}
 
 class FakeQuery {
   private rows: any[];
@@ -92,6 +120,11 @@ class FakeDb {
     return null;
   }
 
+  normalizeId(table: string, id: string) {
+    if (typeof id !== 'string' || !id.startsWith(`${table}:`)) return null;
+    return id;
+  }
+
   async patch(id: string, fields: Record<string, any>) {
     for (const rows of Object.values(this.tables)) {
       const hit = rows.find((r) => r._id === id);
@@ -177,14 +210,15 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
     const nowMs = 1_760_000_000_000;
 
     // Cannot send before eSIM is connected
-    await expect(
+    await expectRejectsMatch(
       realCommsHandlers.queueCharacterSms(db, {
         channelNumber: 110,
         toPhone: '+17043429911',
         body: 'Hey neighbor, are we still meeting at the studio?',
         nowMs,
       }),
-    ).rejects.toThrow(/No active eSIM/i);
+      /No active eSIM/i,
+    );
 
     await adminHandlers.connectEsim(db, {
       channelNumber: 110,
@@ -196,23 +230,25 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
     });
 
     // Rejects fictional 555-01xx recipient and self-texting
-    await expect(
+    await expectRejectsMatch(
       realCommsHandlers.queueCharacterSms(db, {
         channelNumber: 110,
         toPhone: '+17045550142',
         body: 'Test',
         nowMs,
       }),
-    ).rejects.toThrow(/555-01xx/i);
+      /555-01xx/i,
+    );
 
-    await expect(
+    await expectRejectsMatch(
       realCommsHandlers.queueCharacterSms(db, {
         channelNumber: 110,
         toPhone: '+17043428819',
         body: 'Self text',
         nowMs,
       }),
-    ).rejects.toThrow(/own eSIM/i);
+      /own eSIM/i,
+    );
 
     const queued = await realCommsHandlers.queueCharacterSms(db, {
       channelNumber: 110,
@@ -793,8 +829,15 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
     };
     let ipinfoHits = 0;
     let smtpAuthShouldFail = false;
+    const trackedSockets = new Set<any>();
+    const trackSocket = (sock: any) => {
+      trackedSockets.add(sock);
+      sock.once('close', () => trackedSockets.delete(sock));
+      return sock;
+    };
 
     const ipinfoServer = tls.createServer({ key: keyPem, cert: certPem }, (sock) => {
+      trackSocket(sock);
       ipinfoHits++;
       sock.once('data', () => {
         const body = JSON.stringify(ipinfoPayload);
@@ -805,6 +848,7 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
     });
 
     const imapServer = tls.createServer({ key: keyPem, cert: certPem }, (sock) => {
+      trackSocket(sock);
       sock.setEncoding('utf8');
       sock.write('* OK Gimap ready\r\n');
       let buf = '';
@@ -829,6 +873,7 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
     });
 
     const smtpServer = tls.createServer({ key: keyPem, cert: certPem }, (sock) => {
+      trackSocket(sock);
       sock.setEncoding('utf8');
       sock.write('220 smtp.gmail.com ESMTP ready\r\n');
       let buf = '';
@@ -863,6 +908,7 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
 
     // Minimal RFC 1928 SOCKS5 proxy routing ipinfo.io:443, imap.gmail.com:993, smtp.gmail.com:465 to local TLS servers
     const socksServer = net.createServer((client) => {
+      trackSocket(client);
       client.once('data', () => {
         client.write(Buffer.from([0x05, 0x00]));
         client.once('data', (req) => {
@@ -879,13 +925,17 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
               : port === 993
                 ? imapPort
                 : smtpPort;
-          const upstream = net.connect({ host: '127.0.0.1', port: mappedPort }, () => {
-            client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x00]));
-            client.pipe(upstream);
-            upstream.pipe(client);
-          });
+          const upstream = trackSocket(
+            net.connect({ host: '127.0.0.1', port: mappedPort }, () => {
+              client.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x00]));
+              client.pipe(upstream);
+              upstream.pipe(client);
+            }),
+          );
           upstream.on('error', () => client.destroy());
           client.on('error', () => upstream.destroy());
+          upstream.on('close', () => client.destroy());
+          client.on('close', () => upstream.destroy());
         });
       });
     });
@@ -958,21 +1008,23 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
       };
 
       // 1. Refuses unproxied direct Gmail egress both with device AND when characterDevices row is null (P8)
-      await expect(
+      await expectRejectsMatch(
         (realCommsNode.testGmailConnection as any)._handler(fakeActionCtx, {
           token: 'test-fg2-admin-token',
           channelNumber: 110,
         }),
-      ).rejects.toThrow(/socks5:\/\//i);
+        /socks5:\/\//i,
+      );
 
       const savedDevice = baseContext.device;
       baseContext.device = null;
-      await expect(
+      await expectRejectsMatch(
         (realCommsNode.testGmailConnection as any)._handler(fakeActionCtx, {
           token: 'test-fg2-admin-token',
           channelNumber: 110,
         }),
-      ).rejects.toThrow(/socks5:\/\//i);
+        /socks5:\/\//i,
+      );
       baseContext.device = savedDevice;
 
       // 2. Clean SOCKS5 exit IP + live IMAPS + live SMTPS succeeds, gates live TOTP on includeSecrets, and caches exit probe for 5m
@@ -1003,12 +1055,13 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
 
       // 3. SMTP 535 failure records live_auth_failed via recordLiveGmailVerificationInternal
       smtpAuthShouldFail = true;
-      await expect(
+      await expectRejectsMatch(
         (realCommsNode.testGmailConnection as any)._handler(fakeActionCtx, {
           token: 'test-fg2-admin-token',
           channelNumber: 110,
         }),
-      ).rejects.toThrow(/535|authentication failed/i);
+        /535|authentication failed/i,
+      );
       expect(verifications.at(-1)?.verificationState).toBe('live_auth_failed');
 
       // 4. Disallowed SOCKS5 exit (AWS datacenter ASN) aborts BEFORE SMTPS/IMAPS
@@ -1022,22 +1075,32 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
         region: 'Virginia',
         timezone: 'America/New_York',
       };
-      await expect(
+      await expectRejectsMatch(
         (realCommsNode.testGmailConnection as any)._handler(fakeActionCtx, {
           token: 'test-fg2-admin-token',
           channelNumber: 110,
         }),
-      ).rejects.toThrow(/blocked_ip_mismatch|outside sticky|ASN/i);
+        /blocked_ip_mismatch|outside sticky|ASN/i,
+      );
     } finally {
       if (typeof realCommsNode.setTestTlsCaCertForTests === 'function') {
         realCommsNode.setTestTlsCaCertForTests(undefined);
       }
       if (origAdminToken === undefined) delete process.env.ADMIN_TOKEN;
       else process.env.ADMIN_TOKEN = origAdminToken;
-      socksServer.close();
-      ipinfoServer.close();
-      imapServer.close();
-      smtpServer.close();
+      for (const sock of trackedSockets) {
+        try {
+          sock.destroy();
+        } catch {}
+      }
+      const closeServer = (srv: any) =>
+        new Promise<void>((resolve) => srv.close(() => resolve()));
+      await Promise.all([
+        closeServer(socksServer),
+        closeServer(ipinfoServer),
+        closeServer(imapServer),
+        closeServer(smtpServer),
+      ]);
       rmSync(certDir, { recursive: true, force: true });
     }
   });
@@ -1076,5 +1139,246 @@ describe('AI Town real character Gmail & SMS runtime (realComms)', () => {
     expect(res.deduplicated).toBe(false);
     expect(res.comm.channelNumber).toBe(110);
     expect(res.comm.direction).toBe('inbound');
+  });
+
+  test('F8: inbound @aitown.tv mirror queue, idempotent ack, 404 on unknown commId, PII masking on toAddress, and optional listCharacterComms', async () => {
+    const db = createSeededDb() as any;
+    await db.patch('townsfolk:1', { contactEmail: 'ch0110@aitown.tv' });
+    await db.insert('townsfolk', {
+      _id: 'townsfolk:2',
+      hubSlug: 'charlotte',
+      hubName: 'Charlotte',
+      idx: 2,
+      channelNumber: 111,
+      name: 'Marcus Cole',
+      age: 35,
+      role: 'Baker',
+      workplace: 'Tryon Bakery',
+      bio: 'Bakes bread.',
+      traits: ['warm'],
+      color: '#38bdf8',
+      avatar: 'MC',
+      homeName: 'NoDa',
+      day: [],
+      contactEmail: 'ch0111@aitown.tv',
+    });
+
+    const nowMs = 1_764_300_000_000;
+    const inbound = await realCommsHandlers.ingestInboundComm(db, undefined, {
+      channel: 'gmail',
+      toAddress: 'ch0110@aitown.tv',
+      fromAddress: 'ch0442@aitown.tv',
+      subject: 'Mirror queue check',
+      body: 'Sync this to Stalwart INBOX.',
+      externalId: '<mirror-f8-1@aitown.tv>',
+      senderAuthenticated: true,
+      autoDraftReply: false,
+      nowMs,
+    });
+    expect(inbound.deduplicated).toBe(false);
+    expect(inbound.comm.commId).toBe(inbound.comm._id);
+    expect(inbound.comm.senderAuthenticated).toBe(true);
+    expect(inbound.comm.mirrorStatus).toBe('pending');
+    expect(inbound.comm.toAddress).toBeUndefined();
+    expect(inbound.comm.peerAddress).toBeUndefined();
+
+    // Non-@aitown.tv Gmail gets mirrorStatus: 'skipped'
+    await adminHandlers.connectGmail(db, {
+      channelNumber: 111,
+      email: 'marcus.cole@gmail.com',
+      appPassword: 'abcd efgh ijkl mnop',
+      warmupStatus: 'active',
+      nowMs,
+    });
+    const externalInbound = await realCommsHandlers.ingestInboundComm(db, undefined, {
+      channel: 'gmail',
+      toAddress: 'marcus.cole@gmail.com',
+      fromAddress: 'friend@example.org',
+      subject: 'Gmail only',
+      body: 'Not aitown.tv',
+      externalId: '<gmail-skip-1@example.org>',
+      senderAuthenticated: true,
+      autoDraftReply: false,
+      nowMs: nowMs + 500,
+    });
+    expect(externalInbound.comm.mirrorStatus).toBe('skipped');
+
+    // listCharacterComms works without channelNumber and masks PII unless includeSecrets=true
+    const allMasked = await realCommsHandlers.listCharacterComms(db, {
+      limit: 25,
+      includeSecrets: false,
+    });
+    expect(allMasked.channelNumber).toBeUndefined();
+    expect(allMasked.items).toHaveLength(2);
+    expect(allMasked.items[0].toAddress).toBeUndefined();
+    expect(allMasked.items[0].peerAddress).toBeUndefined();
+
+    const allSecrets = await realCommsHandlers.listCharacterComms(db, {
+      limit: 25,
+      includeSecrets: true,
+    });
+    expect(allSecrets.items.find((i) => i.commId === inbound.comm.commId)?.toAddress).toBe(
+      'ch0110@aitown.tv',
+    );
+
+    // listPendingStalwartMirrors returns only pending @aitown.tv inbound unmasked
+    const pending = await realCommsHandlers.listPendingStalwartMirrors(db, {
+      channelNumber: 110,
+      limit: 30,
+    });
+    expect(pending.ok).toBe(true);
+    expect(pending.count).toBe(1);
+    expect(pending.items[0]).toMatchObject({
+      commId: inbound.comm.commId,
+      channelNumber: 110,
+      toAddress: 'ch0110@aitown.tv',
+      fromAddress: 'ch0442@aitown.tv',
+      subject: 'Mirror queue check',
+      externalId: '<mirror-f8-1@aitown.tv>',
+      senderAuthenticated: true,
+    });
+
+    // ackStalwartMirror marks mirrored idempotently
+    const ack1 = await realCommsHandlers.ackStalwartMirror(db, {
+      commId: inbound.comm.commId,
+      imapUid: 77,
+      mailbox: 'INBOX',
+      nowMs: nowMs + 2000,
+    });
+    expect(ack1).toEqual({
+      ok: true,
+      commId: inbound.comm.commId,
+      alreadyMirrored: false,
+      imapUid: 77,
+      mailbox: 'INBOX',
+      mirroredAt: nowMs + 2000,
+    });
+
+    const ack2 = await realCommsHandlers.ackStalwartMirror(db, {
+      commId: inbound.comm.commId,
+      imapUid: 99,
+      mailbox: 'Archive',
+      nowMs: nowMs + 5000,
+    });
+    expect(ack2).toEqual({
+      ok: true,
+      commId: inbound.comm.commId,
+      alreadyMirrored: true,
+      imapUid: 77,
+      mailbox: 'INBOX',
+      mirroredAt: nowMs + 2000,
+    });
+
+    const pendingAfter = await realCommsHandlers.listPendingStalwartMirrors(db, {});
+    expect(pendingAfter.count).toBe(0);
+
+    // Unknown/non-ID commId returns not-found error (404 via classifyAdminHttpError)
+    await expectRejectsMatch(
+      realCommsHandlers.ackStalwartMirror(db, { commId: 'comm-does-not-exist-999' }),
+      /not found/i,
+    );
+  });
+
+  test('F8: @aitown.tv reply drafts and approveAndSendCharacterReply route cleanly through stalwartOutbox without active Gmail', async () => {
+    const db = createSeededDb() as any;
+    await db.patch('townsfolk:1', { contactEmail: 'ch0110@aitown.tv' });
+    const nowMs = 1_764_310_000_000;
+
+    // Inbound @aitown.tv email with no characterGmails row attached
+    const inbound = await realCommsHandlers.ingestInboundComm(db, undefined, {
+      channel: 'gmail',
+      toAddress: 'ch0110@aitown.tv',
+      fromAddress: 'ch0442@aitown.tv',
+      subject: 'Neighborhood bake sale',
+      body: 'Bringing sourdough?',
+      externalId: '<bake-1@aitown.tv>',
+      senderAuthenticated: true,
+      autoDraftReply: false,
+      nowMs,
+    });
+
+    const draft = await realCommsHandlers.recordAutoReplyDraft(db, {
+      inboundCommId: inbound.comm.commId,
+      body: 'Yes! Bringing two loaves around 10 AM.',
+      nowMs: nowMs + 1000,
+    });
+    expect(draft.status).toBe('pending_approval');
+    expect(draft.inReplyTo).toBe('<bake-1@aitown.tv>');
+    const rawDraft = await db.get(draft._id);
+    expect(rawDraft.fromAddress).toBe('ch0110@aitown.tv');
+
+    const prevToken = process.env.ADMIN_TOKEN;
+    process.env.ADMIN_TOKEN = 'test-f8-token';
+    try {
+      const realCommsNode: any = await import('./realCommsNode');
+      const fakeActionCtx: any = {
+        runQuery: async (_ref: any, qArgs: any) => {
+          if (qArgs && ('hubSlug' in qArgs || 'channelNumber' in qArgs)) {
+            const res = db.tables.townsfolk.find(
+              (r: any) =>
+                (qArgs.channelNumber !== undefined && r.channelNumber === qArgs.channelNumber) ||
+                (r.hubSlug === qArgs.hubSlug && r.idx === qArgs.idx),
+            );
+            return {
+              resident: {
+                hubSlug: res.hubSlug,
+                hubName: res.hubName,
+                idx: res.idx,
+                channelNumber: res.channelNumber,
+                name: res.name,
+                contactEmail: res.contactEmail,
+              },
+              gmail: null,
+              esim: null,
+              device: null,
+            };
+          }
+          return null;
+        },
+        runMutation: async (_ref: any, mArgs: any) => {
+          if (mArgs && 'commId' in mArgs && 'toAddress' in mArgs) {
+            return await stalwartOutboxHandlers.enqueueStalwartReplyFromComm(db, mArgs);
+          }
+          if (mArgs && 'commId' in mArgs && ('subject' in mArgs || 'actor' in mArgs)) {
+            return await realCommsHandlers.approveCharacterReply(db, mArgs);
+          }
+          if (mArgs && 'commId' in mArgs && Object.keys(mArgs).length === 1) {
+            return await realCommsHandlers.claimApprovedGmailForSend(db, mArgs);
+          }
+          return null;
+        },
+      };
+
+      const sentRes = await (realCommsNode.approveAndSendCharacterReply as any)._handler(
+        fakeActionCtx,
+        {
+          token: 'test-f8-token',
+          commId: draft._id,
+        },
+      );
+      expect(sentRes.channel).toBe('gmail');
+      expect(sentRes.status).toBe('queued');
+      expect(sentRes.comm.via).toBe('stalwart');
+      expect(sentRes.comm.fromAddress).toBe('ch0110@aitown.tv');
+      expect(sentRes.comm.toAddress).toBe('ch0442@aitown.tv');
+      expect(sentRes.comm.inReplyTo).toBe('<bake-1@aitown.tv>');
+      expect(sentRes.comm.replyToCommId).toBe(inbound.comm.commId);
+
+      expect(db.tables.stalwartOutbox).toHaveLength(1);
+      expect(db.tables.stalwartOutbox[0]).toMatchObject({
+        fromAddress: 'ch0110@aitown.tv',
+        toAddress: 'ch0442@aitown.tv',
+        replyToCommId: inbound.comm.commId,
+        inReplyTo: '<bake-1@aitown.tv>',
+        status: 'queued',
+      });
+
+      const updatedDraft = await db.get(draft._id);
+      expect(updatedDraft.status).toBe('queued');
+      expect(updatedDraft.mailId).toBe(sentRes.comm.mailId);
+    } finally {
+      if (prevToken === undefined) delete process.env.ADMIN_TOKEN;
+      else process.env.ADMIN_TOKEN = prevToken;
+    }
   });
 });

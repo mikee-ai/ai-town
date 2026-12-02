@@ -82,6 +82,20 @@ export default function AdminPanel({
     setVaultStatus(null);
   }, [resident.idx]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    const chData = vault?.character;
+    if (!chData || chData.idx !== resident.idx) return;
+    setForm({
+      contactEmail: chData.contactEmail ?? '',
+      phone: chData.phone ?? '',
+      googleEmail: chData.googleEmail ?? '',
+      googleAttached: Boolean(chData.googleAttached),
+      googleCalendarId: chData.googleCalendarId ?? '',
+      website: chData.website ?? '',
+      adminNotes: chData.adminNotes ?? '',
+    });
+  }, [vault?.character, resident.idx]);
+
   async function submitQuickVault(kind: 'esim' | 'gmail') {
     setVaultBusy(true);
     setVaultStatus(null);
@@ -552,8 +566,8 @@ export default function AdminPanel({
           </div>
         ) : null}
         <div className="geo-hint">
-          {resident.profileUpdatedAt
-            ? `Last updated ${new Date(resident.profileUpdatedAt).toLocaleString()}`
+          {vault?.character?.profileUpdatedAt ?? resident.profileUpdatedAt
+            ? `Last updated ${new Date((vault?.character?.profileUpdatedAt ?? resident.profileUpdatedAt)!).toLocaleString()}`
             : 'No public profile edits yet.'}
         </div>
       </form>

@@ -17,11 +17,23 @@ import {
   type LiveGpsFix,
 } from '../../convex/geo/locationHistoryLogic';
 import AutonomyMailPanel from './AutonomyMailPanel';
+import {
+  buildStalwartReplyPayload,
+  formatReplySubject,
+  isInboundEmailComm,
+  isMirroredComm,
+} from './autonomyOverviewHelpers';
 import FaceImage from './FaceImage';
 import { formatCh } from './types';
 
+const API_BASE = ((import.meta.env.VITE_CONVEX_SITE_URL as string | undefined) ?? '').replace(
+  /\/$/,
+  '',
+);
+
 type CommHistoryItem = {
   _id: string;
+  commId?: string;
   channelNumber?: number;
   characterName?: string;
   channel: string;
@@ -29,8 +41,22 @@ type CommHistoryItem = {
   status: string;
   peerAddress?: string;
   maskedPeerAddress: string;
+  fromAddress?: string;
+  toAddress?: string;
+  maskedFromAddress?: string;
   deviceId?: string;
+  externalId?: string;
+  senderAuthenticated?: boolean;
+  mirroredAt?: number;
+  imapUid?: number;
+  mailbox?: string;
+  mailId?: string;
+  replyToCommId?: string;
+  inReplyTo?: string;
+  references?: string;
+  summary?: string;
   createdAt: number;
+  updatedAt?: number;
   subject?: string;
   body: string;
   error?: string;
@@ -608,6 +634,14 @@ export default function AdminConsole({
   const [showApiModal, setShowApiModal] = useState(false);
   const [selectedDayIdx, setSelectedDayIdx] = useState<number>(6);
   const [replyEdits, setReplyEdits] = useState<Record<string, ReplyEditEntry>>({});
+  const [stalwartReplyOpen, setStalwartReplyOpen] = useState<Record<string, boolean>>({});
+  const [stalwartReplyDrafts, setStalwartReplyDrafts] = useState<
+    Record<string, { subject: string; body: string }>
+  >({});
+  const [stalwartReplyFeedback, setStalwartReplyFeedback] = useState<
+    Record<string, { kind: 'ok' | 'err'; text: string }>
+  >({});
+  const [refreshedComms, setRefreshedComms] = useState<{ items: CommHistoryItem[] } | null>(null);
   const [allowlistDraft, setAllowlistDraft] = useState('');
   const [flash, setFlash] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -1712,6 +1746,106 @@ export default function AdminConsole({
     }
   }
 
+  useEffect(() => {
+    setRefreshedComms(null);
+  }, [commsHistory, selectedCh, revealSecrets]);
+
+  useEffect(() => {
+    setStalwartReplyOpen({});
+    setStalwartReplyDrafts({});
+    setStalwartReplyFeedback({});
+  }, [selectedCh]);
+
+  async function handleSendStalwartReply(msg: CommHistoryItem) {
+    const rowId = (msg.commId ?? msg._id).trim();
+    if (!rowId) return;
+    const draft = stalwartReplyDrafts[rowId] ?? {
+      subject: formatReplySubject(msg.subject),
+      body: '',
+    };
+    if (!draft.body.trim()) {
+      setStalwartReplyFeedback((prev) => ({
+        ...prev,
+        [rowId]: { kind: 'err', text: 'Reply body is required.' },
+      }));
+      return;
+    }
+    setBusyAction(`stalwart-reply-${rowId}`);
+    setStalwartReplyFeedback((prev) => {
+      const next = { ...prev };
+      delete next[rowId];
+      return next;
+    });
+    try {
+      const payload = buildStalwartReplyPayload({
+        item: msg,
+        fallbackChannelNumber: selectedCh,
+        subject: draft.subject,
+        body: draft.body,
+        allowUnmaskedToAddress: revealSecrets,
+      });
+      const res = await fetch(`${API_BASE}/admin-api/comms/stalwart/enqueue`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const text = await res.text();
+      let parsed: { ok?: boolean; mailId?: string; error?: string; message?: string } | null = null;
+      try {
+        parsed = text
+          ? (JSON.parse(text) as {
+              ok?: boolean;
+              mailId?: string;
+              error?: string;
+              message?: string;
+            })
+          : null;
+      } catch {
+        parsed = null;
+      }
+      if (!res.ok || (parsed && parsed.ok === false)) {
+        throw new Error(parsed?.error ?? parsed?.message ?? `HTTP ${res.status}`);
+      }
+      const mailId = String(parsed?.mailId ?? 'queued');
+      setStalwartReplyFeedback((prev) => ({
+        ...prev,
+        [rowId]: {
+          kind: 'ok',
+          text: `Queued reply via @aitown.tv (mailId: ${mailId})`,
+        },
+      }));
+      setStalwartReplyOpen((prev) => ({ ...prev, [rowId]: false }));
+      setStalwartReplyDrafts((prev) => {
+        const next = { ...prev };
+        delete next[rowId];
+        return next;
+      });
+      try {
+        const latest = await convex.query(listCharacterCommsRef, {
+          token,
+          channelNumber: selectedCh,
+          limit: 20,
+          includeSecrets: revealSecrets,
+        });
+        setRefreshedComms(latest);
+      } catch {
+        // Reactive useQuery subscription will also refresh commsHistory.
+      }
+    } catch (err) {
+      setStalwartReplyFeedback((prev) => ({
+        ...prev,
+        [rowId]: { kind: 'err', text: formatErr(err) },
+      }));
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  const effectiveCommsHistory = refreshedComms ?? commsHistory;
+
   if (!unlocked) {
     return (
       <div className="adm-shell">
@@ -1867,6 +2001,11 @@ export default function AdminConsole({
             onClick={() => setAdminView('autonomy')}
           >
             Autonomy &amp; Mail
+            {((overview as any)?.alerts?.openCount ?? 0) > 0
+              ? ` · ${(overview as any).alerts.openCount} alert${
+                  (overview as any).alerts.openCount === 1 ? '' : 's'
+                }`
+              : ''}
           </button>
           <button
             type="button"
@@ -3877,7 +4016,7 @@ export default function AdminConsole({
                       </button>
                     ) : null}
                     <span className="adm-badge mono">
-                      {(commsHistory?.items.length ?? 0)} messages
+                      {(effectiveCommsHistory?.items.length ?? 0)} messages
                     </span>
                   </div>
                 </div>
@@ -4248,58 +4387,208 @@ export default function AdminConsole({
                   <div className="geo-kicker">
                     Recent Real-World Messages ({revealSecrets ? 'Unmasked' : 'PII Masked'})
                   </div>
-                  {commsHistory === undefined ? (
+                  {effectiveCommsHistory === undefined ? (
                     <div className="geo-hint" style={{ margin: 0 }}>
                       Loading real-world message history...
                     </div>
-                  ) : commsHistory.items.length === 0 ? (
+                  ) : effectiveCommsHistory.items.length === 0 ? (
                     <div className="geo-hint" style={{ margin: 0 }}>
                       No real emails or SMS messages recorded for {detail.character.name} yet.
                     </div>
                   ) : (
-                    commsHistory.items.map((msg) => (
-                      <div key={msg._id} className="adm-comm-row">
-                        <div className="adm-comm-meta">
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                            <span
-                              className={`adm-badge ${
-                                msg.status === 'sent' || msg.status === 'received'
-                                  ? 'ok'
-                                  : msg.status === 'failed'
-                                    ? 'err'
-                                    : 'warn'
-                              }`}
-                            >
-                              {msg.channel} · {msg.direction} · {msg.status}
-                            </span>
-                            <span className="mono">
-                              {revealSecrets && msg.peerAddress
-                                ? msg.peerAddress
-                                : msg.maskedPeerAddress}
-                            </span>
-                            {msg.deviceId ? (
-                              <span className="mono" style={{ color: 'var(--muted)', fontSize: 11 }}>
-                                ({msg.deviceId})
+                    effectiveCommsHistory.items.map((msg) => {
+                      const rowId = (msg.commId ?? msg._id).trim();
+                      const isInboundEmail = isInboundEmailComm(msg);
+                      const mirrored = isMirroredComm(msg);
+                      const isReplyOpen = Boolean(stalwartReplyOpen[rowId]);
+                      const replyDraft = stalwartReplyDrafts[rowId] ?? {
+                        subject: formatReplySubject(msg.subject),
+                        body: '',
+                      };
+                      const feedback = stalwartReplyFeedback[rowId];
+                      return (
+                        <div key={msg._id} className="adm-comm-row">
+                          <div className="adm-comm-meta">
+                            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                              <span
+                                className={`adm-badge ${
+                                  msg.status === 'sent' || msg.status === 'received'
+                                    ? 'ok'
+                                    : msg.status === 'failed'
+                                      ? 'err'
+                                      : 'warn'
+                                }`}
+                              >
+                                {msg.channel} · {msg.direction} · {msg.status}
                               </span>
-                            ) : null}
+                              {isInboundEmail ? (
+                                <>
+                                  <span
+                                    className={`adm-badge ${
+                                      msg.senderAuthenticated ? 'ok' : 'warn'
+                                    }`}
+                                  >
+                                    {msg.senderAuthenticated ? 'auth pass' : 'unauthenticated'}
+                                  </span>
+                                  <span
+                                    className={`adm-badge ${mirrored ? 'ok' : 'warn'}`}
+                                    title={
+                                      msg.mirroredAt
+                                        ? `Mirrored at ${new Date(msg.mirroredAt).toLocaleString()}`
+                                        : 'Awaiting Stalwart IMAP mirror'
+                                    }
+                                  >
+                                    {mirrored
+                                      ? `IMAP mirrored${
+                                          typeof msg.imapUid === 'number' ? ` #${msg.imapUid}` : ''
+                                        }`
+                                      : 'mirror pending'}
+                                  </span>
+                                </>
+                              ) : null}
+                              <span className="mono">
+                                {revealSecrets && msg.peerAddress
+                                  ? msg.peerAddress
+                                  : msg.maskedPeerAddress}
+                              </span>
+                              {msg.deviceId ? (
+                                <span className="mono" style={{ color: 'var(--muted)', fontSize: 11 }}>
+                                  ({msg.deviceId})
+                                </span>
+                              ) : null}
+                              {msg.mailId ? (
+                                <span className="mono" style={{ color: 'var(--muted)', fontSize: 11 }}>
+                                  mailId: {msg.mailId}
+                                </span>
+                              ) : null}
+                            </div>
+                            <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                              {isInboundEmail ? (
+                                <button
+                                  type="button"
+                                  className="geo-btn"
+                                  disabled={busyAction !== null || !rowId}
+                                  onClick={() => {
+                                    setStalwartReplyDrafts((prev) =>
+                                      prev[rowId]
+                                        ? prev
+                                        : {
+                                            ...prev,
+                                            [rowId]: {
+                                              subject: formatReplySubject(msg.subject),
+                                              body: '',
+                                            },
+                                          },
+                                    );
+                                    setStalwartReplyOpen((prev) => ({
+                                      ...prev,
+                                      [rowId]: !prev[rowId],
+                                    }));
+                                  }}
+                                >
+                                  {isReplyOpen ? 'Close Reply' : 'Reply via @aitown.tv'}
+                                </button>
+                              ) : null}
+                              <span className="mono" style={{ color: 'var(--muted)', fontSize: 11 }}>
+                                {new Date(msg.createdAt).toLocaleString()}
+                              </span>
+                            </div>
                           </div>
-                          <span className="mono" style={{ color: 'var(--muted)', fontSize: 11 }}>
-                            {new Date(msg.createdAt).toLocaleString()}
-                          </span>
-                        </div>
-                        {msg.subject ? (
-                          <div style={{ fontWeight: 600 }}>{msg.subject}</div>
-                        ) : null}
-                        <div style={{ color: 'var(--muted)', whiteSpace: 'pre-wrap' }}>
-                          {msg.body}
-                        </div>
-                        {msg.error ? (
-                          <div className="mono" style={{ color: '#f08c7a', fontSize: 11 }}>
-                            Error: {msg.error}
+                          {msg.subject ? (
+                            <div style={{ fontWeight: 600 }}>{msg.subject}</div>
+                          ) : null}
+                          <div style={{ color: 'var(--muted)', whiteSpace: 'pre-wrap' }}>
+                            {msg.body}
                           </div>
-                        ) : null}
-                      </div>
-                    ))
+                          {msg.error ? (
+                            <div className="mono" style={{ color: '#f08c7a', fontSize: 11 }}>
+                              Error: {msg.error}
+                            </div>
+                          ) : null}
+                          {isReplyOpen ? (
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                void handleSendStalwartReply(msg);
+                              }}
+                              style={{
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: 6,
+                                marginTop: 6,
+                                paddingTop: 6,
+                                borderTop: '1px solid var(--line)',
+                              }}
+                            >
+                              <div className="geo-hint" style={{ margin: 0 }}>
+                                Reply via <span className="mono">@aitown.tv</span> to{' '}
+                                <span className="mono">
+                                  {revealSecrets && (msg.fromAddress ?? msg.peerAddress)
+                                    ? (msg.fromAddress ?? msg.peerAddress)
+                                    : `${msg.maskedPeerAddress} (resolved server-side via replyToCommId)`}
+                                </span>
+                              </div>
+                              <input
+                                className="adm-input"
+                                aria-label={`Stalwart reply subject for ${rowId}`}
+                                value={replyDraft.subject}
+                                disabled={busyAction !== null}
+                                onChange={(e) =>
+                                  setStalwartReplyDrafts((prev) => ({
+                                    ...prev,
+                                    [rowId]: { ...replyDraft, subject: e.target.value },
+                                  }))
+                                }
+                                placeholder="Re: Subject"
+                              />
+                              <textarea
+                                className="adm-textarea"
+                                rows={2}
+                                aria-label={`Stalwart reply body for ${rowId}`}
+                                value={replyDraft.body}
+                                disabled={busyAction !== null}
+                                onChange={(e) =>
+                                  setStalwartReplyDrafts((prev) => ({
+                                    ...prev,
+                                    [rowId]: { ...replyDraft, body: e.target.value },
+                                  }))
+                                }
+                                placeholder="Write reply to enqueue in Stalwart @aitown.tv outbox..."
+                              />
+                              <div className="adm-btn-row" style={{ marginTop: 0 }}>
+                                <button
+                                  type="submit"
+                                  className="geo-btn active"
+                                  disabled={busyAction !== null || !replyDraft.body.trim()}
+                                >
+                                  {busyAction === `stalwart-reply-${rowId}`
+                                    ? 'Queueing...'
+                                    : 'Send via @aitown.tv'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="geo-btn"
+                                  disabled={busyAction !== null}
+                                  onClick={() =>
+                                    setStalwartReplyOpen((prev) => ({ ...prev, [rowId]: false }))
+                                  }
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </form>
+                          ) : null}
+                          {feedback ? (
+                            <div
+                              className={`adm-banner-msg ${feedback.kind}`}
+                              style={{ marginTop: 4 }}
+                            >
+                              {feedback.text}
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })
                   )}
                 </div>
               </div>

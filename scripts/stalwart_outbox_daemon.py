@@ -174,6 +174,12 @@ def send_job_payload(job: Mapping[str, Any]) -> dict[str, Any]:
         "subject": str(job["subject"]),
         "body": str(job["body"]),
     }
+    in_reply_to = str(job.get("inReplyTo") or "").strip()
+    if in_reply_to:
+        payload["inReplyTo"] = in_reply_to
+    references = str(job.get("references") or "").strip()
+    if references:
+        payload["references"] = references
     return payload
 
 

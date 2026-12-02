@@ -111,6 +111,16 @@ describe('Hardening Suite: Vault AES-256-GCM, Fleet Collision Firewall, 21-Day W
 
     // Missing master key refuses to decrypt enc:v1:
     await expect(decryptVaultSecret(enc, '')).rejects.toThrow(/VAULT_MASTER_KEY/i);
+
+    // Missing master key fails closed on encryptVaultSecret (never returns plaintext)
+    await expect(encryptVaultSecret(raw, '')).rejects.toThrow(/VAULT_MASTER_KEY/i);
+    const prevKey = process.env.VAULT_MASTER_KEY;
+    delete process.env.VAULT_MASTER_KEY;
+    try {
+      await expect(encryptVaultSecret(raw)).rejects.toThrow(/VAULT_MASTER_KEY/i);
+    } finally {
+      if (prevKey !== undefined) process.env.VAULT_MASTER_KEY = prevKey;
+    }
   });
 
   test('Fleet Correlation Firewall blocks duplicate stickyIpCidr/proxy/IP across unrelated homes and allows household members', () => {

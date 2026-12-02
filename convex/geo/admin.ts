@@ -31,7 +31,11 @@ import {
 } from './androidDevicesLogic';
 import { formatAdminDeviceView } from './androidDevices';
 import { easternMinute } from './sim';
-import { encryptVaultSecret } from './vaultCrypto';
+import { decryptVaultSecret, encryptVaultSecret } from './vaultCrypto';
+import { MAX_CONCURRENT_COMPUTERS, preserveMarkdownSecrets } from './characterComputersLogic';
+import { stalwartOutboxHandlers } from './stalwartOutbox';
+import { deliverabilityHandlers } from './deliverability';
+import { llmTelemetryHandlers } from './llmTelemetry';
 
 /**
  * AI Town · Carolinas - Character Identity Vault & Admin Backend.
@@ -387,6 +391,23 @@ export function formatGmailView(doc: any, includeSecrets = false): GmailView | n
   };
 }
 
+export async function decryptGmailSecrets(doc: any): Promise<any> {
+  if (!doc) return doc;
+  const [password, appPassword, totpSecret, oauthRefreshToken] = await Promise.all([
+    decryptVaultSecret(doc.password),
+    decryptVaultSecret(doc.appPassword),
+    decryptVaultSecret(doc.totpSecret),
+    decryptVaultSecret(doc.oauthRefreshToken),
+  ]);
+  return {
+    ...doc,
+    password,
+    appPassword,
+    totpSecret,
+    oauthRefreshToken,
+  };
+}
+
 function formatCharacterSummary(resident: any, hub?: any, simMin?: number) {
   const liveFix =
     hub && Array.isArray(hub.places) && Array.isArray(hub.legs) && simMin !== undefined
@@ -592,7 +613,26 @@ function computeGmailVerificationState(doc: {
 
 export const adminHandlers = {
   async overview(db: DatabaseReader, nowMs: number = Date.now()) {
-    const [hubs, esims, gmails, pendingReplies, allDevices] = await Promise.all([
+    const [
+      hubs,
+      esims,
+      gmails,
+      pendingReplies,
+      allDevices,
+      openAlerts,
+      allComputers,
+      queuedJobs,
+      claimedJobs,
+      runningJobs,
+      completedJobs,
+      failedJobs,
+      cancelledJobs,
+      stalwartHealth,
+      pendingStalwartMirrors,
+      presenceDrafts,
+      deliverabilitySummary,
+      llmSummary,
+    ] = await Promise.all([
       db.query('hubs').collect(),
       db.query('characterEsims').collect(),
       db.query('characterGmails').collect(),
@@ -601,6 +641,27 @@ export const adminHandlers = {
         .withIndex('statusTime', (q) => q.eq('status', 'pending_approval'))
         .collect(),
       db.query('characterDevices').collect(),
+      db
+        .query('operatorAlerts')
+        .withIndex('statusTime', (q) => q.eq('status', 'open'))
+        .collect(),
+      db.query('characterComputers').collect(),
+      db.query('characterComputerJobs').withIndex('status', (q) => q.eq('status', 'queued')).collect(),
+      db.query('characterComputerJobs').withIndex('status', (q) => q.eq('status', 'claimed')).collect(),
+      db.query('characterComputerJobs').withIndex('status', (q) => q.eq('status', 'running')).collect(),
+      db.query('characterComputerJobs').withIndex('status', (q) => q.eq('status', 'completed')).collect(),
+      db.query('characterComputerJobs').withIndex('status', (q) => q.eq('status', 'failed')).collect(),
+      db.query('characterComputerJobs').withIndex('status', (q) => q.eq('status', 'cancelled')).collect(),
+      stalwartOutboxHandlers.getStalwartHealth(db),
+      db
+        .query('characterComms')
+        .withIndex('mirrorStatus', (q) =>
+          q.eq('direction', 'inbound').eq('mirrorStatus', 'pending'),
+        )
+        .take(500),
+      db.query('groundedPresenceDrafts').collect(),
+      deliverabilityHandlers.getDeliverabilitySummary(db, { sinceMs: nowMs - 30 * DAY_MS }),
+      llmTelemetryHandlers.getSummary(db, { windowMs: DAY_MS, nowMs }),
     ]);
 
     let ipGeoLockedCount = 0;
@@ -696,6 +757,73 @@ export const adminHandlers = {
       0,
     );
 
+    const bySeverity: Record<string, number> = {};
+    const byCategory: Record<string, number> = {};
+    for (const a of openAlerts as any[]) {
+      const sev = String(a.severity ?? 'medium').toLowerCase();
+      bySeverity[sev] = (bySeverity[sev] ?? 0) + 1;
+      const cat = String(a.category ?? 'unknown');
+      byCategory[cat] = (byCategory[cat] ?? 0) + 1;
+    }
+    const highCount = bySeverity.high ?? 0;
+    const mediumCount = bySeverity.medium ?? 0;
+    const criticalCount = (bySeverity.critical ?? 0) + highCount;
+
+    let idleComputers = 0;
+    let runningComputers = 0;
+    let pausedComputers = 0;
+    let quarantinedComputers = 0;
+    for (const c of allComputers as any[]) {
+      const st = String(c.status ?? 'idle').toLowerCase();
+      if (st === 'running') runningComputers++;
+      else if (st === 'paused') pausedComputers++;
+      else if (st === 'quarantined') quarantinedComputers++;
+      else idleComputers++;
+    }
+    const jobsSummary = {
+      queued: queuedJobs.length,
+      claimed: claimedJobs.length,
+      running: runningJobs.length,
+      completed: completedJobs.length,
+      failed: failedJobs.length,
+      cancelled: cancelledJobs.length,
+    };
+    const activeJobs = jobsSummary.claimed + jobsSummary.running;
+
+    const stalwartQueue = {
+      queued: stalwartHealth.queue.queued,
+      claimed: stalwartHealth.queue.claimed,
+      sent: stalwartHealth.queue.sent,
+      bounced: stalwartHealth.queue.bounced,
+      complained: stalwartHealth.queue.complained,
+      failed: stalwartHealth.queue.failed,
+      cancelled: stalwartHealth.queue.cancelled,
+    };
+
+    let approveDraft = 0;
+    let delayDraft = 0;
+    let rewriteDraft = 0;
+    let skipDraft = 0;
+    let passedCount = 0;
+    let pending = 0;
+    let approved = 0;
+    let rejected = 0;
+    let pendingOperatorReview = 0;
+    for (const d of presenceDrafts as any[]) {
+      if (d.decision === 'approve_draft') approveDraft++;
+      else if (d.decision === 'delay') delayDraft++;
+      else if (d.decision === 'rewrite') rewriteDraft++;
+      else if (d.decision === 'skip') skipDraft++;
+      if (d.passed) passedCount++;
+      const opStatus = d.operatorStatus ?? 'pending';
+      if (opStatus === 'approved') approved++;
+      else if (opStatus === 'rejected') rejected++;
+      else pending++;
+      if ((d.passed || d.decision === 'approve_draft') && opStatus === 'pending') {
+        pendingOperatorReview++;
+      }
+    }
+
     return {
       totalCharacters,
       esimConnected: esimSet.size,
@@ -712,6 +840,84 @@ export const adminHandlers = {
       challengedGmails,
       recycleRiskEsims,
       byHub,
+      alerts: {
+        openCount: openAlerts.length,
+        criticalCount,
+        highCount,
+        mediumCount,
+        bySeverity,
+        byCategory,
+      },
+      computers: {
+        totalComputers: allComputers.length,
+        provisioned: allComputers.length,
+        idle: idleComputers,
+        running: runningComputers,
+        paused: pausedComputers,
+        quarantined: quarantinedComputers,
+        maxConcurrent: MAX_CONCURRENT_COMPUTERS,
+        activeRunning: activeJobs,
+        activeJobs,
+        queued: jobsSummary.queued,
+        claimed: jobsSummary.claimed,
+        completed: jobsSummary.completed,
+        failed: jobsSummary.failed,
+        cancelled: jobsSummary.cancelled,
+        jobs: jobsSummary,
+      },
+      stalwart: {
+        tripped: stalwartHealth.tripped,
+        reason: stalwartHealth.reason,
+        ...stalwartQueue,
+        mirrorPendingCount: pendingStalwartMirrors.length,
+        queue: stalwartQueue,
+        deliverability: stalwartHealth.deliverability,
+      },
+      groundedPresence: {
+        totalDrafts: presenceDrafts.length,
+        pending,
+        approved,
+        rejected,
+        approveDraft,
+        delay: delayDraft,
+        rewrite: rewriteDraft,
+        skip: skipDraft,
+        passedCount,
+        pendingReview: pendingOperatorReview,
+        pendingOperatorReview,
+      },
+      deliverability: {
+        reportCount: deliverabilitySummary.reportCount,
+        dmarcReportCount: deliverabilitySummary.dmarcReportCount,
+        tlsReportCount: deliverabilitySummary.tlsReportCount,
+        totalMessages: deliverabilitySummary.totalMessages,
+        spfPassRate: deliverabilitySummary.spfPassRate,
+        dkimPassRate: deliverabilitySummary.dkimPassRate,
+        dmarcPassRate: deliverabilitySummary.dmarcAlignedRate,
+        dmarcAlignedRate: deliverabilitySummary.dmarcAlignedRate,
+        tlsSessionCount: deliverabilitySummary.tlsSessionCount,
+        tlsSuccessRate: deliverabilitySummary.tlsSuccessRate,
+        healthGrade: deliverabilitySummary.healthGrade,
+        reasons: deliverabilitySummary.reasons,
+        hasData: deliverabilitySummary.hasData,
+      },
+      llmTelemetry: {
+        windowMs: llmSummary.windowMs ?? DAY_MS,
+        totalCalls: llmSummary.totalCalls,
+        okCount: llmSummary.okCount,
+        errorCount: llmSummary.errorCount,
+        errorRate: llmSummary.errorRate,
+        fallbackCount: llmSummary.fallbackCount,
+        fallbackRate: llmSummary.fallbackRate,
+        p50LatencyMs: llmSummary.p50LatencyMs,
+        p95LatencyMs: llmSummary.p95LatencyMs,
+        avgLatencyMs: llmSummary.avgLatencyMs,
+        maxLatencyMs: llmSummary.maxLatencyMs,
+        byTier: llmSummary.byTier,
+        bySource: llmSummary.bySource,
+        errorBreakdown: llmSummary.errorBreakdown,
+        lastCallAt: llmSummary.lastCallAt,
+      },
     };
   },
 
@@ -941,7 +1147,11 @@ export const adminHandlers = {
     const includeSecrets = Boolean(args.includeSecrets);
     const nowMs = args.nowMs ?? Date.now();
 
-    const [esimRows, gmailRows, deviceDoc, auditRows] = await Promise.all([
+    const [hub, esimRows, gmailRows, deviceDoc, auditRows] = await Promise.all([
+      db
+        .query('hubs')
+        .withIndex('slug', (q) => q.eq('slug', resident.hubSlug))
+        .unique(),
       db
         .query('characterEsims')
         .withIndex('character', (q) => q.eq('hubSlug', resident.hubSlug).eq('idx', resident.idx))
@@ -962,7 +1172,9 @@ export const adminHandlers = {
     ]);
 
     const activeEsim = esimRows.find((e) => isEsimBound(e)) ?? esimRows[0] ?? null;
-    const activeGmail = gmailRows.find((g) => isGmailBound(g)) ?? gmailRows[0] ?? null;
+    const activeGmailRaw = gmailRows.find((g) => isGmailBound(g)) ?? gmailRows[0] ?? null;
+    const activeGmail =
+      includeSecrets && activeGmailRaw ? await decryptGmailSecrets(activeGmailRaw) : activeGmailRaw;
 
     let totp: { code: string; periodSeconds: number; remainingSeconds: number } | null = null;
     if (includeSecrets && activeGmail?.totpSecret) {
@@ -971,11 +1183,12 @@ export const adminHandlers = {
 
     return {
       character: {
-        ...formatCharacterSummary(resident),
+        ...formatCharacterSummary(resident, hub, easternMinute(nowMs)),
         bio: resident.bio,
         contactEmail: resident.contactEmail,
         phone: resident.phone,
         googleEmail: resident.googleEmail,
+        googleAttached: Boolean(resident.googleAttached),
         googleCalendarId: resident.googleCalendarId,
         website: resident.website,
         socials: resident.socials ?? [],
@@ -1008,7 +1221,11 @@ export const adminHandlers = {
     if (!activeGmail.totpSecret) {
       throw new Error(`No Base32 TOTP secret stored for ${activeGmail.email}`);
     }
-    const totp = generateTotpCode(activeGmail.totpSecret, args.nowMs ?? Date.now());
+    const plainTotpSecret = await decryptVaultSecret(activeGmail.totpSecret);
+    if (!plainTotpSecret) {
+      throw new Error(`No Base32 TOTP secret stored for ${activeGmail.email}`);
+    }
+    const totp = generateTotpCode(plainTotpSecret, args.nowMs ?? Date.now());
     return {
       channelNumber: resident.channelNumber,
       characterName: resident.name,
@@ -1774,7 +1991,10 @@ export const adminHandlers = {
     let generatedTotp: { code: string; periodSeconds: number; remainingSeconds: number } | null =
       null;
     if (activeGmail.totpSecret) {
-      generatedTotp = generateTotpCode(activeGmail.totpSecret, nowMs);
+      const plainTotpSecret = await decryptVaultSecret(activeGmail.totpSecret);
+      if (plainTotpSecret) {
+        generatedTotp = generateTotpCode(plainTotpSecret, nowMs);
+      }
     }
 
     const verificationState = computeGmailVerificationState(activeGmail);
@@ -2024,12 +2244,12 @@ export const adminHandlers = {
         channelNumber: undefined,
         email: normalized.email,
         inboxKey: normalized.inboxKey,
-        password,
-        appPassword: resolvedAppPassword,
-        totpSecret: resolvedTotp,
+        password: await encryptVaultSecret(password),
+        appPassword: await encryptVaultSecret(resolvedAppPassword),
+        totpSecret: await encryptVaultSecret(resolvedTotp),
         recoveryEmail: recoveryEmail ?? existing?.recoveryEmail,
         recoveryPhone: recoveryPhone ?? existing?.recoveryPhone,
-        oauthRefreshToken: resolvedOauth,
+        oauthRefreshToken: await encryptVaultSecret(resolvedOauth),
         oauthScopes: existing?.oauthScopes,
         localGuideLevel:
           item.localGuideLevel !== undefined
@@ -2179,16 +2399,17 @@ export const adminHandlers = {
     }
 
     if (gmailDoc) {
+      const decryptedPoolGmail = await decryptGmailSecrets(gmailDoc);
       const res = await adminHandlers.connectGmail(db, {
         hubSlug: resident.hubSlug,
         idx: resident.idx,
         email: gmailDoc.email,
-        password: gmailDoc.password,
-        appPassword: gmailDoc.appPassword,
-        totpSecret: gmailDoc.totpSecret,
+        password: decryptedPoolGmail.password,
+        appPassword: decryptedPoolGmail.appPassword,
+        totpSecret: decryptedPoolGmail.totpSecret,
         recoveryEmail: gmailDoc.recoveryEmail,
         recoveryPhone: gmailDoc.recoveryPhone,
-        oauthRefreshToken: gmailDoc.oauthRefreshToken,
+        oauthRefreshToken: decryptedPoolGmail.oauthRefreshToken,
         oauthScopes: gmailDoc.oauthScopes,
         localGuideLevel: gmailDoc.localGuideLevel,
         warmupStatus: 'active',
@@ -2305,14 +2526,13 @@ export const adminHandlers = {
       });
     }
 
-    return {
-      exportedAt: nowMs,
-      includeSecrets,
-      count: residents.length,
-      bindings: residents.map((r) => {
+    const bindings = await Promise.all(
+      residents.map(async (r) => {
         const key = charKey(r.hubSlug, r.idx);
         const summary = formatCharacterSummary(r, hubBySlug.get(r.hubSlug), simMin);
         const rawAllowlist: string[] = policyByKey.get(key)?.allowlist ?? [];
+        const rawGmail = gmailByKey.get(key);
+        const gmailDoc = includeSecrets && rawGmail ? await decryptGmailSecrets(rawGmail) : rawGmail;
         return {
           channelNumber: r.channelNumber,
           hubSlug: r.hubSlug,
@@ -2328,7 +2548,7 @@ export const adminHandlers = {
           androidDeviceAttached: summary.androidDeviceAttached,
           handsetModel: summary.handsetModel,
           esim: formatEsimView(esimByKey.get(key), includeSecrets),
-          gmail: formatGmailView(gmailByKey.get(key), includeSecrets),
+          gmail: formatGmailView(gmailDoc, includeSecrets),
           device: formatAdminDeviceView(deviceByKey.get(key), includeSecrets),
           replyAllowlist: includeSecrets
             ? rawAllowlist
@@ -2337,6 +2557,13 @@ export const adminHandlers = {
               ),
         };
       }),
+    );
+
+    return {
+      exportedAt: nowMs,
+      includeSecrets,
+      count: residents.length,
+      bindings,
     };
   },
 };
@@ -2399,7 +2626,23 @@ export const updateProfile = mutation({
         .slice(0, 8);
     }
     if (args.patch.persona !== undefined) {
-      patch.persona = args.patch.persona;
+      const existingSecrets = resident.persona?.characterfile?.secrets ?? [];
+      const incomingSecrets = args.patch.persona.characterfile.secrets;
+      const protocolMarkdown =
+        incomingSecrets.length === 0
+          ? preserveMarkdownSecrets(
+              args.patch.persona.protocolMarkdown,
+              resident.persona?.protocolMarkdown,
+            )
+          : args.patch.persona.protocolMarkdown;
+      patch.persona = {
+        ...args.patch.persona,
+        protocolMarkdown,
+        characterfile: {
+          ...args.patch.persona.characterfile,
+          secrets: incomingSecrets.length > 0 ? incomingSecrets : existingSecrets,
+        },
+      };
     }
     await ctx.db.patch(resident._id, patch);
     return { ok: true };

@@ -63,8 +63,9 @@ function pct(rate: number): string {
  *
  * Graded dimensions: DMARC alignment (when any DMARC messages arrived) and TLS
  * session success (when any TLS sessions arrived). The worst graded rate decides
- * the grade: >= 98% healthy, >= 90% warning, below that critical. With no data at
- * all the grade is `warning` (unknown is never reported as healthy).
+ * the grade: >= 98% healthy, >= 90% warning, below that critical. Both empty
+ * data and DMARC-only data without TLS-RPT sessions grade `warning` (TLS-RPT
+ * data is required before grading `healthy`).
  */
 export function summarizeDeliverabilityReports(
   reports: DeliverabilityReportInput[],
@@ -105,6 +106,7 @@ export function summarizeDeliverabilityReports(
   if (totalMessages > 0) graded.push({ label: 'DMARC alignment', rate: dmarcAlignedRate });
   if (tlsSessionCount > 0) graded.push({ label: 'TLS delivery', rate: tlsSuccessRate });
 
+  const hasTlsRpt = tlsReportCount > 0 && tlsSessionCount > 0;
   const reasons: string[] = [];
   let healthGrade: DeliverabilityHealthGrade = 'warning';
 
@@ -124,6 +126,12 @@ export function summarizeDeliverabilityReports(
           `${dimension.label} ${pct(dimension.rate)} is below ${pct(DELIVERABILITY_HEALTHY_RATE)}`,
         );
       }
+    }
+    if (!hasTlsRpt) {
+      if (healthGrade === 'healthy') {
+        healthGrade = 'warning';
+      }
+      reasons.push('TLS-RPT data is required before grading healthy');
     }
   }
 

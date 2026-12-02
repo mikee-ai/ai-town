@@ -262,6 +262,7 @@ export const reflectTick = internalAction({
             0.8,
             'fast',
             'batch',
+            { ctx, operation: 'reflect' },
           );
           items = extractReflectionsFromReply(text, src);
         } catch (err) {

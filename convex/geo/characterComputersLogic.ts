@@ -58,6 +58,8 @@ export interface ComputerLaunchGuardInput {
   networkEnabled: boolean;
   /** FR-3: characters with networking must egress from a residential/mobile home connection. */
   requireResidentialForNetwork?: boolean;
+  /** When true, skip the concurrency cap check (used during enqueueing). */
+  ignoreConcurrency?: boolean;
 }
 
 export interface GuardResult {
@@ -105,7 +107,7 @@ export function canLaunchCharacterComputer(input: ComputerLaunchGuardInput): Gua
   if (input.isQuarantined) {
     reasons.push('Character computer is quarantined');
   }
-  if (input.activeRunningCount >= maxConcurrent) {
+  if (!input.ignoreConcurrency && input.activeRunningCount >= maxConcurrent) {
     reasons.push(`Concurrency limit reached (${input.activeRunningCount}/${maxConcurrent} running)`);
   }
 
@@ -116,6 +118,18 @@ export function canLaunchCharacterComputer(input: ComputerLaunchGuardInput): Gua
   }
 
   return { allowed: reasons.length === 0, reasons };
+}
+
+/** Queue-time preflight: checks quarantine & residential egress policy without blocking on active >= maxConcurrent. */
+export function canQueueCharacterComputer(
+  input: Omit<ComputerLaunchGuardInput, 'activeRunningCount' | 'maxConcurrent' | 'ignoreConcurrency'>,
+): GuardResult {
+  return canLaunchCharacterComputer({
+    ...input,
+    activeRunningCount: 0,
+    maxConcurrent: MAX_CONCURRENT_COMPUTERS,
+    ignoreConcurrency: true,
+  });
 }
 
 /** Validate + normalize budget for a proposed job; callers should reject when `valid` is false. */
@@ -178,4 +192,183 @@ export function nextJobStatus(current: ComputerJobStatus, event: ComputerJobEven
     throw new Error(`Invalid computer job transition: ${current} + ${event}`);
   }
   return next;
+}
+
+export const MEMORY_WRITEBACK_KINDS = ['observation', 'reflection', 'event'] as const;
+export type MemoryWritebackKind = (typeof MEMORY_WRITEBACK_KINDS)[number];
+export const MAX_MEMORY_WRITEBACKS = 20;
+export const MAX_MEMORY_WRITEBACK_CHARS = 500;
+
+export const SECRET_KEYS_FORBIDDEN_IN_SEEDS = [
+  'password',
+  'appPassword',
+  'totpSecret',
+  'oauthRefreshToken',
+  'iccid',
+  'lpaUri',
+  'imei',
+  'confirmationCode',
+  'matchingId',
+  'proxyPassword',
+  'secrets',
+] as const;
+
+export interface SanitizedCharacterfileSeed {
+  bio: string[];
+  lore: string[];
+  knowledge: string[];
+  style: { all: string[]; chat: string[] };
+}
+
+/** Strips `secrets` and normalizes arrays for boot-time IDENTITY.md seed delivery. */
+export function sanitizeCharacterfileForSeed(cf?: {
+  bio?: unknown;
+  lore?: unknown;
+  knowledge?: unknown;
+  style?: { all?: unknown; chat?: unknown };
+  secrets?: unknown;
+}): SanitizedCharacterfileSeed {
+  const strArr = (v: unknown) =>
+    Array.isArray(v) ? v.map((x) => String(x ?? '').trim()).filter(Boolean) : [];
+  return {
+    bio: strArr(cf?.bio),
+    lore: strArr(cf?.lore),
+    knowledge: strArr(cf?.knowledge),
+    style: {
+      all: strArr(cf?.style?.all),
+      chat: strArr(cf?.style?.chat),
+    },
+  };
+}
+
+/** Removes any `## Secrets`..`###### Secrets` markdown section (until the next heading of same or higher level or EOF). */
+export function stripMarkdownSecrets(markdown?: string | null): string {
+  if (!markdown) return '';
+  const lines = String(markdown).split(/\r?\n/);
+  const out: string[] = [];
+  let secretsHeadingLevel: number | null = null;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const secretMatch = /^(#{2,6})\s+secrets\b/i.exec(trimmed);
+    if (secretMatch) {
+      secretsHeadingLevel = secretMatch[1].length;
+      continue;
+    }
+    if (secretsHeadingLevel !== null) {
+      const headingMatch = /^(#{1,6})\s+/.exec(trimmed);
+      if (headingMatch && headingMatch[1].length <= secretsHeadingLevel) {
+        secretsHeadingLevel = null;
+      } else {
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  return out
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Preserves any existing `## Secrets`..`###### Secrets` section from `existingMarkdown`
+ * when `incomingMarkdown` does not already include a Secrets heading.
+ */
+export function preserveMarkdownSecrets(
+  incomingMarkdown: string,
+  existingMarkdown?: string | null,
+): string {
+  const incomingLines = String(incomingMarkdown ?? '').split(/\r?\n/);
+  const hasIncomingSecrets = incomingLines.some((line) =>
+    /^#{2,6}\s+secrets\b/i.test(line.trim()),
+  );
+  if (hasIncomingSecrets || !existingMarkdown) {
+    return incomingMarkdown;
+  }
+
+  const existingLines = String(existingMarkdown).split(/\r?\n/);
+  const secretSections: string[] = [];
+  let currentSection: string[] | null = null;
+  let secretsHeadingLevel: number | null = null;
+
+  for (const line of existingLines) {
+    const trimmed = line.trim();
+    const secretMatch = /^(#{2,6})\s+secrets\b/i.exec(trimmed);
+    if (secretMatch) {
+      if (currentSection && currentSection.length > 0) {
+        const block = currentSection.join('\n').trim();
+        if (block) secretSections.push(block);
+      }
+      secretsHeadingLevel = secretMatch[1].length;
+      currentSection = [line];
+      continue;
+    }
+    if (secretsHeadingLevel !== null && currentSection) {
+      const headingMatch = /^(#{1,6})\s+/.exec(trimmed);
+      if (headingMatch && headingMatch[1].length <= secretsHeadingLevel) {
+        const block = currentSection.join('\n').trim();
+        if (block) secretSections.push(block);
+        currentSection = null;
+        secretsHeadingLevel = null;
+      } else {
+        currentSection.push(line);
+      }
+    }
+  }
+  if (currentSection && currentSection.length > 0) {
+    const block = currentSection.join('\n').trim();
+    if (block) secretSections.push(block);
+  }
+
+  if (secretSections.length === 0) {
+    return incomingMarkdown;
+  }
+  const combinedSecrets = secretSections.join('\n\n');
+  const trimmedIncoming = incomingMarkdown.trimEnd();
+  return trimmedIncoming ? `${trimmedIncoming}\n\n${combinedSecrets}` : combinedSecrets;
+}
+
+export interface MemoryWritebackInput {
+  kind?: string;
+  text: string;
+  importance?: number;
+  placeName?: string;
+}
+
+export interface NormalizedMemoryWriteback {
+  kind: MemoryWritebackKind;
+  text: string;
+  importance: number;
+  placeName?: string;
+}
+
+/** Bounds, filters empty entries, and normalizes kind/importance on computer memory writebacks. */
+export function normalizeMemoryWritebacks(
+  raw?: MemoryWritebackInput[] | null,
+): NormalizedMemoryWriteback[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const out: NormalizedMemoryWriteback[] = [];
+  for (const item of raw) {
+    if (!item || typeof item.text !== 'string') continue;
+    const trimmed = item.text.trim();
+    if (!trimmed) continue;
+    const rawKind = String(item.kind ?? '').trim().toLowerCase();
+    const kind: MemoryWritebackKind = (MEMORY_WRITEBACK_KINDS as readonly string[]).includes(rawKind)
+      ? (rawKind as MemoryWritebackKind)
+      : 'observation';
+    const rawImp = Number(item.importance);
+    const importance = Number.isFinite(rawImp) ? Math.min(10, Math.max(1, Math.round(rawImp))) : 5;
+    const placeName =
+      typeof item.placeName === 'string' && item.placeName.trim()
+        ? item.placeName.trim().slice(0, 120)
+        : undefined;
+    out.push({
+      kind,
+      text: trimmed.slice(0, MAX_MEMORY_WRITEBACK_CHARS),
+      importance,
+      ...(placeName ? { placeName } : {}),
+    });
+    if (out.length >= MAX_MEMORY_WRITEBACKS) break;
+  }
+  return out;
 }

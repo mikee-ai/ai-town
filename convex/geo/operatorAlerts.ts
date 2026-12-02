@@ -139,10 +139,11 @@ export const operatorAlertsHandlers = {
     if (!gmailDoc) return { ok: false, reason: 'gmail_not_found' };
 
     const nextChallenges = (gmailDoc.challengeCount ?? 0) + 1;
-    await (db.patch as any)(gmailDoc._id, {
+    await db.patch(gmailDoc._id, {
       warmupStatus: 'challenged',
       challengeCount: nextChallenges,
-      lastVerificationError: args.reason.slice(0, 240),
+      verificationState: 'challenged_quarantined',
+      notes: args.reason.slice(0, 240),
       updatedAt: nowMs,
       updatedBy: 'auto-quarantine',
     });
@@ -258,7 +259,7 @@ export const operatorAlertsHandlers = {
           severity: idleDays >= 70 ? 'high' : 'medium',
           message: `SIM ${masked} (${esim.carrier}) idle for ${idleDays}d; send 1 keep-alive SMS to prevent carrier recycle.`,
           remediationCmd: chNum
-            ? `python3 scripts/aitown_sync.py sms-bridge --channel ${chNum} --keepalive`
+            ? `python3 scripts/phone-farm-sync.py run-tick --live-sms`
             : undefined,
           nowMs,
         });

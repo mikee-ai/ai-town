@@ -7,7 +7,7 @@
 import { createServer } from 'node:http';
 import { realpathSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
-import { extname, join, normalize, resolve } from 'node:path';
+import { extname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { brotliCompress, gzip } from 'node:zlib';
 import { promisify } from 'node:util';
@@ -18,6 +18,25 @@ const gzipAsync = promisify(gzip);
 const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg']);
 const META_TTL_MS = 60_000;
 const MAX_ADMIN_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
+const DEFAULT_CANONICAL_ORIGIN = 'https://aitown.tv';
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'same-origin',
+};
+
+function resolveCanonicalOrigin(raw) {
+  const candidate = String(raw ?? '').trim() || DEFAULT_CANONICAL_ORIGIN;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.origin;
+    }
+  } catch {
+    // fall through to default
+  }
+  return DEFAULT_CANONICAL_ORIGIN;
+}
 
 let Resvg = null;
 try {
@@ -200,6 +219,11 @@ async function readBoundedBody(req, maxBytes) {
 export function createAitownServer(options = {}) {
   const root = resolve(options.root ?? process.argv[2] ?? 'dist');
   const adminProxyTimeoutMs = options.adminProxyTimeoutMs ?? 90_000;
+  const canonicalOrigin = resolveCanonicalOrigin(
+    options.canonicalOrigin ??
+      process.env.AITOWN_CANONICAL_ORIGIN ??
+      process.env.CANONICAL_ORIGIN,
+  );
   const convexHttpUrl = String(
     options.convexHttpUrl ?? process.env.CONVEX_HTTP_URL ?? 'http://127.0.0.1:3211',
   ).replace(/\/$/, '');
@@ -249,7 +273,7 @@ export function createAitownServer(options = {}) {
     const headers = {
       'Content-Type': MIME[ext] ?? 'application/octet-stream',
       'Cache-Control': cacheControl,
-      'X-Content-Type-Options': 'nosniff',
+      ...SECURITY_HEADERS,
     };
     let out = buf;
     if (COMPRESSIBLE.has(ext) && buf.length >= 1024) {
@@ -288,7 +312,7 @@ export function createAitownServer(options = {}) {
         const headers = {
           'Content-Type': MIME[ext] ?? 'application/octet-stream',
           'Cache-Control': hit.cacheControl,
-          'X-Content-Type-Options': 'nosniff',
+          ...SECURITY_HEADERS,
           'Content-Length': hit.buf.length,
         };
         if (hit.encoding) {
@@ -318,7 +342,7 @@ export function createAitownServer(options = {}) {
       const headers = {
         'Content-Type': MIME[ext] ?? 'application/octet-stream',
         'Cache-Control': cacheControl,
-        'X-Content-Type-Options': 'nosniff',
+        ...SECURITY_HEADERS,
         'Content-Length': out.length,
       };
       if (encoding) {
@@ -338,6 +362,7 @@ export function createAitownServer(options = {}) {
       res.writeHead(204, {
         'Cache-Control': 'no-store',
         Allow: 'GET, POST, DELETE, OPTIONS',
+        ...SECURITY_HEADERS,
       });
       res.end();
       return;
@@ -355,7 +380,7 @@ export function createAitownServer(options = {}) {
           res.writeHead(413, {
             'Content-Type': 'application/json; charset=utf-8',
             'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff',
+            ...SECURITY_HEADERS,
             'Content-Length': msg.length,
           });
           res.end(msg);
@@ -389,7 +414,7 @@ export function createAitownServer(options = {}) {
         'Content-Type':
           upstreamRes.headers.get('content-type') ?? 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
+        ...SECURITY_HEADERS,
         'Content-Length': outBuf.length,
       });
       res.end(outBuf);
@@ -400,7 +425,7 @@ export function createAitownServer(options = {}) {
       res.writeHead(502, {
         'Content-Type': 'application/json; charset=utf-8',
         'Cache-Control': 'no-store',
-        'X-Content-Type-Options': 'nosniff',
+        ...SECURITY_HEADERS,
         'Content-Length': msg.length,
       });
       res.end(msg);
@@ -410,11 +435,26 @@ export function createAitownServer(options = {}) {
   return createServer(async (req, res) => {
     try {
       if (req.url === '/healthz') {
-        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.writeHead(200, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          ...SECURITY_HEADERS,
+        });
         res.end('ok');
         return;
       }
-      const url = new URL(req.url ?? '/', 'http://localhost');
+
+      let url;
+      try {
+        url = new URL(req.url ?? '/', canonicalOrigin);
+      } catch {
+        res.writeHead(400, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          ...SECURITY_HEADERS,
+        });
+        res.end('Bad Request: invalid URL');
+        return;
+      }
 
       if (url.pathname === '/admin-api' || url.pathname.startsWith('/admin-api/')) {
         await proxyAdminApi(req, res, url);
@@ -425,7 +465,11 @@ export function createAitownServer(options = {}) {
       if (calMatch && (req.method === 'GET' || req.method === 'HEAD')) {
         const ch = Number(calMatch[1]);
         if (ch < 1 || ch > 1620) {
-          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.writeHead(400, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            ...SECURITY_HEADERS,
+          });
           res.end('Invalid channel number');
           return;
         }
@@ -444,20 +488,22 @@ export function createAitownServer(options = {}) {
               upstreamRes.headers.get('content-disposition') ??
               `inline; filename="aitown-ch${String(ch).padStart(4, '0')}.ics"`,
             'Cache-Control': 'public, max-age=300',
-            'X-Content-Type-Options': 'nosniff',
+            ...SECURITY_HEADERS,
             'Content-Length': outBuf.length,
           });
           res.end(req.method === 'HEAD' ? undefined : outBuf);
         } catch {
-          res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+          res.writeHead(502, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+            ...SECURITY_HEADERS,
+          });
           res.end('Calendar backend unavailable');
         }
         return;
       }
 
-      const proto = req.headers['x-forwarded-proto'] || 'http';
-      const host = req.headers['x-forwarded-host'] || req.headers.host || '127.0.0.1';
-      const origin = `${proto}://${host}`;
+      const origin = canonicalOrigin;
 
       const ogMatch = url.pathname.match(/^\/og-card\/(\d+)\.(svg|png)$/i);
       if (ogMatch) {
@@ -482,6 +528,7 @@ export function createAitownServer(options = {}) {
             'Content-Type': 'image/png',
             'Content-Length': buf.length,
             'Cache-Control': 'public, max-age=60',
+            ...SECURITY_HEADERS,
           });
           res.end(buf);
           return;
@@ -492,7 +539,7 @@ export function createAitownServer(options = {}) {
           'Content-Type': 'image/svg+xml; charset=utf-8',
           'Content-Length': Buffer.byteLength(svg),
           'Cache-Control': 'public, max-age=30',
-          'X-Content-Type-Options': 'nosniff',
+          ...SECURITY_HEADERS,
         });
         res.end(svg);
         return;
@@ -504,11 +551,30 @@ export function createAitownServer(options = {}) {
         return;
       }
 
-      let path = normalize(decodeURIComponent(url.pathname)).replace(/^(\.\.(\/|\\|$))+/, '');
+      let decodedPath;
+      try {
+        decodedPath = decodeURIComponent(url.pathname);
+      } catch {
+        res.writeHead(400, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          ...SECURITY_HEADERS,
+        });
+        res.end('Bad Request: malformed URL path');
+        return;
+      }
+
+      let path = normalize(decodedPath).replace(/^(\.\.(\/|\\|$))+/, '');
       if (path === '/' || path === '') path = '/index.html';
       const file = join(root, path);
-      if (!file.startsWith(root)) {
-        res.writeHead(403).end('forbidden');
+      const rootPrefix = root.endsWith(sep) ? root : root + sep;
+      if (file !== root && !file.startsWith(rootPrefix)) {
+        res.writeHead(403, {
+          'Content-Type': 'text/plain; charset=utf-8',
+          'Cache-Control': 'no-store',
+          ...SECURITY_HEADERS,
+        });
+        res.end('forbidden');
         return;
       }
       try {
@@ -526,7 +592,7 @@ export function createAitownServer(options = {}) {
           res.writeHead(404, {
             'Content-Type': 'text/plain; charset=utf-8',
             'Cache-Control': 'no-store',
-            'X-Content-Type-Options': 'nosniff',
+            ...SECURITY_HEADERS,
           });
           res.end('Not Found');
           return;
@@ -555,8 +621,13 @@ export function createAitownServer(options = {}) {
 
       await send(req, res, indexPath);
     } catch (e) {
-      res.writeHead(500, { 'Content-Type': 'text/plain' });
-      res.end(`server error: ${e}`);
+      console.error('[aitown-serve] internal error:', e);
+      res.writeHead(500, {
+        'Content-Type': 'text/plain; charset=utf-8',
+        'Cache-Control': 'no-store',
+        ...SECURITY_HEADERS,
+      });
+      res.end('internal server error');
     }
   });
 }

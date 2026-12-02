@@ -484,5 +484,14 @@ describe('GLH-2: Convex Location History Handlers (1,620 attachment, cron tick, 
     expect(repeat.residentsAttached).toBe(1);
     expect(repeat.checkpointsSeeded).toBe(0);
     expect(patchCount).toBe(0);
+
+    // 2 hours later (resident still at same home/place): zero townsfolk MVCC patches and zero redundant checkpoint inserts!
+    const twoHoursLater = await locationHistoryHandlers.attachHubLocationHistory(db, {
+      hubSlug: 'charlotte',
+      seedCheckpoints: true,
+      nowMs: t0 + 2 * 3_600_000,
+    });
+    expect(twoHoursLater.checkpointsSeeded).toBe(0);
+    expect(patchCount).toBe(0);
   });
 });

@@ -1,0 +1,10 @@
+[Unit]
+Description=Timer for AI Town Inbound @aitown.tv -> Stalwart IMAP Mirror
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=30s
+Unit=aitown-stalwart-mirror.service
+
+[Install]
+WantedBy=timers.target

@@ -246,9 +246,9 @@ export const locationHistoryHandlers = {
       const fix = computeLiveGpsFix(r, hub, simMin);
       const needsResidentPatch =
         !r.locationHistoryAttached ||
-        !r.lastGpsAt ||
-        nowMs - r.lastGpsAt >= 300_000 ||
-        r.lastGpsPlace !== fix.placeName;
+        r.lastGpsPlace !== fix.placeName ||
+        Math.abs((r.lastGpsLat ?? 0) - fix.lat) > 0.0002 ||
+        Math.abs((r.lastGpsLng ?? 0) - fix.lng) > 0.0002;
       if (needsResidentPatch) {
         await db.patch(r._id, {
           locationHistoryAttached: true,
@@ -267,7 +267,22 @@ export const locationHistoryHandlers = {
           )
           .order('desc')
           .first();
-        if (!existingRecent || nowMs - existingRecent.timestampMs >= 900_000) {
+        const FOUR_HOURS_MS = 4 * 3_600_000;
+        const isSamePlace = Boolean(existingRecent && existingRecent.placeName === fix.placeName);
+        const isSameCoords = Boolean(
+          existingRecent &&
+            Math.abs(existingRecent.lat - fix.lat) < 0.0002 &&
+            Math.abs(existingRecent.lng - fix.lng) < 0.0002,
+        );
+        const isWithin4Hours = Boolean(
+          existingRecent && nowMs - existingRecent.timestampMs < FOUR_HOURS_MS,
+        );
+        const isRedundantSameSpot = isSamePlace && isSameCoords && isWithin4Hours;
+        const shouldInsertCheckpoint =
+          !existingRecent ||
+          (!isRedundantSameSpot &&
+            (!isSamePlace || !isSameCoords || nowMs - existingRecent.timestampMs >= 900_000));
+        if (shouldInsertCheckpoint) {
           await db.insert('characterLocationHistory', {
             hubSlug: hub.slug,
             idx: r.idx,

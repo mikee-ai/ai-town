@@ -20,6 +20,19 @@ import { redactAuditDetails } from './identityVault';
 import { adminHandlers } from './admin';
 import { androidDevicesHandlers } from './androidDevices';
 
+const TEST_VAULT_KEY = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+let savedVaultKey: string | undefined;
+
+beforeAll(() => {
+  savedVaultKey = process.env.VAULT_MASTER_KEY;
+  process.env.VAULT_MASTER_KEY = TEST_VAULT_KEY;
+});
+
+afterAll(() => {
+  if (savedVaultKey === undefined) delete process.env.VAULT_MASTER_KEY;
+  else process.env.VAULT_MASTER_KEY = savedVaultKey;
+});
+
 describe('DEV-1 & DEV-2: 1:1 Character Android Emulator, Real SIM Bridge & Sticky-IP / Geo-Area Lock', () => {
   const hub = {
     _id: 'hubs:1',

@@ -32,6 +32,7 @@ import urllib.request
 from typing import Any, Iterable, Mapping, Sequence
 
 DEFAULT_BOUNCE_THRESHOLD = 0.03
+DEFAULT_MIN_SAMPLE = 10
 DEFAULT_NTFY_URL = "http://127.0.0.1:8486"
 DEFAULT_NTFY_TOPIC = "aitown-alerts"
 NTFY_TIMEOUT_SEC = 10.0
@@ -74,7 +75,9 @@ def _is_gmail(line: str, domain: str | None) -> bool:
     return bool(relay and "google" in relay.group(1).lower())
 
 
-def parse_postfix_log_lines(lines: Iterable[str]) -> dict[str, Any]:
+def parse_postfix_log_lines(
+    lines: Iterable[str], *, min_sample: int = DEFAULT_MIN_SAMPLE
+) -> dict[str, Any]:
     """Fold Postfix smtp log lines into sent / bounce / throttle counters."""
     sent = 0
     hard_bounces = 0
@@ -115,8 +118,9 @@ def parse_postfix_log_lines(lines: Iterable[str]) -> dict[str, Any]:
             else:
                 other_deferred += 1
 
-    attempts = sent + hard_bounces + soft_bounces
+    attempts = sent + hard_bounces
     bounce_rate = (hard_bounces / attempts) if attempts else 0.0
+    effective_min = max(0, int(min_sample))
     return {
         "lines_seen": lines_seen,
         "sent": sent,
@@ -126,21 +130,28 @@ def parse_postfix_log_lines(lines: Iterable[str]) -> dict[str, Any]:
         "other_deferred": other_deferred,
         "total_attempts": attempts,
         "bounce_rate": bounce_rate,
+        "min_sample": effective_min,
+        "sampled": attempts >= effective_min,
         "throttled_domains": throttled_domains,
         "gmail_421": gmail_421,
     }
 
 
 def alert_reasons(
-    summary: Mapping[str, Any], *, threshold: float = DEFAULT_BOUNCE_THRESHOLD
+    summary: Mapping[str, Any],
+    *,
+    threshold: float = DEFAULT_BOUNCE_THRESHOLD,
+    min_sample: int = DEFAULT_MIN_SAMPLE,
 ) -> list[str]:
     """Which alert conditions the summary breaches (empty list = healthy)."""
     reasons: list[str] = []
-    if float(summary.get("bounce_rate") or 0.0) > threshold:
+    attempts = int(summary.get("total_attempts") or 0)
+    effective_min = max(0, int(min_sample))
+    if attempts >= effective_min and float(summary.get("bounce_rate") or 0.0) > threshold:
         reasons.append(
             f"hard bounce rate {float(summary['bounce_rate']) * 100:.2f}% exceeds "
             f"{threshold * 100:.0f}% ({summary.get('hard_bounces', 0)}/"
-            f"{summary.get('total_attempts', 0)})"
+            f"{attempts})"
         )
     if int(summary.get("gmail_421") or 0) > 0:
         reasons.append(f"Gmail 421 throttling observed {summary['gmail_421']}x")
@@ -153,9 +164,10 @@ def build_ntfy_request(
     topic: str = DEFAULT_NTFY_TOPIC,
     url: str = DEFAULT_NTFY_URL,
     threshold: float = DEFAULT_BOUNCE_THRESHOLD,
+    min_sample: int = DEFAULT_MIN_SAMPLE,
 ) -> urllib.request.Request | None:
     """POST request for the alert, or None when nothing is breached."""
-    reasons = alert_reasons(summary, threshold=threshold)
+    reasons = alert_reasons(summary, threshold=threshold, min_sample=min_sample)
     if not reasons:
         return None
     message = " | ".join(reasons)
@@ -164,13 +176,15 @@ def build_ntfy_request(
         f"sent={summary.get('sent', 0)} hard={summary.get('hard_bounces', 0)} "
         f"soft={summary.get('soft_bounces', 0)} deferred421={summary.get('deferred_421', 0)}"
     ).encode("utf-8")
+    attempts = int(summary.get("total_attempts") or 0)
+    high_bounce = attempts >= max(0, int(min_sample)) and float(summary.get("bounce_rate") or 0.0) > threshold
     return urllib.request.Request(
         f"{str(url).rstrip('/')}/{topic}",
         data=body,
         method="POST",
         headers={
             "Title": "aitown.tv relay bounce alert",
-            "Priority": "high" if float(summary.get("bounce_rate") or 0.0) > threshold else "default",
+            "Priority": "high" if high_bounce else "default",
             "Tags": "warning,email",
             "Content-Type": "text/plain; charset=utf-8",
         },
@@ -183,11 +197,14 @@ def emit_ntfy(
     topic: str = DEFAULT_NTFY_TOPIC,
     url: str = DEFAULT_NTFY_URL,
     threshold: float = DEFAULT_BOUNCE_THRESHOLD,
+    min_sample: int = DEFAULT_MIN_SAMPLE,
     opener: Any = None,
 ) -> dict[str, Any]:
     """Post the alert (if any). Returns `{sent, status, reasons}`."""
-    reasons = alert_reasons(summary, threshold=threshold)
-    request = build_ntfy_request(summary, topic=topic, url=url, threshold=threshold)
+    reasons = alert_reasons(summary, threshold=threshold, min_sample=min_sample)
+    request = build_ntfy_request(
+        summary, topic=topic, url=url, threshold=threshold, min_sample=min_sample
+    )
     if request is None:
         return {"sent": False, "status": None, "reasons": reasons}
     open_request = opener or urllib.request.urlopen
@@ -209,6 +226,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--log", default="-", help="log file path, or - for stdin")
     parser.add_argument("--threshold", type=float, default=DEFAULT_BOUNCE_THRESHOLD)
+    parser.add_argument(
+        "--min-sample",
+        type=int,
+        default=DEFAULT_MIN_SAMPLE,
+        help="minimum total attempts before bounce-rate alerts fire",
+    )
     parser.add_argument("--ntfy-url", default=DEFAULT_NTFY_URL)
     parser.add_argument("--topic", default=DEFAULT_NTFY_TOPIC)
     parser.add_argument("--json", action="store_true", help="print the summary as JSON")
@@ -225,8 +248,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         with open(args.log, "r", encoding="utf-8", errors="replace") as handle:
             lines = handle.readlines()
 
-    summary = parse_postfix_log_lines(lines)
-    reasons = alert_reasons(summary, threshold=args.threshold)
+    summary = parse_postfix_log_lines(lines, min_sample=args.min_sample)
+    reasons = alert_reasons(summary, threshold=args.threshold, min_sample=args.min_sample)
     summary["alert_reasons"] = reasons
 
     if args.json:
@@ -249,7 +272,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if reasons:
         result = emit_ntfy(
-            summary, topic=args.topic, url=args.ntfy_url, threshold=args.threshold
+            summary,
+            topic=args.topic,
+            url=args.ntfy_url,
+            threshold=args.threshold,
+            min_sample=args.min_sample,
         )
         if result.get("error"):
             print(f"warning: ntfy alert failed: {result['error']}", file=sys.stderr)

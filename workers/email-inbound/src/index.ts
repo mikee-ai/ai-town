@@ -1,6 +1,6 @@
 import PostalMime from 'postal-mime';
 import {
-  maybeGunzip,
+  extractReportPayloads,
   parseDeliverabilityReport,
   type DeliverabilityReportKind,
   type ParsedDeliverabilityReport,
@@ -43,6 +43,12 @@ const REPORT_INBOXES: Record<string, DeliverabilityReportKind> = {
   'tlsrpt@aitown.tv': 'tls_rpt',
 };
 
+/** RFC 5321/2142 role addresses that must accept cleanly instead of 404-rejecting. */
+const ROLE_INBOXES = new Set([
+  'postmaster@aitown.tv',
+  'abuse@aitown.tv',
+]);
+
 const DEFAULT_INBOUND_URL = 'https://aitown.tv/admin-api/comms/inbound';
 const DEFAULT_DELIVERABILITY_URL = 'https://aitown.tv/admin-api/email/deliverability/ingest';
 
@@ -62,7 +68,9 @@ function recipientAddresses(
   const out: string[] = [];
   const push = (value: string | undefined | null) => {
     for (const part of (value ?? '').split(',')) {
-      const address = part.trim().toLowerCase();
+      const trimmed = part.trim().toLowerCase();
+      const angled = /<([^<>]+)>/.exec(trimmed);
+      const address = (angled ? angled[1] : trimmed).trim();
       if (address && !out.includes(address)) out.push(address);
     }
   };
@@ -86,6 +94,10 @@ function reportInboxFor(recipients: string[]): DeliverabilityReportKind | undefi
   return undefined;
 }
 
+function isRoleInbox(recipients: string[]): boolean {
+  return recipients.some((recipient) => ROLE_INBOXES.has(recipient));
+}
+
 function toBytes(content: ParsedAttachment['content']): Uint8Array {
   if (typeof content === 'string') return new TextEncoder().encode(content);
   if (content instanceof Uint8Array) return content;
@@ -100,6 +112,7 @@ function looksLikeReport(fileName: string, mimeType: string): boolean {
     mime.includes('xml') ||
     mime.includes('json') ||
     mime.includes('gzip') ||
+    mime.includes('zip') ||
     name.includes('dmarc') ||
     name.includes('tlsrpt') ||
     name.includes('tls-rpt')
@@ -108,8 +121,8 @@ function looksLikeReport(fileName: string, mimeType: string): boolean {
 
 /**
  * Pulls every parseable deliverability report out of a message: report attachments
- * first (gzip-inflated when needed), then the plain-text body as a fallback for
- * providers that inline the XML/JSON instead of attaching it.
+ * first (gzip/zip-inflated when needed, including multi-entry zip archives), then
+ * the plain-text body as a fallback for providers that inline the XML/JSON.
  */
 async function extractReports(parsed: ParsedEmail): Promise<ParsedDeliverabilityReport[]> {
   const candidates: Uint8Array[] = [];
@@ -124,19 +137,21 @@ async function extractReports(parsed: ParsedEmail): Promise<ParsedDeliverability
   const seen = new Set<string>();
 
   for (const candidate of candidates) {
-    let bytes: Uint8Array;
+    let payloads: Uint8Array[];
     try {
-      bytes = await maybeGunzip(candidate);
+      payloads = await extractReportPayloads(candidate);
     } catch {
       continue;
     }
-    const report = parseDeliverabilityReport(new TextDecoder().decode(bytes));
-    if (!report) continue;
+    for (const bytes of payloads) {
+      const report = parseDeliverabilityReport(new TextDecoder().decode(bytes));
+      if (!report) continue;
 
-    const key = `${report.reportType}:${report.reportId ?? `${report.domain}:${report.dateRangeEnd ?? ''}`}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    reports.push(report);
+      const key = `${report.reportType}:${report.reportId ?? `${report.domain}:${report.dateRangeEnd ?? ''}`}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      reports.push(report);
+    }
   }
 
   return reports;
@@ -183,6 +198,22 @@ async function handleReportMessage(
   }
 }
 
+async function handleRoleMessage(
+  env: Env,
+  parsed: ParsedEmail,
+): Promise<void> {
+  const reports = await extractReports(parsed);
+  if (reports.length === 0) return;
+
+  const endpoint = env.AITOWN_DELIVERABILITY_URL || DEFAULT_DELIVERABILITY_URL;
+  for (const report of reports) {
+    const res = await postReport(endpoint, env.AITOWN_ADMIN_TOKEN, report);
+    if (res.ok || res.status === 400) continue;
+    const errText = (await res.text()).slice(0, 200);
+    throw new Error(`Deliverability ingest returned ${res.status}: ${errText}`);
+  }
+}
+
 export default {
   async email(message: ForwardableEmailMessage, env: Env): Promise<void> {
     if (!env.AITOWN_ADMIN_TOKEN) {
@@ -198,6 +229,10 @@ export default {
     const reportKind = reportInboxFor(recipients);
     if (reportKind) {
       await handleReportMessage(message, env, reportKind, parsed);
+      return;
+    }
+    if (isRoleInbox(recipients)) {
+      await handleRoleMessage(env, parsed);
       return;
     }
 
@@ -226,6 +261,7 @@ export default {
         subject,
         body: textBody,
         externalId,
+        senderAuthenticated,
       }),
     });
 

@@ -1,0 +1,13 @@
+[Unit]
+Description=AI Town Inbound @aitown.tv -> Stalwart IMAP Mirror
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/ai-town
+EnvironmentFile=-%h/.config/aitown/stalwart-mirror.env
+ExecStart=/usr/bin/python3 %h/ai-town/scripts/stalwart_imap_mirror.py --once --base-url http://127.0.0.1:8808 --json
+
+[Install]
+WantedBy=default.target

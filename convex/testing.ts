@@ -16,6 +16,7 @@ import { fetchEmbedding } from './util/llm';
 import { chatCompletion } from './util/llm';
 import { startConversationMessage } from './agent/conversation';
 import { GameId } from './aiTown/ids';
+import { requireAdminToken } from './geo/admin';
 
 // Clear all of the tables except for the embeddings cache.
 const excludedTables: Array<TableNames> = ['embeddingsCache'];
@@ -66,7 +67,9 @@ export const stopAllowed = query({
 });
 
 export const stop = mutation({
-  handler: async (ctx) => {
+  args: { token: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token ?? '');
     if (process.env.STOP_NOT_ALLOWED) throw new Error('Stop not allowed');
     const { worldStatus, engine } = await getDefaultWorld(ctx.db);
     if (worldStatus.status === 'inactive' || worldStatus.status === 'stoppedByDeveloper') {
@@ -83,7 +86,9 @@ export const stop = mutation({
 });
 
 export const resume = mutation({
-  handler: async (ctx) => {
+  args: { token: v.optional(v.string()) },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token ?? '');
     const { worldStatus, engine } = await getDefaultWorld(ctx.db);
     if (worldStatus.status === 'running') {
       if (!engine.running) {

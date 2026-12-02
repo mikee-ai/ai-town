@@ -77,7 +77,11 @@ export async function encryptVaultSecret(
   if (plaintext === undefined || plaintext === '') return undefined;
   if (plaintext.startsWith(ENC_PREFIX)) return plaintext;
   const masterKey = resolveMasterKey(masterKeyOverride);
-  if (!masterKey) return plaintext;
+  if (!masterKey) {
+    throw new Error(
+      'VAULT_MASTER_KEY is required to encrypt vault secret; set it via npx convex env set VAULT_MASTER_KEY <64-hex>',
+    );
+  }
 
   const key = await importAesKey(masterKey);
   const iv = globalThis.crypto.getRandomValues(new Uint8Array(12));

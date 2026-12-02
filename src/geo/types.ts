@@ -278,6 +278,9 @@ export type RelationshipEdge = {
 
 export type TownEvent = {
   _id: string;
+  externalId?: string;
+  severity?: string;
+  source?: string;
   hubSlug: string;
   hubName: string;
   title: string;
@@ -286,6 +289,19 @@ export type TownEvent = {
   placeName?: string;
   activeUntil: number;
   createdAt: number;
+};
+
+export type LocalFeedItem = {
+  _id: string;
+  externalId: string;
+  source: string;
+  hubSlug: string;
+  title: string;
+  summary: string;
+  severity: string;
+  url: string;
+  publishedAt: number;
+  expiresAt: number;
 };
 
 export type WatchChannelPayload = {

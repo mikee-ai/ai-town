@@ -73,7 +73,7 @@ export function classifyAdminHttpError(err: unknown): { status: number; error: s
   if (/not found/i.test(cleaned)) {
     return { status: 404, error: cleaned };
   }
-  if (/already (connected|bound|assigned|has a home-sealed)/i.test(cleaned)) {
+  if (/already (connected|bound|assigned|has a home-sealed|approved|rejected)|conflict/i.test(cleaned)) {
     return { status: 409, error: cleaned };
   }
   return { status: 400, error: cleaned || 'Invalid admin request' };
@@ -130,6 +130,7 @@ function withAdminAuth(
     try {
       const url = new URL(request.url);
       const result = await fn(ctx, request, auth.token, url);
+      if (result instanceof Response) return result;
       return jsonAdminResponse(200, result);
     } catch (err) {
       const mapped = classifyAdminHttpError(err);
@@ -399,11 +400,13 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
     handler: withAdminAuth((ctx, _req, token, url) => {
       const loc = parseLocatorFromUrl(url);
       const limitRaw = url.searchParams.get('limit');
+      const parsedLimit =
+        limitRaw !== null && limitRaw.trim() !== '' ? Number(limitRaw) : Number.NaN;
       const secretsParam = url.searchParams.get('secrets') ?? url.searchParams.get('includeSecrets');
       return ctx.runQuery(api.geo.realComms.listCharacterComms, {
         token,
         ...loc,
-        limit: limitRaw ? Number(limitRaw) : undefined,
+        limit: Number.isFinite(parsedLimit) ? Math.floor(parsedLimit) : undefined,
         includeSecrets: secretsParam === '1' || secretsParam === 'true',
       });
     }),
@@ -1061,11 +1064,13 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
     handler: withAdminAuth((ctx, _req, token, url) => {
       const chRaw = url.searchParams.get('ch');
       const decision = url.searchParams.get('decision') ?? undefined;
+      const operatorStatus = url.searchParams.get('operatorStatus')?.trim() || undefined;
       const limitRaw = Number(url.searchParams.get('limit') ?? '30');
       return ctx.runQuery((api.geo as any).groundedPresence.listGroundedDrafts, {
         token,
         channelNumber: chRaw ? Number(chRaw) : undefined,
         decision,
+        operatorStatus,
         limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 30,
       });
     }),
@@ -1087,6 +1092,83 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
         visit: body.visit ?? undefined,
         location: body.location,
         bypassSamplingForTest: Boolean(body.bypassSamplingForTest ?? false),
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/presence/extract',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const rawCh = body.channelNumber ?? body.ch;
+      let channelNumber: number | undefined;
+      if (rawCh !== undefined && rawCh !== null && rawCh !== '') {
+        const n = Number(rawCh);
+        if (!Number.isFinite(n)) {
+          return jsonAdminResponse(400, { ok: false, error: 'Invalid channelNumber' });
+        }
+        channelNumber = Math.floor(n);
+      }
+      let limit: number | undefined;
+      if (body.limit !== undefined && body.limit !== null && body.limit !== '') {
+        const n = Number(body.limit);
+        if (!Number.isFinite(n)) {
+          return jsonAdminResponse(400, { ok: false, error: 'Invalid limit' });
+        }
+        limit = Math.floor(n);
+      }
+      const bypassSamplingForTest =
+        body.bypassSamplingForTest !== undefined ? Boolean(body.bypassSamplingForTest) : undefined;
+      return ctx.runMutation((api.geo as any).groundedPresence.extractGroundedDrafts, {
+        token,
+        channelNumber,
+        limit,
+        bypassSamplingForTest,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/presence/drafts/approve',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const draftId = typeof body.draftId === 'string' ? body.draftId.trim() : '';
+      if (!draftId) {
+        return jsonAdminResponse(400, { ok: false, error: 'draftId is required' });
+      }
+      if (
+        body.editedText !== undefined &&
+        body.editedText !== null &&
+        typeof body.editedText !== 'string'
+      ) {
+        return jsonAdminResponse(400, { ok: false, error: 'editedText must be a string' });
+      }
+      return ctx.runMutation((api.geo as any).groundedPresence.approveGroundedDraft, {
+        token,
+        draftId,
+        editedText: typeof body.editedText === 'string' ? body.editedText : undefined,
+        reviewedBy: typeof body.reviewedBy === 'string' ? body.reviewedBy : undefined,
+        reviewNote: typeof body.reviewNote === 'string' ? body.reviewNote : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/presence/drafts/reject',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const draftId = typeof body.draftId === 'string' ? body.draftId.trim() : '';
+      if (!draftId) {
+        return jsonAdminResponse(400, { ok: false, error: 'draftId is required' });
+      }
+      return ctx.runMutation((api.geo as any).groundedPresence.rejectGroundedDraft, {
+        token,
+        draftId,
+        reviewNote: typeof body.reviewNote === 'string' ? body.reviewNote : undefined,
+        reviewedBy: typeof body.reviewedBy === 'string' ? body.reviewedBy : undefined,
       });
     }),
   });
@@ -1126,7 +1208,7 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
     method: 'POST',
     handler: withAdminAuth(async (ctx, req, token) => {
       const body = await parseJsonBody(req);
-      return ctx.runMutation((api.geo as any).characterComputers.enqueueComputerJob, {
+      const res: any = await ctx.runMutation((api.geo as any).characterComputers.enqueueComputerJob, {
         token,
         channelNumber: Math.floor(Number(body.channelNumber ?? body.ch ?? 0)),
         prompt: String(body.prompt ?? ''),
@@ -1138,6 +1220,10 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
           body.networkEnabled !== undefined ? Boolean(body.networkEnabled) : undefined,
         maxConcurrent: body.maxConcurrent !== undefined ? Number(body.maxConcurrent) : undefined,
       });
+      if (res && res.ok === false) {
+        return jsonAdminResponse(400, res);
+      }
+      return res;
     }),
   });
 
@@ -1161,7 +1247,7 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
     method: 'POST',
     handler: withAdminAuth(async (ctx, req, token) => {
       const body = await parseJsonBody(req);
-      return ctx.runMutation((api.geo as any).characterComputers.completeComputerJob, {
+      const res: any = await ctx.runMutation((api.geo as any).characterComputers.completeComputerJob, {
         token,
         channelNumber: Math.floor(Number(body.channelNumber ?? body.ch ?? 0)),
         jobId: String(body.jobId ?? ''),
@@ -1170,6 +1256,109 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
         artifacts: Array.isArray(body.artifacts) ? body.artifacts.map(String) : undefined,
         error: body.error !== undefined ? String(body.error) : undefined,
         workerId: body.workerId !== undefined ? String(body.workerId) : undefined,
+        memoryWritebacks: Array.isArray(body.memoryWritebacks) ? body.memoryWritebacks : undefined,
+        goalUpdate: typeof body.goalUpdate === 'string' ? body.goalUpdate : undefined,
+      });
+      if (res && res.ok === false) {
+        const status = /invalid computer job transition/i.test(String(res.error ?? '')) ? 409 : 400;
+        return jsonAdminResponse(status, res);
+      }
+      return res;
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/memories',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const chRaw = url.searchParams.get('ch') ?? url.searchParams.get('channelNumber') ?? '0';
+      const limitRaw = Number(url.searchParams.get('limit') ?? '30');
+      return ctx.runQuery((api.geo as any).characterComputers.listCharacterMemories, {
+        token,
+        channelNumber: Math.floor(Number(chRaw)),
+        limit: Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 30,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/cohort/status',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const hubSlug = url.searchParams.get('hub') ?? url.searchParams.get('hubSlug') ?? undefined;
+      const chParam = url.searchParams.get('channels');
+      let channels: number[] | undefined;
+      if (chParam !== null && chParam.trim() !== '') {
+        channels = chParam
+          .split(',')
+          .map((part) => Number(part.trim()))
+          .filter((n) => Number.isFinite(n));
+      }
+      return ctx.runQuery((api.geo as any).cohort.getCohortStatus, {
+        token,
+        hubSlug: hubSlug?.trim() || undefined,
+        channels,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/cohort/onboard',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const dryRun = body.dryRun !== undefined ? Boolean(body.dryRun) : undefined;
+      const actor = typeof body.actor === 'string' ? body.actor : undefined;
+
+      if (body.channels !== undefined) {
+        if (!Array.isArray(body.channels)) {
+          return jsonAdminResponse(400, {
+            ok: false,
+            error: 'channels must be a non-empty array of integers in 1..1620',
+          });
+        }
+        return ctx.runMutation((api.geo as any).cohort.onboardCohort, {
+          token,
+          channels: body.channels,
+          dryRun,
+          actor,
+        });
+      }
+
+      const rawHub = body.hubSlug !== undefined ? body.hubSlug : body.hub;
+      const hasHub = rawHub !== undefined;
+      const hasCount = body.count !== undefined;
+      if (!hasHub && !hasCount) {
+        return jsonAdminResponse(400, {
+          ok: false,
+          error: 'channels must be a non-empty array of integers in 1..1620, or provide hubSlug/count',
+        });
+      }
+      if (hasHub && (typeof rawHub !== 'string' || !rawHub.trim())) {
+        return jsonAdminResponse(400, {
+          ok: false,
+          error: 'hubSlug must be a non-empty string',
+        });
+      }
+      if (
+        hasCount &&
+        (typeof body.count !== 'number' ||
+          !Number.isInteger(body.count) ||
+          body.count < 1 ||
+          body.count > 1620)
+      ) {
+        return jsonAdminResponse(400, {
+          ok: false,
+          error: 'count must be a positive integer in 1..1620',
+        });
+      }
+
+      return ctx.runMutation((api.geo as any).cohort.onboardCohort, {
+        token,
+        hubSlug: hasHub ? rawHub.trim() : undefined,
+        count: hasCount ? body.count : undefined,
+        dryRun,
+        actor,
       });
     }),
   });
@@ -1187,21 +1376,99 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
     }),
   });
 
-  /* ==================== STALWART @aitown.tv OUTBOUND OUTBOX ==================== */
+  /* ==================== STALWART @aitown.tv OUTBOUND OUTBOX & IMAP MIRROR ==================== */
+
+  http.route({
+    path: '/admin-api/comms/stalwart/mirror/pending',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const limitRaw = url.searchParams.get('limit');
+      const parsedLimit =
+        limitRaw !== null && limitRaw.trim() !== '' ? Number(limitRaw) : Number.NaN;
+      return ctx.runQuery((api.geo as any).realComms.listPendingStalwartMirrors, {
+        token,
+        channelNumber: loc.channelNumber,
+        limit: Number.isFinite(parsedLimit) ? Math.floor(parsedLimit) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/stalwart/mirror/ack',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const commId = typeof body.commId === 'string' ? body.commId.trim() : '';
+      if (!commId) {
+        return jsonAdminResponse(400, { ok: false, error: 'commId is required' });
+      }
+      const imapUid =
+        body.imapUid !== undefined && body.imapUid !== null && body.imapUid !== ''
+          ? Number(body.imapUid)
+          : undefined;
+      if (imapUid !== undefined && !Number.isFinite(imapUid)) {
+        return jsonAdminResponse(400, { ok: false, error: 'imapUid must be a finite number' });
+      }
+      return ctx.runMutation((api.geo as any).realComms.ackStalwartMirror, {
+        token,
+        commId,
+        imapUid: imapUid !== undefined ? Math.floor(imapUid) : undefined,
+        mailbox: typeof body.mailbox === 'string' ? body.mailbox : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/stalwart/outbox',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const loc = parseLocatorFromUrl(url);
+      const status = url.searchParams.get('status')?.trim() || undefined;
+      const limitRaw = url.searchParams.get('limit');
+      const parsedLimit =
+        limitRaw !== null && limitRaw.trim() !== '' ? Number(limitRaw) : Number.NaN;
+      return ctx.runQuery((api.geo as any).stalwartOutbox.listStalwartOutbox, {
+        token,
+        channelNumber: loc.channelNumber,
+        status,
+        limit: Number.isFinite(parsedLimit) ? Math.floor(parsedLimit) : undefined,
+      });
+    }),
+  });
 
   http.route({
     path: '/admin-api/comms/stalwart/enqueue',
     method: 'POST',
     handler: withAdminAuth(async (ctx, req, token) => {
       const body = await parseJsonBody(req);
-      return ctx.runMutation((api.geo as any).stalwartOutbox.enqueueStalwartMail, {
+      const chRaw = body.channelNumber ?? body.ch;
+      const chNum =
+        chRaw !== undefined && chRaw !== null && chRaw !== '' ? Number(chRaw) : Number.NaN;
+      if (!Number.isFinite(chNum) || Math.floor(chNum) <= 0) {
+        return jsonAdminResponse(400, { ok: false, error: 'Valid channelNumber is required' });
+      }
+      const rawTo = body.toAddress !== undefined ? body.toAddress : body.to;
+      const toAddress = rawTo !== undefined && rawTo !== null ? String(rawTo) : undefined;
+      const subject =
+        body.subject !== undefined && body.subject !== null ? String(body.subject) : undefined;
+      const res: any = await ctx.runMutation((api.geo as any).stalwartOutbox.enqueueStalwartMail, {
         token,
-        channelNumber: Math.floor(Number(body.channelNumber ?? body.ch ?? 0)),
-        toAddress: String(body.toAddress ?? body.to ?? ''),
-        subject: String(body.subject ?? ''),
+        channelNumber: Math.floor(chNum),
+        toAddress,
+        subject,
         body: String(body.body ?? body.text ?? ''),
         fromAddress: body.fromAddress !== undefined ? String(body.fromAddress) : undefined,
+        replyToCommId:
+          typeof body.replyToCommId === 'string' ? body.replyToCommId : undefined,
+        inReplyTo: typeof body.inReplyTo === 'string' ? body.inReplyTo : undefined,
+        references: typeof body.references === 'string' ? body.references : undefined,
       });
+      if (res && res.ok === false) {
+        const status = /not found/i.test(String(res.error ?? '')) ? 404 : 400;
+        return jsonAdminResponse(status, res);
+      }
+      return res;
     }),
   });
 
@@ -1226,7 +1493,7 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
     handler: withAdminAuth(async (ctx, req, token) => {
       const body = await parseJsonBody(req);
       const chRaw = body.channelNumber ?? body.ch;
-      return ctx.runMutation((api.geo as any).stalwartOutbox.ackStalwartDelivery, {
+      const res: any = await ctx.runMutation((api.geo as any).stalwartOutbox.ackStalwartDelivery, {
         token,
         mailId: String(body.mailId ?? ''),
         status: String(body.status ?? ''),
@@ -1239,6 +1506,11 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
         error: body.error !== undefined ? String(body.error) : undefined,
         workerId: body.workerId !== undefined ? String(body.workerId) : undefined,
       });
+      if (res && res.ok === false) {
+        const status = /not found/i.test(String(res.error ?? '')) ? 404 : 400;
+        return jsonAdminResponse(status, res);
+      }
+      return res;
     }),
   });
 
@@ -1274,6 +1546,89 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
     }),
   });
 
+  /* ==================== NEIGHBOR / HUB-AWARE PEER EMAIL GRAPH ==================== */
+
+  http.route({
+    path: '/admin-api/comms/peers',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const chRaw = url.searchParams.get('ch') ?? url.searchParams.get('channelNumber');
+      if (chRaw === null || chRaw.trim() === '') {
+        throw new Error('Invalid channel number');
+      }
+      const channelNumber = Number(chRaw.trim());
+      if (
+        !Number.isFinite(channelNumber) ||
+        !Number.isInteger(channelNumber) ||
+        channelNumber <= 0
+      ) {
+        throw new Error('Invalid channel number');
+      }
+      const limitRaw = url.searchParams.get('limit');
+      const parsedLimit =
+        limitRaw !== null && limitRaw.trim() !== '' ? Number(limitRaw.trim()) : Number.NaN;
+      const limit = Number.isFinite(parsedLimit) ? parsedLimit : undefined;
+      const crossRaw = (url.searchParams.get('includeCrossHub') ?? '').trim().toLowerCase();
+      const includeCrossHub = crossRaw !== '0' && crossRaw !== 'false';
+      const cooldownRaw = url.searchParams.get('cooldownMs');
+      const parsedCooldown =
+        cooldownRaw !== null && cooldownRaw.trim() !== '' ? Number(cooldownRaw.trim()) : Number.NaN;
+      const cooldownMs = Number.isFinite(parsedCooldown) ? parsedCooldown : undefined;
+      return ctx.runQuery((api.geo as any).peerEmailGraph.getPeerEmailCandidates, {
+        token,
+        channelNumber,
+        limit,
+        includeCrossHub,
+        cooldownMs,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/comms/peers/suggest',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const rawCh = body.channelNumber ?? body.ch;
+      const channelNumber =
+        typeof rawCh === 'number'
+          ? rawCh
+          : typeof rawCh === 'string' && rawCh.trim() !== ''
+            ? Number(rawCh.trim())
+            : Number.NaN;
+      if (
+        !Number.isFinite(channelNumber) ||
+        !Number.isInteger(channelNumber) ||
+        channelNumber <= 0
+      ) {
+        throw new Error('Invalid channel number');
+      }
+      const parsedLimit =
+        typeof body.limit === 'number'
+          ? body.limit
+          : typeof body.limit === 'string' && body.limit.trim() !== ''
+            ? Number(body.limit.trim())
+            : Number.NaN;
+      const limit = Number.isFinite(parsedLimit) ? parsedLimit : undefined;
+      const includeCrossHub =
+        body.includeCrossHub !== undefined ? Boolean(body.includeCrossHub) : true;
+      const parsedCooldown =
+        typeof body.cooldownMs === 'number'
+          ? body.cooldownMs
+          : typeof body.cooldownMs === 'string' && body.cooldownMs.trim() !== ''
+            ? Number(body.cooldownMs.trim())
+            : Number.NaN;
+      const cooldownMs = Number.isFinite(parsedCooldown) ? parsedCooldown : undefined;
+      return ctx.runQuery((api.geo as any).peerEmailGraph.suggestPeerEmails, {
+        token,
+        channelNumber,
+        limit,
+        includeCrossHub,
+        cooldownMs,
+      });
+    }),
+  });
+
   /* ==================== DMARC / TLS-RPT DELIVERABILITY ==================== */
 
   http.route({
@@ -1282,23 +1637,30 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
     handler: withAdminAuth(async (ctx, req, token) => {
       const body = await parseJsonBody(req);
       const num = (value: unknown) => (value === undefined || value === null ? undefined : Number(value));
-      return ctx.runMutation((api.geo as any).deliverability.ingestDeliverabilityReport, {
-        token,
-        reportType: String(body.reportType ?? body.type ?? ''),
-        reportId: body.reportId !== undefined ? String(body.reportId) : undefined,
-        orgName: body.orgName !== undefined ? String(body.orgName) : undefined,
-        domain: body.domain !== undefined ? String(body.domain) : undefined,
-        reporterEmail: body.reporterEmail !== undefined ? String(body.reporterEmail) : undefined,
-        dateRangeBegin: num(body.dateRangeBegin),
-        dateRangeEnd: num(body.dateRangeEnd),
-        totalMessages: num(body.totalMessages),
-        spfPassCount: num(body.spfPassCount),
-        dkimPassCount: num(body.dkimPassCount),
-        dmarcAlignedCount: num(body.dmarcAlignedCount),
-        tlsSuccessCount: num(body.tlsSuccessCount),
-        tlsFailureCount: num(body.tlsFailureCount),
-        receivedAt: num(body.receivedAt),
-      });
+      const res: any = await ctx.runMutation(
+        (api.geo as any).deliverability.ingestDeliverabilityReport,
+        {
+          token,
+          reportType: String(body.reportType ?? body.type ?? ''),
+          reportId: body.reportId !== undefined ? String(body.reportId) : undefined,
+          orgName: body.orgName !== undefined ? String(body.orgName) : undefined,
+          domain: body.domain !== undefined ? String(body.domain) : undefined,
+          reporterEmail: body.reporterEmail !== undefined ? String(body.reporterEmail) : undefined,
+          dateRangeBegin: num(body.dateRangeBegin),
+          dateRangeEnd: num(body.dateRangeEnd),
+          totalMessages: num(body.totalMessages),
+          spfPassCount: num(body.spfPassCount),
+          dkimPassCount: num(body.dkimPassCount),
+          dmarcAlignedCount: num(body.dmarcAlignedCount),
+          tlsSuccessCount: num(body.tlsSuccessCount),
+          tlsFailureCount: num(body.tlsFailureCount),
+          receivedAt: num(body.receivedAt),
+        },
+      );
+      if (res && res.ok === false) {
+        return jsonAdminResponse(400, res);
+      }
+      return res;
     }),
   });
 
@@ -1318,6 +1680,125 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
       return ctx.runQuery((api.geo as any).deliverability.getDeliverabilitySummary, {
         token,
         sinceMs,
+      });
+    }),
+  });
+
+  /* ==================== LLM LATENCY & FALLBACK TELEMETRY ==================== */
+
+  http.route({
+    path: '/admin-api/llm/telemetry',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const loc = parseLocatorFromUrl(new URL(req.url));
+      const num = (value: unknown) =>
+        value === undefined || value === null ? undefined : Number(value);
+      return ctx.runMutation((api.geo as any).llmTelemetry.recordTelemetry, {
+        token,
+        source: String(body.source ?? ''),
+        tier: String(body.tier ?? ''),
+        model: String(body.model ?? ''),
+        latencyMs: Number(body.latencyMs),
+        fallbackUsed: Boolean(body.fallbackUsed),
+        ok: Boolean(body.ok),
+        errorKind: typeof body.errorKind === 'string' ? body.errorKind : undefined,
+        channelNumber:
+          num(body.channelNumber) ??
+          (loc.channelNumber !== undefined ? Number(loc.channelNumber) : undefined),
+        operation: typeof body.operation === 'string' ? body.operation : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/llm/telemetry',
+    method: 'GET',
+    handler: withAdminAuth((ctx, req, token) => {
+      const params = new URL(req.url).searchParams;
+      const sinceMsRaw = params.get('sinceMs');
+      const windowMsRaw = params.get('windowMs');
+      const hoursRaw = params.get('hours');
+      const daysRaw = params.get('days');
+      const limitRaw = params.get('limit');
+      const sourceRaw = params.get('source');
+
+      let sinceMs: number | undefined;
+      let windowMs: number | undefined;
+      if (sinceMsRaw !== null && Number.isFinite(Number(sinceMsRaw))) {
+        sinceMs = Number(sinceMsRaw);
+      } else if (windowMsRaw !== null && Number.isFinite(Number(windowMsRaw))) {
+        windowMs = Number(windowMsRaw);
+      } else if (hoursRaw !== null && Number.isFinite(Number(hoursRaw))) {
+        windowMs = Math.max(0, Number(hoursRaw)) * 3_600_000;
+      } else if (daysRaw !== null && Number.isFinite(Number(daysRaw))) {
+        windowMs = Math.max(0, Number(daysRaw)) * 86_400_000;
+      }
+
+      const limit =
+        limitRaw !== null && Number.isFinite(Number(limitRaw)) ? Number(limitRaw) : undefined;
+      const source = sourceRaw ? sourceRaw.trim() : undefined;
+
+      return ctx.runQuery((api.geo as any).llmTelemetry.getSummary, {
+        token,
+        sinceMs,
+        windowMs,
+        source,
+        limit,
+      });
+    }),
+  });
+
+  /* ==================== CAROLINAS LOCAL FEEDS ==================== */
+
+  http.route({
+    path: '/admin-api/feeds',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const hubSlug =
+        (url.searchParams.get('hub') ?? url.searchParams.get('hubSlug') ?? '').trim() || undefined;
+      const source = (url.searchParams.get('source') ?? '').trim() || undefined;
+      const incRaw = (url.searchParams.get('includeExpired') ?? '').trim().toLowerCase();
+      const includeExpired = incRaw === '1' || incRaw === 'true' ? true : undefined;
+      const limitRaw = url.searchParams.get('limit');
+      const parsedLimit =
+        limitRaw !== null && limitRaw.trim() !== '' ? Number(limitRaw) : Number.NaN;
+      const limit = Number.isFinite(parsedLimit) ? Math.floor(parsedLimit) : undefined;
+      return ctx.runQuery((api.geo as any).localFeeds.listAdminFeeds, {
+        token,
+        hubSlug,
+        source,
+        includeExpired,
+        limit,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/feeds/sync',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const sources = Array.isArray(body.sources) ? body.sources.map(String) : undefined;
+      let upstreamUrls: Record<string, string> | undefined;
+      if (body.upstreamUrls !== undefined && body.upstreamUrls !== null) {
+        if (typeof body.upstreamUrls !== 'object' || Array.isArray(body.upstreamUrls)) {
+          return jsonAdminResponse(400, {
+            ok: false,
+            error: 'upstreamUrls must be an object mapping source names to URLs',
+          });
+        }
+        upstreamUrls = {};
+        for (const [k, v] of Object.entries(body.upstreamUrls as Record<string, unknown>)) {
+          if (typeof v === 'string') {
+            upstreamUrls[k] = v;
+          }
+        }
+      }
+      return ctx.runAction((api.geo as any).localFeeds.syncAdminFeeds, {
+        token,
+        sources,
+        upstreamUrls,
       });
     }),
   });
