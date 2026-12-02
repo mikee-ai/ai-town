@@ -106,6 +106,24 @@ ENV_FILE_PREFIX = "aitown-env-"
 TOKEN_ENV_KEYS = ("AITOWN_ADMIN_TOKEN", "ADMIN_TOKEN")
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 VALID_PROXY_SCHEMES = ("http", "https", "socks4", "socks4a", "socks5", "socks5h")
+ALLOWED_RESIDENTIAL_IP_CLASSES = frozenset({"residential_home", "mobile_carrier"})
+CAROLINAS_HUB_AREAS: dict[str, dict[str, Any]] = {
+    "asheville": {"city": "Asheville", "state": "NC", "lat": 35.5951, "lng": -82.5515},
+    "ballantyne": {"city": "Charlotte", "state": "NC", "lat": 35.0527, "lng": -80.8481},
+    "beaufort": {"city": "Beaufort", "state": "SC", "lat": 32.4316, "lng": -80.6698},
+    "bluffton": {"city": "Bluffton", "state": "SC", "lat": 32.2371, "lng": -80.8604},
+    "charleston": {"city": "Charleston", "state": "SC", "lat": 32.7765, "lng": -79.9311},
+    "dilworth": {"city": "Charlotte", "state": "NC", "lat": 35.2032, "lng": -80.8517},
+    "columbia": {"city": "Columbia", "state": "SC", "lat": 34.0007, "lng": -81.0348},
+    "fort-mill": {"city": "Fort Mill", "state": "SC", "lat": 35.0074, "lng": -80.9451},
+    "greenville": {"city": "Greenville", "state": "SC", "lat": 34.8526, "lng": -82.3940},
+    "lake-norman": {"city": "Cornelius", "state": "NC", "lat": 35.4868, "lng": -80.8601},
+    "monroe": {"city": "Monroe", "state": "NC", "lat": 34.9854, "lng": -80.5495},
+    "mount-pleasant": {"city": "Mount Pleasant", "state": "SC", "lat": 32.8323, "lng": -79.8284},
+    "spartanburg": {"city": "Spartanburg", "state": "SC", "lat": 34.9496, "lng": -81.9320},
+    "summerville": {"city": "Summerville", "state": "SC", "lat": 33.0185, "lng": -80.1756},
+    "weddington": {"city": "Weddington", "state": "NC", "lat": 35.0190, "lng": -80.7420},
+}
 FORBIDDEN_IDENTITY_SECRET_KEYS = frozenset({
     "password",
     "apppassword",
@@ -504,13 +522,37 @@ def compute_llm_timeout_sec(
     return max(5, container_timeout - 15)
 
 
+def _expand_proxy_template(raw_url: str, *, ch_num: int, hub_slug: str | None) -> str:
+    """Substitute per-character sticky-session placeholders in a hub residential proxy template."""
+    slug = f"ch{ch_num:04d}"
+    clean_hub = (hub_slug or "").strip().lower()
+    area = CAROLINAS_HUB_AREAS.get(clean_hub) or {}
+    city_slug = re.sub(r"[^a-z0-9]+", "-", str(area.get("city") or "").lower()).strip("-")
+    state_lower = str(area.get("state") or "").lower()
+    replacements = {
+        "{slug}": slug,
+        "{channel}": str(ch_num),
+        "{session}": f"aitown_{slug}",
+        "{hub}": clean_hub,
+        "{city}": city_slug,
+        "{state}": state_lower,
+    }
+    url = str(raw_url or "").strip()
+    for token, value in replacements.items():
+        if token in url:
+            url = url.replace(token, value)
+    return url
+
+
 def resolve_character_proxy(
     channel_number: int,
     environ: Mapping[str, str] | None = None,
     *,
     egress_hint: Mapping[str, Any] | None = None,
+    hub_slug: str | None = None,
+    require_area_match: bool = False,
 ) -> str | None:
-    """Resolve per-character proxy URL from `0600` `AITOWN_PROXY_MAP_FILE`."""
+    """Resolve area-matched residential proxy URL from `0600` `AITOWN_PROXY_MAP_FILE`."""
     ch_num = validate_channel_number(int(channel_number))
     env = os.environ if environ is None else environ
     raw_path = str(env.get("AITOWN_PROXY_MAP_FILE") or "").strip()
@@ -531,22 +573,52 @@ def resolve_character_proxy(
     if not isinstance(data, Mapping):
         raise OrchestratorError(f"proxy map file {path} must contain a JSON object")
 
+    effective_hub = (
+        str(hub_slug or "").strip().lower()
+        or (str(egress_hint.get("hubSlug") or "").strip().lower() if isinstance(egress_hint, Mapping) else "")
+    )
+    area = CAROLINAS_HUB_AREAS.get(effective_hub)
+
     lookup_keys: list[str] = [str(ch_num), f"ch{ch_num:04d}"]
     if isinstance(egress_hint, Mapping):
         proxy_ref = str(egress_hint.get("proxyRef") or "").strip()
         if proxy_ref:
             lookup_keys.append(proxy_ref)
-    lookup_keys.append("default")
+    if effective_hub:
+        lookup_keys.append(f"hub:{effective_hub}")
+    if area:
+        city_slug = re.sub(r"[^a-z0-9]+", "-", str(area["city"]).lower()).strip("-")
+        lookup_keys.append(f"city:{city_slug}-{str(area['state']).lower()}")
+    if not require_area_match:
+        lookup_keys.append("default")
 
     entry: Any = None
+    matched_key: str | None = None
     for key in lookup_keys:
         if key in data and data[key] is not None:
             entry = data[key]
+            matched_key = key
             break
     if entry is None:
         return None
 
     if isinstance(entry, Mapping):
+        ip_class = str(entry.get("ipClass") or "").strip().lower()
+        if ip_class and ip_class not in ALLOWED_RESIDENTIAL_IP_CLASSES:
+            raise OrchestratorError(
+                f"proxy entry {matched_key} for ch{ch_num:04d} has non-residential ipClass '{ip_class}'"
+            )
+        if area:
+            entry_state = str(entry.get("state") or "").strip().upper()
+            if entry_state and entry_state != area["state"]:
+                raise OrchestratorError(
+                    f"proxy entry {matched_key} state '{entry_state}' does not match ch{ch_num:04d} hub '{effective_hub}' ({area['state']})"
+                )
+            entry_hub = str(entry.get("hubSlug") or "").strip().lower()
+            if entry_hub and entry_hub != effective_hub:
+                raise OrchestratorError(
+                    f"proxy entry {matched_key} hubSlug '{entry_hub}' does not match ch{ch_num:04d} hub '{effective_hub}'"
+                )
         raw_url = (
             entry.get("url")
             or entry.get("proxyUrl")
@@ -555,7 +627,7 @@ def resolve_character_proxy(
         )
     else:
         raw_url = entry
-    proxy_url = str(raw_url or "").strip()
+    proxy_url = _expand_proxy_template(str(raw_url or ""), ch_num=ch_num, hub_slug=effective_hub)
     if not proxy_url:
         return None
     if "\n" in proxy_url or "\r" in proxy_url:
@@ -574,6 +646,8 @@ def collect_container_env(
     timeout_sec: int | None = None,
     require_llm: bool = False,
     channel_number: int | None = None,
+    hub_slug: str | None = None,
+    require_area_proxy: bool = False,
 ) -> dict[str, str]:
     """The per-character proxy/LLM variables that go into the container env file.
 
@@ -589,7 +663,11 @@ def collect_container_env(
 
     if channel_number is not None:
         resolved_proxy = resolve_character_proxy(
-            channel_number, env, egress_hint=egress_hint
+            channel_number,
+            env,
+            egress_hint=egress_hint,
+            hub_slug=hub_slug,
+            require_area_match=require_area_proxy,
         )
         if resolved_proxy:
             for key in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
@@ -1309,12 +1387,22 @@ def run_single_job(
     container_name: str | None = None,
     require_llm: bool = False,
     add_host_gateway: bool = False,
+    hub_slug: str | None = None,
+    require_area_proxy: bool = False,
 ) -> dict[str, Any]:
     """Provision + run one character job locally (no Convex round trip)."""
     clean_prompt = validate_prompt(prompt)
     paths = workspace_paths(channel_number, base_dir)
     env = os.environ if environ is None else environ
     effective_require_llm = bool(require_llm or is_truthy(env.get("AITOWN_REQUIRE_LLM")))
+    effective_require_area_proxy = bool(
+        require_area_proxy or is_truthy(env.get("AITOWN_REQUIRE_AREA_PROXY"))
+    )
+    effective_hub = (
+        str(hub_slug or "").strip().lower()
+        or (str(identity_seed.get("hubSlug") or "").strip().lower() if isinstance(identity_seed, Mapping) else "")
+        or (str(egress_hint.get("hubSlug") or "").strip().lower() if isinstance(egress_hint, Mapping) else "")
+    )
     container_env = collect_container_env(
         env,
         character_email=character_email,
@@ -1322,6 +1410,8 @@ def run_single_job(
         timeout_sec=timeout_sec,
         require_llm=effective_require_llm,
         channel_number=paths["channel_number"],
+        hub_slug=effective_hub or None,
+        require_area_proxy=effective_require_area_proxy,
     )
     llm_urls_text = (
         f"{container_env.get('AITOWN_LLM_BASE_URL', '')} "
@@ -1379,6 +1469,28 @@ def run_single_job(
             "env_file_keys": sorted(container_env),
             "base_dir": str(paths["base_dir"]),
         }
+
+    if network_enabled and effective_require_area_proxy:
+        has_proxy = any(container_env.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"))
+        if not has_proxy:
+            hub_label = effective_hub or "unknown-hub"
+            err_msg = (
+                f"missing area-matched residential proxy for {paths['slug']} ({hub_label}); "
+                "refusing to launch networked container on host IP"
+            )
+            return {
+                "ok": False,
+                "dry_run": False,
+                "channel_number": paths["channel_number"],
+                "slug": paths["slug"],
+                "container_name": resolved_name,
+                "command": redact_secrets(shlex.join(command), all_secrets),
+                "env_file_keys": sorted(container_env),
+                "exit_code": 1,
+                "output": "",
+                "error": err_msg,
+                "task_meta": None,
+            }
 
     if mode == "task" and effective_require_llm and not container_env.get("AITOWN_LLM_BASE_URL"):
         err_msg = "AITOWN_LLM_BASE_URL is required when --require-llm is set"
@@ -1710,6 +1822,14 @@ def claim_and_run_once(
 
     mode = str(job.get("mode") or "task")
     identity_seed = job.get("identitySeed") if isinstance(job.get("identitySeed"), Mapping) else None
+    job_network_enabled = bool(job.get("networkEnabled", True))
+    job_hub = (
+        str(identity_seed.get("hubSlug") or "").strip() if isinstance(identity_seed, Mapping) else ""
+    ) or (
+        str((job.get("egressHint") or {}).get("hubSlug") or "").strip()
+        if isinstance(job.get("egressHint"), Mapping)
+        else ""
+    )
     result = run_single_job(
         channel_number=int(job["channelNumber"]),
         prompt=str(job.get("prompt") or ""),
@@ -1717,9 +1837,11 @@ def claim_and_run_once(
         base_dir=base_dir,
         memory_mb=int(job.get("memoryMb") or DEFAULT_MEMORY_MB),
         timeout_sec=int(job.get("timeoutSec") or DEFAULT_TIMEOUT_SEC),
+        network_enabled=job_network_enabled,
         character_email=job.get("characterEmail"),
         egress_hint=job.get("egressHint"),
         identity_seed=identity_seed,
+        hub_slug=job_hub or None,
         environ=environ,
         runner=runner,
         secrets=secrets,

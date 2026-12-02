@@ -1520,6 +1520,100 @@ class ProxyResolverF5Tests(unittest.TestCase):
         self.assertNotIn("pw123", res["error"])
         self.assertNotIn("pw123", res["command"])
 
+    def test_hub_area_residential_proxy_template_expands_sticky_session(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pm = Path(tmp) / "residential-proxies.json"
+            pm.write_text(
+                json.dumps(
+                    {
+                        "hub:ballantyne": {
+                            "ipClass": "residential_home",
+                            "hubSlug": "ballantyne",
+                            "state": "NC",
+                            "url": "socks5h://u-{state}-{city}-{session}:pw99@res.example:1080",
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(pm, 0o600)
+            url = co.resolve_character_proxy(
+                110,
+                {"AITOWN_PROXY_MAP_FILE": str(pm)},
+                hub_slug="ballantyne",
+                require_area_match=True,
+            )
+        self.assertEqual(url, "socks5h://u-nc-charlotte-aitown_ch0110:pw99@res.example:1080")
+
+    def test_hub_area_proxy_rejects_datacenter_ipclass_and_cross_state_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pm = Path(tmp) / "residential-proxies.json"
+            pm.write_text(
+                json.dumps(
+                    {
+                        "hub:ballantyne": {
+                            "ipClass": "datacenter",
+                            "state": "NC",
+                            "url": "http://u:p@dc.example:8080",
+                        },
+                        "ch0110": {
+                            "ipClass": "residential_home",
+                            "state": "SC",
+                            "url": "http://u:p@sc.example:8080",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            os.chmod(pm, 0o600)
+            with self.assertRaises(co.OrchestratorError) as dc_err:
+                co.resolve_character_proxy(
+                    111,
+                    {"AITOWN_PROXY_MAP_FILE": str(pm)},
+                    hub_slug="ballantyne",
+                    require_area_match=True,
+                )
+            self.assertIn("non-residential", str(dc_err.exception))
+            with self.assertRaises(co.OrchestratorError) as st_err:
+                co.resolve_character_proxy(
+                    110,
+                    {"AITOWN_PROXY_MAP_FILE": str(pm)},
+                    hub_slug="ballantyne",
+                    require_area_match=True,
+                )
+            self.assertIn("state 'SC' does not match", str(st_err.exception))
+
+    def test_require_area_proxy_fails_closed_for_networked_jobs_but_allows_offline_jobs(self):
+        runner = Recorder(returncode=0, stdout="OFFLINE_OK")
+        with tempfile.TemporaryDirectory() as tmp:
+            blocked = co.run_single_job(
+                channel_number=110,
+                prompt="echo hi",
+                mode="shell",
+                base_dir=Path(tmp) / "ws",
+                network_enabled=True,
+                hub_slug="ballantyne",
+                environ={"AITOWN_REQUIRE_AREA_PROXY": "1"},
+                runner=runner,
+            )
+            self.assertFalse(blocked["ok"])
+            self.assertIn("missing area-matched residential proxy", blocked["error"])
+            self.assertEqual(len(runner.calls), 0)
+
+            offline = co.run_single_job(
+                channel_number=110,
+                prompt="echo hi",
+                mode="shell",
+                base_dir=Path(tmp) / "ws",
+                network_enabled=False,
+                hub_slug="ballantyne",
+                environ={"AITOWN_REQUIRE_AREA_PROXY": "1"},
+                runner=runner,
+            )
+            self.assertTrue(offline["ok"])
+            self.assertEqual(len(runner.calls), 1)
+            self.assertIn("--network=none", runner.calls[0])
+
 
 if __name__ == "__main__":
     unittest.main()
