@@ -1065,7 +1065,7 @@ export const geoTables = {
   })
     .index('draftKey', ['draftKey'])
     .index('statusTime', ['operatorStatus', 'createdAt'])
-    .index('statusMail', ['operatorStatus', 'hasMail'])
+    .index('statusMail', ['operatorStatus', 'hasMail', 'createdAt'])
     .index('character', ['channelNumber', 'createdAt'])
     .index('thread', ['threadExternalId', 'createdAt'])
     .index('outlet', ['outletSlug', 'createdAt'])

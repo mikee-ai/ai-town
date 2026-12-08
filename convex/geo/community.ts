@@ -30,6 +30,7 @@ import {
   deriveThreadTopics,
   isThreadFresh,
   isThreadTopicEligible,
+  looksLikePromptInjection,
   MAX_PENDING_DRAFTS,
   outletCoversHub,
   parseCommunityDraftResponse,
@@ -279,12 +280,20 @@ export const communityHandlers = {
       .order('desc')
       .take(400);
     const hub = args.hubSlug?.trim().toLowerCase();
+    const outlets = await db.query('communityOutlets').collect();
+    const outletBySlug = new Map(
+      outlets.map((o) => [String(o.slug), outletLike(o)] as const),
+    );
     return rows
       .filter((t) => t.status === 'open' && isThreadFresh(threadLike(t), nowMs))
       .filter((t) => {
         if (!hub) return true;
         const coverage = Array.isArray(t.coverageHubs) ? t.coverageHubs : [];
-        return coverage.includes('*') || coverage.includes(hub) || t.hubSlug === hub;
+        if (coverage.includes('*') || coverage.includes(hub) || t.hubSlug === hub) return true;
+        // A routed story can sit in another town but still be a valid local prompt for the
+        // comment outlet's coverage area (e.g. Lake Norman story -> Charlotte Observer).
+        const outlet = outletBySlug.get(String(t.outletSlug));
+        return outlet ? outletCoversHub(outlet, hub) : false;
       })
       .sort((a, b) => Number(b.publishedAt ?? 0) - Number(a.publishedAt ?? 0))
       .slice(0, limit);
@@ -318,6 +327,9 @@ export const communityHandlers = {
       throw new Error('Thread title is not eligible (too short or an excluded topic)');
     }
     const summary = (args.summary ?? '').trim().slice(0, 600);
+    if (looksLikePromptInjection(`${title} ${summary}`)) {
+      throw new Error('Thread contains instruction-like or payment-solicitation text');
+    }
     const sensitive = sensitiveTopicLabel(title, summary);
     if (sensitive) throw new Error(`Thread is blocked as sensitive: ${sensitive}`);
 
@@ -425,10 +437,21 @@ export const communityHandlers = {
     const hub = args.hubSlug?.trim().toLowerCase();
     const inHub = (coverage: string[], hubSlug: string) =>
       !hub || coverage.includes('*') || coverage.includes(hub) || hubSlug === hub;
-    const visibleThreads = threads.filter(
-      (t) => isThreadFresh(threadLike(t), nowMs) && inHub(t.coverageHubs ?? [], t.hubSlug ?? ''),
+    const outletBySlug = new Map(
+      outlets.map((o) => [String(o.slug), outletLike(o)] as const),
     );
-    const visibleOutlets = outlets.filter((o) => inHub(o.coverageHubs ?? [], o.hubSlug ?? ''));
+    const threadMatchesHub = (t: any) => {
+      if (!hub) return true;
+      if (inHub(t.coverageHubs ?? [], t.hubSlug ?? '')) return true;
+      const outlet = outletBySlug.get(String(t.outletSlug));
+      return outlet ? outletCoversHub(outlet, hub) : false;
+    };
+    const visibleThreads = threads.filter(
+      (t) => isThreadFresh(threadLike(t), nowMs) && threadMatchesHub(t),
+    );
+    const visibleOutlets = outlets.filter((o) =>
+      hub ? outletCoversHub(outletLike(o), hub) : true,
+    );
     const visibleDrafts = drafts.filter((d) => !hub || d.hubSlug === hub || d.hubSlug === 'network');
 
     const count = (pred: (d: any) => boolean) => visibleDrafts.filter(pred).length;
@@ -516,7 +539,7 @@ export const communityHandlers = {
       .take(80);
     const recentFleetTexts = recentRows
       .filter((d) => String(d._id) !== String(draft._id) && d.operatorStatus !== 'rejected')
-      .map((d) => String(d.draftText ?? ''))
+      .map((d) => String(d.editedText ?? d.draftText ?? ''))
       .slice(0, 25);
 
     // Caps must be read through each subject index: a global newest-80 window can miss
@@ -935,8 +958,8 @@ export const setCommunityOutletEnabled = mutation({
 export const ensureCommunityOutletsSeeded = internalMutation({
   args: {},
   handler: async (ctx) => {
-    const existing: any[] = await ctx.db.query('communityOutlets').take(1);
-    if (existing.length > 0) return { ok: true as const, skipped: true };
+    // Idempotent re-seed every sweep: applies new routes/word limits while preserving the
+    // operator's enabled toggle. (A one-time seed would strand a deployed registry.)
     return communityHandlers.seedOutlets(ctx.db, {});
   },
 });
@@ -962,7 +985,7 @@ export const getRecentDraftTextsInternal = internalQuery({
       .take(clamp(args.limit ?? 25, 1, 50));
     return rows
       .filter((d) => d.operatorStatus !== 'rejected')
-      .map((d) => String(d.draftText ?? ''));
+      .map((d) => String(d.editedText ?? d.draftText ?? ''));
   },
 });
 
@@ -1040,11 +1063,24 @@ export const getDraftCandidatesInternal = internalQuery({
     }
 
     // Keep the query inside Convex's 1s budget: newest stories only, capped per hub.
+    // Include stories whose comment outlet covers a selected hub even when the story sits
+    // in a neighboring town (e.g. a Charleston story for a Mount Pleasant resident).
     const selectedHubSet = new Set(selectedHubs);
+    const selectedOutletSlugs = new Set(
+      outlets
+        .filter((o) => selectedHubs.some((h) => outletCoversHub(o, h)))
+        .map((o) => o.slug),
+    );
     const perHub = new Map<string, number>();
     const shortlisted: CommunityThreadLike[] = [];
     for (const thread of threads) {
-      if (thread.hubSlug !== 'network' && !selectedHubSet.has(thread.hubSlug)) continue;
+      if (
+        thread.hubSlug !== 'network' &&
+        !selectedHubSet.has(thread.hubSlug) &&
+        !selectedOutletSlugs.has(thread.outletSlug)
+      ) {
+        continue;
+      }
       const count = perHub.get(thread.hubSlug) ?? 0;
       if (count >= MAX_THREADS_PER_HUB) continue;
       perHub.set(thread.hubSlug, count + 1);
@@ -1176,6 +1212,7 @@ export const pruneCommunity = internalMutation({
       const liveDrafts = await ctx.db
         .query('communityDrafts')
         .withIndex('thread', (q) => q.eq('threadExternalId', String(row.externalId)))
+        .order('desc')
         .take(5);
       if (liveDrafts.some((d) => d.operatorStatus !== 'rejected')) continue;
       await ctx.db.delete(row._id);
@@ -1274,13 +1311,14 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
   const list = [...threads.values()];
   let inserted = 0;
   let updated = 0;
-  if (list.length > 0) {
+  // Chunk the writes so each mutation stays well inside Convex's 1s user-code budget.
+  for (let i = 0; i < list.length; i += 40) {
     const saved = await ctx.runMutation((internal.geo as any).community.saveThreadBatch, {
-      threads: list,
+      threads: list.slice(i, i + 40),
       nowMs,
     });
-    inserted = Number(saved?.inserted ?? 0);
-    updated = Number(saved?.updated ?? 0);
+    inserted += Number(saved?.inserted ?? 0);
+    updated += Number(saved?.updated ?? 0);
   }
 
   return {

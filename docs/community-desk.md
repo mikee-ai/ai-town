@@ -100,6 +100,9 @@ City Paper, Greenville Journal, WCBD) instead of the retired WUNC/WFAE endpoints
   outlet word limit.
 - No URLs, `aitown.tv`, phone numbers, street addresses, hashtags, emoji, marketing slang,
   partisan endorsement, or AI self-reference in the body.
+- Feed titles/summaries are wrapped as untrusted data in the drafting prompt; stories and
+  drafts containing “ignore previous instructions” or payment-solicitation language are
+  rejected before they reach the queue.
 - Blocked stories: elections/candidates, abortion, immigration enforcement, violent crime
   victims, death/injury/displacement, suicide, medical advice, named legal cases.
 - Jaccard < 0.34 against the last 25 fleet drafts.
@@ -143,6 +146,16 @@ Other routes: `GET /outlets`, `GET /threads`, `GET /drafts`, `POST /seed`, `POST
 `community desk sweep` runs every 45 minutes (`convex/crons.ts`): seed if empty → sync real
 feeds → prune stale stories → reconcile approved mail → draft ≤3 comments (unless the pending
 queue is full). It never sends mail and never posts.
+
+## Known limitations
+
+- Four outlets accept email; the five web forms and three forums are copy-ready because they
+  require a human account or violate automation terms. The operator posts those by hand.
+- Post and Courier and The State ask for a postal address and phone for verification. The
+  resident only has a real `@aitown.tv` mailbox and a fictional town address, so do not invent
+  either; add only details the operator can legitimately verify, or skip that outlet.
+- Beaufort/Bluffton and Fort Mill have no live feed route yet; use **Add Thread** with a real
+  public URL for those towns.
 
 ## Deliberately not automated
 
