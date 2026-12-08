@@ -3,6 +3,7 @@ import {
   canApproveDraft,
   canMarkPosted,
   communityAge,
+  communityClipboardText,
   communityModeClass,
   communityModeLabel,
   communityStatusClass,
@@ -320,12 +321,7 @@ export default function CommunityPanel({ token }: { token: string }) {
     const id = String(draft._id ?? '');
     const live = draftEdits[id] ?? draft.editedText ?? draft.draftText;
     const signature = draft.disclosureText ?? '';
-    const text =
-      draft.operatorStatus === 'pending'
-        ? signature && !live.includes(signature)
-          ? `${live}\n\n${signature}`
-          : live
-        : draft.copyText || live;
+    const text = communityClipboardText(draft, live, signature);
     try {
       await navigator.clipboard.writeText(text);
       setCopied(String(draft._id ?? ''));

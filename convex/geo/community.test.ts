@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
-import { communityHandlers } from './community';
+import { communityHandlers, runCommunitySync } from './community';
 import {
   COMMUNITY_OUTLETS,
   communityOutletSeed,
@@ -31,7 +31,11 @@ import {
   type CommunityThreadLike,
 } from './communityLogic';
 import { deriveVoiceProfile } from './groundedPresenceLogic';
-import { canApproveDraft, summarizeSweep } from '../../src/geo/communityHelpers';
+import {
+  canApproveDraft,
+  communityClipboardText,
+  summarizeSweep,
+} from '../../src/geo/communityHelpers';
 
 type Doc = Record<string, any> & { _id: string };
 
@@ -455,7 +459,8 @@ describe('Community Desk forum venues + watchlists', () => {
     const facebook = communityForumVenue('beaufort', outlet('facebook-beaufort'));
     expect(facebook.venueName).toContain('Facebook');
     expect(facebook.venueUrl).toBe('https://www.facebook.com/BeaufortSC/');
-    expect(facebook.watchlistUrl).toBe('https://www.facebook.com/BeaufortSC/');
+    expect(facebook.watchlistUrl).toContain('city-data.com/forum/search.php');
+    expect(facebook.watchlistUrl).toContain('Beaufort+SC');
     expect(facebook.venueNote).toContain('personal Facebook account');
   });
 
@@ -537,6 +542,9 @@ describe('Community Desk forum venues + watchlists', () => {
     expect(newThread?.hubSlug).toBe('weddington');
     expect(newThread?.coverageHubs).toEqual(['weddington']);
     expect(newThread?.externalId).toContain('new-thread:weddington:');
+    expect(newThread?.sourceUrl).toBe(
+      'https://www.charlotteobserver.com/news/transit-plan-independence',
+    );
     expect(newThread?.sourceName).toBe('The Charlotte Ledger');
   });
 
@@ -573,6 +581,53 @@ describe('Community Desk forum venues + watchlists', () => {
     expect(prompts).toHaveLength(0);
   });
 
+  test('one story covering five metro hubs yields one prompt for the forum', () => {
+    const prompts = planNewThreadPrompts({
+      hubs: [
+        { slug: 'ballantyne' },
+        { slug: 'dilworth' },
+        { slug: 'lake-norman' },
+        { slug: 'monroe' },
+        { slug: 'weddington' },
+      ],
+      outlets: COMMUNITY_OUTLETS,
+      forumThreads: [],
+      feedStories: [thread()],
+      nowMs: NOW,
+    });
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0].outletSlug).toBe('city-data-charlotte');
+  });
+
+  test('new-thread source name prefers the discovery publisher', () => {
+    const prompt = buildNewThreadFromStory({
+      outlet: outlet('city-data-charlotte'),
+      hubSlug: 'fort-mill',
+      story: thread({
+        outletName: 'The Herald',
+        sourceName: 'Google News Fort Mill',
+        sourceUrl: 'https://example.com/fort-mill-story',
+      }),
+    });
+    expect(prompt?.sourceName).toBe('Google News Fort Mill');
+    expect(prompt?.sourceUrl).toBe('https://example.com/fort-mill-story');
+  });
+
+  test('pending new-thread copy leads with the proposed title', () => {
+    const text = communityClipboardText(
+      {
+        operatorStatus: 'pending',
+        threadKind: 'new_thread',
+        threadTitle: 'Charlotte transit plan would add bus lanes',
+      },
+      'I live in Weddington and drive Providence Road most mornings.',
+      '— Maya Whitfield, Weddington (AI Town TV resident)',
+    );
+    expect(text).toContain('Title: Charlotte transit plan would add bus lanes\n\n');
+    expect(text).toContain('I live in Weddington');
+    expect(text).toContain('— Maya Whitfield');
+  });
+
   test('summary-only unsafe topics are blocked before a thread is built', () => {
     const built = buildThreadFromFeedItem({
       outlet: outlet('charlotte-observer'),
@@ -581,6 +636,20 @@ describe('Community Desk forum venues + watchlists', () => {
         title: 'Longtime neighbor remembered by friends',
         summary: 'Obituary: body found and coroner investigation',
         url: 'https://example.com/neighbor',
+        publishedAt: NOW,
+      },
+    });
+    expect(built).toBeNull();
+  });
+
+  test('forum-sourced items also screen the combined title and summary', () => {
+    const built = buildThreadFromFeedItem({
+      outlet: outlet('city-data-charlotte'),
+      item: {
+        externalId: 'https://www.city-data.com/forum/charlotte/999-neighbor.html',
+        title: 'Longtime neighbor remembered by friends',
+        summary: 'Obituary: body found and coroner investigation',
+        url: 'https://www.city-data.com/forum/charlotte/999-neighbor.html',
         publishedAt: NOW,
       },
     });
@@ -1703,5 +1772,159 @@ describe('Community Desk Convex handlers', () => {
       limit: 10,
     });
     expect(pending).toHaveLength(1);
+  });
+});
+
+
+describe('Community Desk sync fallback wiring', () => {
+  const rss = (title: string, url: string, publishedAt: number) =>
+    `<?xml version="1.0"?><rss version="2.0"><channel><title>Test</title><item>` +
+    `<title>${title}</title><link>${url}</link>` +
+    `<description>A local plan for the school corridor and bus lanes.</description>` +
+    `<pubDate>${new Date(publishedAt).toUTCString()}</pubDate>` +
+    `</item></channel></rss>`;
+
+  function syncContext(saved: CommunityThreadLike[], stored: CommunityThreadLike[] = []) {
+    return {
+      runQuery: async (_fn: unknown, args: any) => {
+        if (args && args.nowMs !== undefined) return stored;
+        return COMMUNITY_OUTLETS.map((o, i) => ({ ...o, _id: `outlet-${i}` }));
+      },
+      runMutation: async (_fn: unknown, args: any) => {
+        saved.push(...(args.threads ?? []));
+        return { inserted: args.threads?.length ?? 0, updated: 0 };
+      },
+    };
+  }
+
+  test('sync calls the shared planner and stores a source-linked prompt', async () => {
+    const saved: CommunityThreadLike[] = [];
+    const ctx = syncContext(saved);
+    const originalFetch = globalThis.fetch;
+    const storyUrl = 'https://example.com/weddington-transit';
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('city-data.com/forum/') && !url.includes('newthread')) {
+        return new Response('<html></html>', { status: 200 });
+      }
+      return new Response(rss('Weddington transit plan adds bus lanes', storyUrl, NOW), {
+        status: 200,
+        headers: { 'content-type': 'application/rss+xml' },
+      });
+    }) as typeof fetch;
+    try {
+      const result = await runCommunitySync(ctx, NOW);
+      expect(result.ok).toBe(true);
+      const prompts = saved.filter((t) => t.threadKind === 'new_thread');
+      expect(prompts.length).toBeGreaterThan(0);
+      expect(prompts[0].sourceUrl).toBe(storyUrl);
+      expect(prompts[0].url).toContain('newthread.php');
+      expect(prompts[0].coverageHubs).toHaveLength(1);
+      expect(prompts.filter((p) => p.outletSlug === prompts[0].outletSlug)).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test('sync honors a stored fresh forum thread when the page omits it', async () => {
+    const saved: CommunityThreadLike[] = [];
+    const stored: CommunityThreadLike[] = [
+      {
+        externalId: 'https://www.city-data.com/forum/charlotte/stored.html',
+        outletSlug: 'city-data-charlotte',
+        outletName: 'City-Data Charlotte forum',
+        hubSlug: 'monroe',
+        coverageHubs: ['monroe'],
+        state: 'NC',
+        title: 'Monroe leaders weigh a new park on the south side',
+        summary: 'The park would add fields and a walking loop near the school.',
+        url: 'https://www.city-data.com/forum/charlotte/stored.html',
+        publishedAt: NOW - 3_600_000,
+        topics: ['growth'],
+        status: 'open',
+      },
+    ];
+    const ctx = syncContext(saved, stored);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('city-data.com/forum/')) return new Response('<html></html>', { status: 200 });
+      return new Response(rss('Charlotte transit plan adds bus lanes', 'https://example.com/transit', NOW), {
+        status: 200,
+        headers: { 'content-type': 'application/rss+xml' },
+      });
+    }) as typeof fetch;
+    try {
+      await runCommunitySync(ctx, NOW);
+      expect(saved.filter((t) => t.threadKind === 'new_thread' && t.hubSlug === 'monroe')).toHaveLength(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test('a second sync does not duplicate an existing new-thread prompt', async () => {
+    const saved: CommunityThreadLike[] = [];
+    const stored: CommunityThreadLike[] = [
+      {
+        externalId: 'new-thread:monroe:https://example.com/old-story',
+        outletSlug: 'city-data-charlotte',
+        outletName: 'City-Data Charlotte forum',
+        hubSlug: 'monroe',
+        coverageHubs: ['monroe'],
+        state: 'NC',
+        title: 'Monroe leaders weigh a new park on the south side',
+        summary: 'The park would add fields and a walking loop near the school.',
+        url: 'https://www.city-data.com/forum/newthread.php?do=newthread&f=76',
+        sourceUrl: 'https://example.com/old-story',
+        publishedAt: NOW - 3_600_000,
+        topics: ['growth'],
+        status: 'open',
+        threadKind: 'new_thread',
+      },
+    ];
+    const ctx = syncContext(saved, stored);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('city-data.com/forum/')) return new Response('<html></html>', { status: 200 });
+      return new Response(rss('Monroe transit plan adds bus lanes', 'https://example.com/new-story', NOW), {
+        status: 200,
+        headers: { 'content-type': 'application/rss+xml' },
+      });
+    }) as typeof fetch;
+    try {
+      await runCommunitySync(ctx, NOW);
+      expect(saved.filter((t) => t.threadKind === 'new_thread' && t.hubSlug === 'monroe')).toHaveLength(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  test('sync does not invent a prompt when the forum fetch failed', async () => {
+    const saved: CommunityThreadLike[] = [];
+    const ctx = syncContext(saved);
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('city-data.com/forum/charlotte')) {
+        throw new Error('HTTP 503');
+      }
+      if (url.includes('city-data.com/forum/')) {
+        return new Response('<html></html>', { status: 200 });
+      }
+      return new Response(rss('Charlotte transit plan adds bus lanes', 'https://example.com/transit', NOW), {
+        status: 200,
+        headers: { 'content-type': 'application/rss+xml' },
+      });
+    }) as typeof fetch;
+    try {
+      await runCommunitySync(ctx, NOW);
+      const charlottePrompts = saved.filter(
+        (t) => t.threadKind === 'new_thread' && t.outletSlug === 'city-data-charlotte',
+      );
+      expect(charlottePrompts).toHaveLength(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

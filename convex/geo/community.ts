@@ -1003,6 +1003,21 @@ export const ensureCommunityOutletsSeeded = internalMutation({
   },
 });
 
+export const getFreshForumThreadsInternal = internalQuery({
+  args: { nowMs: v.optional(v.number()) },
+  handler: async (ctx, args) => {
+    const nowMs = args.nowMs ?? Date.now();
+    const rows: any[] = await ctx.db
+      .query('communityThreads')
+      .withIndex('publishedAt', (q) => q.gte('publishedAt', nowMs - 14 * DAY_MS))
+      .order('desc')
+      .take(4000);
+    return rows
+      .filter((t) => t.status === 'open' && isThreadFresh(threadLike(t), nowMs))
+      .map(threadLike);
+  },
+});
+
 export const getOutletsInternal = internalQuery({
   args: {},
   handler: async (ctx) => {
@@ -1291,7 +1306,7 @@ export interface CommunitySyncResult {
   errors: string[];
 }
 
-async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncResult> {
+export async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncResult> {
   const outletDocs: any[] = await ctx.runQuery((internal.geo as any).community.getOutletsInternal, {});
   const outletBySlug = new Map(
     outletDocs.map((doc) => [String(doc.slug ?? ''), outletLike(doc)] as const),
@@ -1313,6 +1328,7 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
     const sourceUrl = isForum ? outlet.forumDiscoveryUrl! : outlet.feedUrl!;
     const url = sanitizeFeedUrl(sourceUrl);
     if (!url) {
+      if (isForum) failedForumSlugs.add(outlet.slug);
       outletStatuses[outlet.slug] = { ok: false, count: 0, error: 'invalid feed URL' };
       errors.push(`${outlet.slug}: invalid feed URL`);
       continue;
@@ -1321,6 +1337,7 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
       ? outletBySlug.get(outlet.commentOutletSlug)
       : undefined;
     if (outlet.commentOutletSlug && !commentOutlet) {
+      if (isForum) failedForumSlugs.add(outlet.slug);
       outletStatuses[outlet.slug] = {
         ok: false,
         count: 0,
@@ -1330,6 +1347,7 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
       continue;
     }
     if (commentOutlet && (!commentOutlet.enabled || !commentOutlet.acceptsComments)) {
+      if (isForum) failedForumSlugs.add(outlet.slug);
       outletStatuses[outlet.slug] = {
         ok: false,
         count: 0,
@@ -1398,10 +1416,14 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
   // real new-thread form and posts the approved copy; no auto-posting. A forum
   // that failed to fetch this run is left alone so a transient outage cannot
   // manufacture a duplicate prompt for a hub that already has a fresh thread.
+  const storedFreshThreads: CommunityThreadLike[] = await ctx.runQuery(
+    (internal.geo as any).community.getFreshForumThreadsInternal,
+    { nowMs },
+  );
   const newThreadPrompts = planNewThreadPrompts({
     hubs: CAROLINAS_HUB_LOCATIONS.slice(0, 15),
     outlets: [...outletBySlug.values()],
-    forumThreads: [...threads.values()],
+    forumThreads: [...storedFreshThreads, ...threads.values()],
     feedStories,
     nowMs,
     unavailableForumSlugs: failedForumSlugs,

@@ -78,9 +78,11 @@ bound to the comment outlet, with the original publisher kept as `sourceName` (s
 City-Data watchlist search. The parser uses each thread's real last-post date and only queues
 threads inside the 14-day window. When a forum index has no fresh on-topic thread, sync creates
 one clearly labeled **new thread** prompt from a fresh local story and links that forum's real
-`newthread.php` form; the operator still posts it. Every hub therefore has at least one forum
-action, without inventing freshness or auto-posting. New-thread drafts carry the source
-article link and copy the proposed thread title with the body.
+`newthread.php` form; the operator still posts it. A single story covering several metro hubs
+yields one prompt for that forum, never one per hub; different stories are separate proposed
+threads. Every hub therefore has at least one forum action, without inventing freshness or
+auto-posting. New-thread drafts carry the source article link and copy the proposed thread
+title with the body.
 
 `localFeeds` now points at four verified Carolinas RSS feeds (Mountain Xpress, Charleston
 City Paper, Greenville Journal, WCBD) instead of the retired WUNC/WFAE endpoints.
@@ -175,8 +177,11 @@ queue is full). It never sends mail and never posts.
   watchlist link. Some City-Data forums have no on-topic post inside the 14-day window; those
   hubs get a labeled **new thread** prompt instead of a reply, still copy-ready and never
   auto-posted. The probe reports `actualForumThreads` and `newThreadPrompts` separately so a
-  prompt is never mistaken for an existing thread, checks each real `newthread.php` form and
-  Facebook/community venue, and exits non-zero if a source or form fails.
+  prompt is never mistaken for an existing thread; its prompt count is the live plan and does
+  not query stored prompts. It checks each real `newthread.php` form and
+  Facebook/community venue, and exits non-zero if a source, form, venue page, or prefilled
+  watchlist fails. Facebook search URLs return 404 to unauthenticated clients, so its venue is
+  the public page while its prefilled watchlist is the live City-Data search.
 
 ## Deliberately not automated
 

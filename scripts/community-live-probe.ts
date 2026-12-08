@@ -63,16 +63,23 @@ async function httpStatus(url: string): Promise<number> {
 }
 
 async function fetchText(url: string): Promise<string> {
-  const res = await fetch(url, {
-    method: 'GET',
-    headers: {
-      'User-Agent': UA,
-      Accept: 'text/html,application/rss+xml,application/atom+xml,application/xml,text/xml',
-    },
-    signal: AbortSignal.timeout(15_000),
-  });
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.text();
+  let lastStatus = 0;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        'User-Agent': UA,
+        Accept: 'text/html,application/rss+xml,application/atom+xml,application/xml,text/xml',
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (res.ok) return res.text();
+    lastStatus = res.status;
+    await res.body?.cancel();
+    if (res.status !== 429 && res.status < 500) break;
+    if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
+  }
+  throw new Error(`HTTP ${lastStatus}`);
 }
 
 async function main() {
@@ -191,7 +198,9 @@ async function main() {
       }
     }
     const actualForumThreads = forumIds.size;
-    const newThreadPrompts = plannedNewThreads.filter((t) => t.hubSlug === hub.slug).length;
+    const hubPrompts = plannedNewThreads.filter((t) => t.hubSlug === hub.slug);
+    const newThreadPrompts = hubPrompts.length;
+    const promptForums = new Set(hubPrompts.map((t) => t.outletSlug));
     const feedThreads = feedIds.size;
 
     const venueLines: string[] = [];
@@ -211,6 +220,8 @@ async function main() {
         sourceStatus[`newthread:${venue.slug}`] = `form ${form || 'ERR'} · ${venue.forumNewThreadUrl}`;
         if (form !== 200) failures += 1;
       }
+      if (!blocked && venue.submissionUrl && submit !== 200) failures += 1;
+      if (!blocked && watchUrl && watchlist !== 200) failures += 1;
       const access = venue.accessStatus ?? 'open';
       venueLines.push(
         `${venue.name} [${access}] submit=${blocked ? 'blocked' : submit || 'n/a'} ` +
@@ -232,6 +243,9 @@ async function main() {
         `feedThreads=${String(feedThreads).padStart(2)} venues=${forumVenues.length}`,
     );
     for (const line of venueLines) console.log(`  venue: ${line}`);
+    if (promptForums.size > 0) {
+      console.log(`  new-thread forum: ${[...promptForums].join(', ')}`);
+    }
     const watchVenue = forumVenues.find((v) => v.accessStatus !== 'blocked') ?? forumVenues[0];
     if (watchVenue) {
       const watch = communityForumVenue(hub.slug, watchVenue);
@@ -241,6 +255,9 @@ async function main() {
     }
   }
 
+  console.log(
+    '\nNote: newThreadPrompts is the current live plan; this read-only probe does not query stored prompts.',
+  );
   console.log('\nSources:');
   for (const [slug, status] of Object.entries(sourceStatus)) {
     console.log(`  ${slug.padEnd(30)} ${status}`);

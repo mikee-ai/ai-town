@@ -475,8 +475,12 @@ function blockedForumWatchlist(hubSlug: string, outlet: CommunityOutletLike) {
   if (outlet.accessStatus !== 'blocked' && outlet.accessStatus !== 'login') return null;
   const query = communityForumWatchlist(hubSlug)?.query ?? outlet.watchlistQuery ?? '';
   const encoded = encodeURIComponent(query);
-  // Facebook's /search endpoints return 404 to unauthenticated clients, so the
-  // public page itself is the only live-checked watchlist for these rows.
+  // Facebook's /search endpoints return 404 to unauthenticated clients, so its
+  // prefilled watchlist is the live City-Data search; the public page stays the venue.
+  if (outlet.slug.startsWith('facebook-')) {
+    const cityWatchlist = communityForumWatchlist(hubSlug);
+    return cityWatchlist ? { url: cityWatchlist.url, query: cityWatchlist.query } : null;
+  }
   const url = outlet.slug === 'reddit-carolinas'
       ? `https://www.reddit.com/search/?q=${encoded}`
       : outlet.slug === 'urbanplanet-charlotte'
@@ -1279,8 +1283,10 @@ export function buildNewThreadFromStory(args: {
 
 /**
  * One planner shared by sync and the live probe. It returns at most one new-thread
- * prompt per hub whose covering forums have no fresh on-topic thread, uses a distinct
- * fresh story per forum, and skips hubs whose forum fetch failed this run.
+ * prompt per uncovered hub and never reuses a story on one forum, so a single story
+ * covering five metro hubs still yields one prompt for that forum. Different stories
+ * are separate proposed threads. A fresh stored new-thread prompt suppresses another
+ * prompt for the same hub/forum across repeated syncs; failed forums are skipped.
  */
 export function planNewThreadPrompts(args: {
   hubs: readonly { slug: string }[];
@@ -1292,10 +1298,14 @@ export function planNewThreadPrompts(args: {
 }): CommunityThreadLike[] {
   const { hubs, outlets, forumThreads, feedStories, nowMs, unavailableForumSlugs } = args;
   const freshForumHubs = new Set<string>();
+  const promptedHubs = new Set<string>();
   for (const thread of forumThreads) {
-    if (thread.threadKind === 'new_thread') continue;
     const source = outlets.find((o) => o.slug === thread.outletSlug);
     if (!source?.forumDiscoveryUrl || !isThreadFresh(thread, nowMs)) continue;
+    if (thread.threadKind === 'new_thread') {
+      for (const hubSlug of thread.coverageHubs) promptedHubs.add(`${source.slug}:${hubSlug}`);
+      continue;
+    }
     for (const hubSlug of thread.coverageHubs) freshForumHubs.add(hubSlug);
   }
 
@@ -1312,15 +1322,17 @@ export function planNewThreadPrompts(args: {
     );
     if (!forums.length) continue;
     if (forums.some((f) => unavailableForumSlugs?.has(f.slug))) continue;
+    if (forums.some((f) => promptedHubs.has(`${f.slug}:${hub.slug}`))) continue;
     const forum = forums[0];
     const story = feedStories.find(
       (t) =>
+        t.threadKind !== 'new_thread' &&
         isThreadFresh(t, nowMs) &&
         t.coverageHubs.includes(hub.slug) &&
-        !used.has(`${forum.slug}:${t.externalId}`),
+        !used.has(`${forum.slug}:${t.title.trim().toLowerCase()}`),
     );
     if (!story) continue;
-    used.add(`${forum.slug}:${story.externalId}`);
+    used.add(`${forum.slug}:${story.title.trim().toLowerCase()}`);
     const prompt = buildNewThreadFromStory({ outlet: forum, hubSlug: hub.slug, story });
     if (prompt) prompts.push(prompt);
   }

@@ -47,6 +47,24 @@ export function truncateText(text: string, max: number): string {
   return `${raw.slice(0, Math.max(0, max - 1)).trimEnd()}…`;
 }
 
+export function communityClipboardText(
+  draft: {
+    operatorStatus?: string;
+    threadKind?: string;
+    threadTitle?: string;
+    copyText?: string;
+  },
+  liveText: string,
+  signature = '',
+): string {
+  const live = (liveText ?? '').trim();
+  const body = signature && !live.includes(signature) ? `${live}\n\n${signature}` : live;
+  if ((draft.operatorStatus ?? 'pending') !== 'pending') return draft.copyText || body;
+  return draft.threadKind === 'new_thread' && draft.threadTitle
+    ? `Title: ${draft.threadTitle.trim()}\n\n${body}`
+    : body;
+}
+
 export function canApproveDraft(draft: {
   operatorStatus?: string;
   mailId?: string | null;
