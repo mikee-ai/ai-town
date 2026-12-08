@@ -949,7 +949,7 @@ export function buildRedroidInstanceBundle(opts: {
     '        resolved = socket.gethostbyname(cleaned)',
     '        return str(ipaddress.IPv4Address(resolved))',
     '',
-    'def detect_eth0_gateway() -> str | None:',
+    'def detect_eth0_gateway():',
     '    r = run_cmd(["ip", "-4", "route", "show", "default", "dev", "eth0"], check=False)',
     '    m = re.search(r"\\bvia\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+)\\b", r.stdout or "")',
     '    return m.group(1) if m else None',
