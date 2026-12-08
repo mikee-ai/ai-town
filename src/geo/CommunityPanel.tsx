@@ -37,6 +37,13 @@ type CommunityOutlet = {
   kind: string;
   homepageUrl: string;
   feedUrl?: string;
+  feedQuery?: string;
+  forumDiscoveryUrl?: string;
+  forumQuery?: string;
+  watchlistUrl?: string;
+  watchlistQuery?: string;
+  accessStatus?: string;
+  blockedReason?: string;
   participationMode: string;
   contactEmail?: string;
   submissionUrl?: string;
@@ -72,6 +79,11 @@ type CommunityDraft = {
   outletName: string;
   sourceName?: string;
   participationMode: string;
+  venueName?: string;
+  venueUrl?: string;
+  watchlistUrl?: string;
+  watchlistQuery?: string;
+  venueNote?: string;
   hubSlug: string;
   channelNumber: number;
   characterName: string;
@@ -158,7 +170,7 @@ export default function CommunityPanel({ token }: { token: string }) {
   const [copied, setCopied] = useState<string | null>(null);
   const [showThreadForm, setShowThreadForm] = useState(false);
   const [threadForm, setThreadForm] = useState({
-    outletSlug: 'reddit-carolinas',
+    outletSlug: 'city-data-charlotte',
     title: '',
     url: '',
     summary: '',
@@ -353,7 +365,7 @@ export default function CommunityPanel({ token }: { token: string }) {
         summary: threadForm.summary.trim(),
       });
       setFlash({ kind: 'ok', text: 'Thread added to the Community Desk queue.' });
-      setThreadForm({ outletSlug: 'reddit-carolinas', title: '', url: '', summary: '' });
+      setThreadForm({ outletSlug: 'city-data-charlotte', title: '', url: '', summary: '' });
       setShowThreadForm(false);
       await refresh();
     } catch (err) {
@@ -574,7 +586,29 @@ export default function CommunityPanel({ token }: { token: string }) {
                         {draft.emailSubject ? ` · Subject: ${draft.emailSubject}` : ''}
                       </div>
                     ) : null}
-                    {!email && outlet?.submissionUrl ? (
+                    {!email && draft.participationMode === 'forum' ? (
+                      <div className="geo-hint" style={{ margin: 0 }}>
+                        Venue:{' '}
+                        <strong>{draft.venueName ?? draft.outletName}</strong> ·{' '}
+                        <a
+                          href={draft.venueUrl ?? outlet?.submissionUrl ?? draft.threadUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          Open venue
+                        </a>
+                        {draft.watchlistUrl ? (
+                          <>
+                            {' '}
+                            · Watchlist:{' '}
+                            <a href={draft.watchlistUrl} target="_blank" rel="noreferrer">
+                              {draft.watchlistQuery || 'search'}
+                            </a>
+                          </>
+                        ) : null}
+                        {draft.venueNote ? ` · ${draft.venueNote}` : ''}
+                      </div>
+                    ) : !email && outlet?.submissionUrl ? (
                       <div className="geo-hint" style={{ margin: 0 }}>
                         Submit at{' '}
                         <a href={outlet.submissionUrl} target="_blank" rel="noreferrer">
@@ -825,7 +859,21 @@ export default function CommunityPanel({ token }: { token: string }) {
                   <span className="geo-hint" style={{ display: 'block', margin: 0 }}>
                     {outlet.hubSlug} · {communityModeLabel(outlet.participationMode)} ·{' '}
                     {outlet.maxWords} words · {outlet.cooldownDays}d cooldown
-                    {outlet.feedUrl ? ' · live feed' : ' · manual intake'}
+                    {outlet.feedUrl
+                      ? ' · live feed'
+                      : outlet.forumDiscoveryUrl
+                        ? ' · live forum index'
+                        : ' · manual intake'}
+                    {outlet.accessStatus === 'blocked' ? ' · blocked' : ''}
+                    {outlet.watchlistUrl ? (
+                      <>
+                        {' · '}
+                        <a href={outlet.watchlistUrl} target="_blank" rel="noreferrer">
+                          watchlist{outlet.watchlistQuery ? `: ${outlet.watchlistQuery}` : ''}
+                        </a>
+                      </>
+                    ) : null}
+                    {outlet.blockedReason ? ` · ${outlet.blockedReason}` : ''}
                   </span>
                 </span>
                 <span style={{ display: 'flex', gap: 6, alignItems: 'center' }}>

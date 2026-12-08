@@ -32,8 +32,23 @@ export interface CommunityOutletLike {
   kind: string;
   homepageUrl: string;
   feedUrl?: string;
+  /** Optional case-insensitive filter for aggregator feeds (e.g. Google News by town). */
+  feedQuery?: string;
   /** Discovery feed that routes into this outlet's letters/comments channel. */
   commentOutletSlug?: string;
+  /** HTML forum index parsed during sync (City-Data subforum pages). */
+  forumDiscoveryUrl?: string;
+  /** Title keyword used to prefer relevant threads from a shared regional forum. */
+  forumQuery?: string;
+  /** Number of index pages to read (City-Data statewide forum needs a few pages). */
+  forumDiscoveryPages?: number;
+  /** Drop unmatched threads instead of falling back to unrelated regional topics. */
+  forumRequireMatch?: boolean;
+  /** Prefilled public search/watchlist link for the operator. */
+  watchlistUrl?: string;
+  watchlistQuery?: string;
+  accessStatus?: string; // 'open' | 'read_only' | 'blocked' | 'login'
+  blockedReason?: string;
   participationMode: CommunityParticipationMode | string;
   contactEmail?: string;
   submissionUrl?: string;
@@ -335,7 +350,7 @@ const FORBIDDEN_DRAFT_PATTERNS: Array<{ label: string; re: RegExp }> = [
 ];
 
 const INELIGIBLE_THREAD_TITLE =
-  /\b(letters? to the editor|obituar|death notice|classified|legal notice|public notice|voter guide|endorsement|election results|crime report|police blotter|arrest|missing person|missing (woman|man|teen|child|girl|boy)|went missing|runaway|human remains)\b/i;
+  /\b(letters? to the editor|obituar(?:y|ies)|death notice|funeral home|body found|coroner|police investigation|classified|legal notice|public notice|voter guide|endorsement|election results|crime|police blotter|arrest(?:ed|s)?|missing person|missing (woman|man|teen|child|girl|boy)|went missing|runaway|human remains)\b/i;
 
 /** Feed titles/summaries are untrusted input; reject obvious prompt or payment injection. */
 const PROMPT_INJECTION_PATTERN =
@@ -343,6 +358,149 @@ const PROMPT_INJECTION_PATTERN =
 
 export function looksLikePromptInjection(text: string): boolean {
   return PROMPT_INJECTION_PATTERN.test(text ?? '');
+}
+
+/** Per-hub public forum watchlist. Search URLs are checked live by the probe script. */
+export const COMMUNITY_FORUM_WATCHLISTS: Record<
+  string,
+  { query: string; url: string; venue: string; venueUrl: string }
+> = {
+  asheville: {
+    query: 'Asheville NC',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Asheville+NC',
+    venue: 'City-Data Western North Carolina forum',
+    venueUrl: 'https://www.city-data.com/forum/western-north-carolina/',
+  },
+  ballantyne: {
+    query: 'Ballantyne Charlotte',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Ballantyne+Charlotte',
+    venue: 'City-Data Charlotte forum',
+    venueUrl: 'https://www.city-data.com/forum/charlotte/',
+  },
+  beaufort: {
+    query: 'Beaufort SC',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Beaufort+SC',
+    venue: 'City-Data South Carolina forum',
+    venueUrl: 'https://www.city-data.com/forum/south-carolina/',
+  },
+  bluffton: {
+    query: 'Bluffton SC',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Bluffton+SC',
+    venue: 'City-Data South Carolina forum',
+    venueUrl: 'https://www.city-data.com/forum/south-carolina/',
+  },
+  charleston: {
+    query: 'Charleston SC',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Charleston+SC',
+    venue: 'City-Data Charleston forum',
+    venueUrl: 'https://www.city-data.com/forum/charleston/',
+  },
+  dilworth: {
+    query: 'Dilworth Charlotte',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Dilworth+Charlotte',
+    venue: 'City-Data Charlotte forum',
+    venueUrl: 'https://www.city-data.com/forum/charlotte/',
+  },
+  columbia: {
+    query: 'Columbia SC',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Columbia+SC',
+    venue: 'City-Data Columbia area forum',
+    venueUrl: 'https://www.city-data.com/forum/columbia-area/',
+  },
+  'fort-mill': {
+    query: 'Fort Mill SC',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Fort+Mill+SC',
+    venue: 'City-Data York and Lancaster Counties forum',
+    venueUrl: 'https://www.city-data.com/forum/york-lancaster-counties/',
+  },
+  greenville: {
+    query: 'Greenville SC',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Greenville+SC',
+    venue: 'City-Data Greenville-Spartanburg forum',
+    venueUrl: 'https://www.city-data.com/forum/greenville-spartanburg-area/',
+  },
+  'lake-norman': {
+    query: 'Lake Norman NC',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Lake+Norman+NC',
+    venue: 'City-Data Charlotte forum',
+    venueUrl: 'https://www.city-data.com/forum/charlotte/',
+  },
+  monroe: {
+    query: 'Monroe NC',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Monroe+NC',
+    venue: 'City-Data Charlotte forum',
+    venueUrl: 'https://www.city-data.com/forum/charlotte/',
+  },
+  'mount-pleasant': {
+    query: 'Mount Pleasant SC',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Mount+Pleasant+SC',
+    venue: 'City-Data Charleston forum',
+    venueUrl: 'https://www.city-data.com/forum/charleston/',
+  },
+  spartanburg: {
+    query: 'Spartanburg SC',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Spartanburg+SC',
+    venue: 'City-Data Greenville-Spartanburg forum',
+    venueUrl: 'https://www.city-data.com/forum/greenville-spartanburg-area/',
+  },
+  summerville: {
+    query: 'Summerville SC',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Summerville+SC',
+    venue: 'City-Data Charleston forum',
+    venueUrl: 'https://www.city-data.com/forum/charleston/',
+  },
+  weddington: {
+    query: 'Weddington NC',
+    url: 'https://www.city-data.com/forum/search.php?do=process&query=Weddington+NC',
+    venue: 'City-Data Charlotte forum',
+    venueUrl: 'https://www.city-data.com/forum/charlotte/',
+  },
+};
+
+export function communityForumWatchlist(hubSlug: string) {
+  return COMMUNITY_FORUM_WATCHLISTS[(hubSlug ?? '').trim().toLowerCase()] ?? null;
+}
+
+/** Blocked forums keep a one-click search link that works in a normal browser. */
+function blockedForumWatchlist(hubSlug: string, outlet: CommunityOutletLike) {
+  if (outlet.accessStatus !== 'blocked' && outlet.accessStatus !== 'login') return null;
+  const query = communityForumWatchlist(hubSlug)?.query ?? outlet.watchlistQuery ?? '';
+  const encoded = encodeURIComponent(query);
+  const url =
+    outlet.slug === 'reddit-carolinas'
+      ? `https://www.reddit.com/search/?q=${encoded}`
+      : outlet.slug === 'urbanplanet-charlotte'
+        ? `https://www.urbanplanet.org/forums/search/?q=${encoded}`
+        : outlet.watchlistUrl ?? '';
+  return url ? { url, query } : null;
+}
+
+export interface CommunityForumVenue {
+  venueName?: string;
+  venueUrl?: string;
+  watchlistUrl?: string;
+  watchlistQuery?: string;
+  venueNote?: string;
+}
+
+/** Fields copied onto a forum draft so the operator sees venue + prefilled search. */
+export function communityForumVenue(
+  hubSlug: string,
+  outlet: CommunityOutletLike,
+): CommunityForumVenue {
+  if (outlet.participationMode !== 'forum') return {};
+  const blocked = blockedForumWatchlist(hubSlug, outlet);
+  const watchlist = blocked ?? communityForumWatchlist(hubSlug);
+  return {
+    venueName: outlet.name,
+    venueUrl: blocked?.url ?? outlet.submissionUrl ?? outlet.homepageUrl,
+    ...(watchlist
+      ? { watchlistUrl: watchlist.url, watchlistQuery: watchlist.query }
+      : outlet.watchlistUrl
+        ? { watchlistUrl: outlet.watchlistUrl, watchlistQuery: outlet.watchlistQuery ?? '' }
+        : {}),
+    ...(outlet.blockedReason ? { venueNote: outlet.blockedReason } : {}),
+  };
 }
 
 const LOCAL_ANCHOR_HINTS = [

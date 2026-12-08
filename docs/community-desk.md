@@ -37,7 +37,7 @@ verified outlet feeds ──► communityThreads ──► deterministic match �
 
 ## What is seeded
 
-22 real Carolinas outlets across all 15 hubs. Every row stores the publisher page that
+39 real Carolinas outlets across all 15 hubs (4 email, 23 web form, 12 forum). Every row stores the publisher page that
 proves the participation channel (`sourceUrl`), the word limit, the per-character cooldown,
 and whether the outlet accepts comments or is discovery-only.
 
@@ -46,10 +46,15 @@ and whether the outlet accepts comments or is discovery-only.
   (`stateeditor@thestate.com`).
 - **Web forms:** Asheville Citizen Times, Charlotte Observer, Greenville News, Island Packet,
   The Herald (Rock Hill).
-- **Manual forums:** Reddit Carolinas town subs, City-Data Charlotte, Urban Planet Charlotte.
+- **Manual forums:** seven public City-Data regional indexes (Charlotte, Charleston, Columbia,
+  Greenville-Spartanburg, Western NC, York/Lancaster, South Carolina), Reddit Carolinas town
+  subs, Urban Planet Charlotte, and public Facebook pages for Beaufort, Bluffton, and Fort
+  Mill. Reading is public; posting is a human action from an account. Blocked/login rows keep
+  the reason and a prefilled watchlist link.
 - **Discovery feeds:** Asheville city news, Charlotte Ledger, Lake Norman Publications, WSPA,
   Greenville Journal, Upstate Business Journal, Charleston City Paper, WCBD, Mount Pleasant,
-  ABC Columbia, plus The Post and Courier's own feed.
+  ABC Columbia, The Post and Courier's own feed, plus town-filtered Google News RSS for
+  Ballantyne, Monroe, Weddington, Lake Norman, Fort Mill, Beaufort, Bluffton, and Summerville.
 
 A discovery feed can name a `commentOutletSlug`; its stories then route to the outlet that
 can actually publish a reply. Every hub with a live route today:
@@ -62,10 +67,17 @@ can actually publish a reply. Every hub with a live route today:
 | Greenville Journal, Upstate Business Journal | Greenville News (web form) | Greenville |
 | Post and Courier, Charleston City Paper, WCBD, Mount Pleasant | Post and Courier (email) | Charleston, Mount Pleasant, Summerville |
 | ABC Columbia | The State (email) | Columbia, Lexington |
+| Google News: Ballantyne / Monroe / Weddington / Lake Norman | Charlotte Observer (web form) | Charlotte metro |
+| Google News: Fort Mill | The Herald (Rock Hill) | Fort Mill |
+| Google News: Beaufort / Bluffton | Island Packet / Beaufort Gazette | Beaufort, Bluffton |
+| Google News: Summerville | Post and Courier (email) | Summerville |
 
-Twelve live feeds produce roughly 200 grounded stories per sync; each is bound to the
-comment outlet, with the original publisher kept as `sourceName` (shown as “story via …”).
-Beaufort/Bluffton and Fort Mill remain manual-intake only until a working feed exists.
+Twenty live feeds and seven public forum indexes produce grounded stories per sync; each is
+bound to the comment outlet, with the original publisher kept as `sourceName` (shown as
+“story via …”). Forum rows route through the same queue, and every hub has a prefilled
+City-Data watchlist search. The parser uses each thread's real last-post date and only queues
+threads inside the 14-day window, so low-activity forums (Fort Mill, Beaufort/Bluffton, and
+several Charlotte-metro towns) fall back to manual **Add Thread** until a fresh thread appears.
 
 `localFeeds` now points at four verified Carolinas RSS feeds (Mountain Xpress, Charleston
 City Paper, Greenville Journal, WCBD) instead of the retired WUNC/WFAE endpoints.
@@ -149,13 +161,18 @@ queue is full). It never sends mail and never posts.
 
 ## Known limitations
 
-- Four outlets accept email; the five web forms and three forums are copy-ready because they
-  require a human account or violate automation terms. The operator posts those by hand.
+- Four outlets accept email; web forms and forums are copy-ready because they require a human
+  account or violate automation terms. The operator posts those by hand.
 - Post and Courier and The State ask for a postal address and phone for verification. The
   resident only has a real `@aitown.tv` mailbox and a fictional town address, so do not invent
   either; add only details the operator can legitimately verify, or skip that outlet.
-- Beaufort/Bluffton and Fort Mill have no live feed route yet; use **Add Thread** with a real
-  public URL for those towns.
+- Every hub now has at least one live feed route (town-filtered Google News where the local
+  publisher has no public RSS). City-Data search pages are live-checked for each hub; the
+  search endpoint is disallowed for crawling, so it is offered only as a one-click operator
+  watchlist link. Some City-Data forums have no on-topic post inside the 14-day window; those
+  hubs show 0 auto forum threads and stay usable through **Add Thread** + the watchlist.
+  `bun scripts/community-live-probe.ts` reports per-hub venue status and routed thread counts,
+  and exits non-zero if a source fails.
 
 ## Deliberately not automated
 

@@ -37,6 +37,7 @@ import {
   scoreThreadForResident,
   selectCommunityCandidates,
   sensitiveTopicLabel,
+  communityForumVenue,
   synthesizeCommunityDraft,
   validateCommunityDraft,
   type CommunityCandidate,
@@ -46,6 +47,7 @@ import {
   type CommunityThreadLike,
 } from './communityLogic';
 import { deriveVoiceProfile } from './groundedPresenceLogic';
+import { parseCityDataForumThreads } from './communityForums';
 import { CAROLINAS_HUB_LOCATIONS, parseRssOrAtom, sanitizeFeedUrl } from './localFeedsLogic';
 import { chat, llmConfigured } from './llm';
 import { resolveChannelNumber } from './locationHistoryLogic';
@@ -75,7 +77,20 @@ function outletLike(doc: any): CommunityOutletLike {
     kind: String(doc.kind ?? 'local_news'),
     homepageUrl: String(doc.homepageUrl ?? ''),
     ...(doc.feedUrl ? { feedUrl: String(doc.feedUrl) } : {}),
+    ...(doc.feedQuery ? { feedQuery: String(doc.feedQuery) } : {}),
     ...(doc.commentOutletSlug ? { commentOutletSlug: String(doc.commentOutletSlug) } : {}),
+    ...(doc.forumDiscoveryUrl ? { forumDiscoveryUrl: String(doc.forumDiscoveryUrl) } : {}),
+    ...(doc.forumQuery ? { forumQuery: String(doc.forumQuery) } : {}),
+    ...(typeof doc.forumDiscoveryPages === 'number'
+      ? { forumDiscoveryPages: Number(doc.forumDiscoveryPages) }
+      : {}),
+    ...(typeof doc.forumRequireMatch === 'boolean'
+      ? { forumRequireMatch: Boolean(doc.forumRequireMatch) }
+      : {}),
+    ...(doc.watchlistUrl ? { watchlistUrl: String(doc.watchlistUrl) } : {}),
+    ...(doc.watchlistQuery ? { watchlistQuery: String(doc.watchlistQuery) } : {}),
+    ...(doc.accessStatus ? { accessStatus: String(doc.accessStatus) } : {}),
+    ...(doc.blockedReason ? { blockedReason: String(doc.blockedReason) } : {}),
     participationMode: String(doc.participationMode ?? 'web_form'),
     ...(doc.contactEmail ? { contactEmail: String(doc.contactEmail) } : {}),
     ...(doc.submissionUrl ? { submissionUrl: String(doc.submissionUrl) } : {}),
@@ -152,7 +167,20 @@ function seedDoc(seed: CommunityOutletSeed, nowMs: number) {
     kind: seed.kind,
     homepageUrl: seed.homepageUrl,
     ...(seed.feedUrl ? { feedUrl: seed.feedUrl } : {}),
+    ...(seed.feedQuery ? { feedQuery: seed.feedQuery } : {}),
     ...(seed.commentOutletSlug ? { commentOutletSlug: seed.commentOutletSlug } : {}),
+    ...(seed.forumDiscoveryUrl ? { forumDiscoveryUrl: seed.forumDiscoveryUrl } : {}),
+    ...(seed.forumQuery ? { forumQuery: seed.forumQuery } : {}),
+    ...(typeof seed.forumDiscoveryPages === 'number'
+      ? { forumDiscoveryPages: seed.forumDiscoveryPages }
+      : {}),
+    ...(typeof seed.forumRequireMatch === 'boolean'
+      ? { forumRequireMatch: seed.forumRequireMatch }
+      : {}),
+    ...(seed.watchlistUrl ? { watchlistUrl: seed.watchlistUrl } : {}),
+    ...(seed.watchlistQuery ? { watchlistQuery: seed.watchlistQuery } : {}),
+    ...(seed.accessStatus ? { accessStatus: seed.accessStatus } : {}),
+    ...(seed.blockedReason ? { blockedReason: seed.blockedReason } : {}),
     participationMode: seed.participationMode,
     ...(seed.contactEmail ? { contactEmail: seed.contactEmail } : {}),
     ...(seed.submissionUrl ? { submissionUrl: seed.submissionUrl } : {}),
@@ -1116,6 +1144,11 @@ export const insertDraft = internalMutation({
     outletName: v.string(),
     sourceName: v.optional(v.string()),
     participationMode: v.string(),
+    venueName: v.optional(v.string()),
+    venueUrl: v.optional(v.string()),
+    watchlistUrl: v.optional(v.string()),
+    watchlistQuery: v.optional(v.string()),
+    venueNote: v.optional(v.string()),
     hubSlug: v.string(),
     idx: v.number(),
     channelNumber: v.number(),
@@ -1164,6 +1197,11 @@ export const insertDraft = internalMutation({
       outletName: args.outletName,
       ...(args.sourceName ? { sourceName: args.sourceName } : {}),
       participationMode: args.participationMode,
+      ...(args.venueName ? { venueName: args.venueName } : {}),
+      ...(args.venueUrl ? { venueUrl: args.venueUrl } : {}),
+      ...(args.watchlistUrl ? { watchlistUrl: args.watchlistUrl } : {}),
+      ...(args.watchlistQuery ? { watchlistQuery: args.watchlistQuery } : {}),
+      ...(args.venueNote ? { venueNote: args.venueNote } : {}),
       hubSlug: args.hubSlug,
       idx: args.idx,
       channelNumber: args.channelNumber,
@@ -1230,6 +1268,7 @@ export interface CommunitySyncResult {
   ok: true;
   outlets: number;
   feeds: number;
+  forums: number;
   fetched: number;
   inserted: number;
   updated: number;
@@ -1246,12 +1285,16 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
   const outletStatuses: Record<string, { ok: boolean; count: number; error?: string }> = {};
   const threads = new Map<string, CommunityThreadLike>();
   let feeds = 0;
+  let forums = 0;
 
   for (const doc of outletDocs) {
     const outlet = outletLike(doc);
-    if (!outlet.feedUrl) continue;
-    feeds += 1;
-    const url = sanitizeFeedUrl(outlet.feedUrl);
+    const isForum = Boolean(outlet.forumDiscoveryUrl);
+    if (!outlet.feedUrl && !isForum) continue;
+    if (isForum) forums += 1;
+    else feeds += 1;
+    const sourceUrl = isForum ? outlet.forumDiscoveryUrl! : outlet.feedUrl!;
+    const url = sanitizeFeedUrl(sourceUrl);
     if (!url) {
       outletStatuses[outlet.slug] = { ok: false, count: 0, error: 'invalid feed URL' };
       errors.push(`${outlet.slug}: invalid feed URL`);
@@ -1278,17 +1321,40 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
       continue;
     }
     try {
-      const res = await fetch(url, {
-        method: 'GET',
-        headers: {
-          'User-Agent': FEED_USER_AGENT,
-          Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml',
-        },
-        signal: AbortSignal.timeout(FEED_TIMEOUT_MS),
-      });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const raw = await res.text();
-      const items = parseRssOrAtom(raw, url, nowMs);
+      let raw = '';
+      const pageCount = isForum
+        ? Math.max(1, Math.min(10, Math.floor(outlet.forumDiscoveryPages ?? 1)))
+        : 1;
+      for (let page = 1; page <= pageCount; page += 1) {
+        const pageUrl =
+          page === 1
+            ? url
+            : new URL(`index${page}.html`, url.endsWith('/') ? url : `${url}/`).toString();
+        const res = await fetch(pageUrl, {
+          method: 'GET',
+          headers: {
+            'User-Agent': FEED_USER_AGENT,
+            Accept: isForum
+              ? 'text/html,application/xhtml+xml'
+              : 'application/rss+xml, application/atom+xml, application/xml, text/xml',
+          },
+          signal: AbortSignal.timeout(FEED_TIMEOUT_MS),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status} (${pageUrl})`);
+        raw += `${await res.text()}\n`;
+      }
+      let items = isForum
+        ? parseCityDataForumThreads(raw, url, {
+            ...(outlet.forumQuery ? { query: outlet.forumQuery } : {}),
+            ...(outlet.forumRequireMatch ? { requireMatch: true } : {}),
+            limit: 8,
+            nowMs,
+          })
+        : parseRssOrAtom(raw, url, nowMs);
+      if (!isForum && outlet.feedQuery) {
+        const q = outlet.feedQuery.toLowerCase();
+        items = items.filter((item) => `${item.title} ${item.summary}`.toLowerCase().includes(q));
+      }
       let count = 0;
       for (const item of items) {
         const thread = buildThreadFromFeedItem({
@@ -1325,6 +1391,7 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
     ok: true,
     outlets: outletDocs.length,
     feeds,
+    forums,
     fetched: list.length,
     inserted,
     updated,
@@ -1454,6 +1521,7 @@ async function runCommunityGenerate(
 
     const payload = composeCommunityPayload({ draftText, disclosure, outlet, thread });
     const key = communityDraftKey(resident.channelNumber, thread.externalId);
+    const forumVenue = communityForumVenue(resident.hubSlug, outlet);
     const inserted = await ctx.runMutation((internal.geo as any).community.insertDraft, {
       draftKey: key,
       threadExternalId: thread.externalId,
@@ -1463,6 +1531,7 @@ async function runCommunityGenerate(
       outletName: outlet.name,
       ...(thread.sourceName ? { sourceName: thread.sourceName } : {}),
       participationMode: outlet.participationMode,
+      ...forumVenue,
       hubSlug: resident.hubSlug,
       idx: resident.idx,
       channelNumber: resident.channelNumber,
