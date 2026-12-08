@@ -49,12 +49,11 @@ export function truncateText(text: string, max: number): string {
 
 export function canApproveDraft(draft: {
   operatorStatus?: string;
-  passed?: boolean;
   mailId?: string | null;
 }): boolean {
-  if ((draft.operatorStatus ?? 'pending') !== 'pending') return false;
-  if (draft.passed === false) return false;
-  return !draft.mailId;
+  // A policy-blocked draft is still approvable: the operator can fix the text and the
+  // server re-runs the full check (including freshness, coverage, and caps) on approval.
+  return (draft.operatorStatus ?? 'pending') === 'pending' && !draft.mailId;
 }
 
 export function canMarkPosted(draft: {
@@ -75,15 +74,17 @@ export function summarizeSweep(result: any): string {
   if (!result || result.ok === false) {
     return result?.error ? `Sweep failed: ${result.error}` : 'Sweep failed.';
   }
-  const sync = result.sync ?? {};
-  const gen = result.generate ?? {};
+  // Accept both the combined sweep shape and a direct sync/generate result.
+  const sync = result.sync ?? (result.fetched !== undefined ? result : {});
+  const gen = result.generate ?? (Array.isArray(result.created) ? result : {});
   const rec = result.reconcile ?? {};
   const errors = Array.isArray(sync.errors) && sync.errors.length > 0
     ? ` · ${sync.errors.length} feed error(s)`
     : '';
+  const paused = gen.paused ? ` · drafting paused at ${gen.pending ?? 0} pending` : '';
   return `Synced ${sync.fetched ?? 0} thread(s), inserted ${sync.inserted ?? 0}; drafted ${
     Array.isArray(gen.created) ? gen.created.length : 0
-  }; reconciled ${rec.sent ?? 0} sent / ${rec.failed ?? 0} failed${errors}.`;
+  }; reconciled ${rec.sent ?? 0} sent / ${rec.failed ?? 0} failed${errors}${paused}.`;
 }
 
 export function threadHost(url: string): string {

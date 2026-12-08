@@ -74,6 +74,7 @@ export const COMMUNITY_OUTLETS: CommunityOutletSeed[] = [
   },
   {
     slug: 'asheville-city-news',
+    commentOutletSlug: 'mountain-xpress',
     name: 'City of Asheville news',
     hubSlug: 'asheville',
     coverageHubs: ['asheville'],
@@ -119,6 +120,7 @@ export const COMMUNITY_OUTLETS: CommunityOutletSeed[] = [
   },
   {
     slug: 'charlotte-ledger',
+    commentOutletSlug: 'charlotte-observer',
     name: 'The Charlotte Ledger',
     hubSlug: 'dilworth',
     coverageHubs: CHARLOTTE_METRO,
@@ -140,6 +142,7 @@ export const COMMUNITY_OUTLETS: CommunityOutletSeed[] = [
   },
   {
     slug: 'lake-norman-publications',
+    commentOutletSlug: 'charlotte-observer',
     name: 'Lake Norman Publications',
     hubSlug: 'lake-norman',
     coverageHubs: ['lake-norman'],
@@ -161,6 +164,7 @@ export const COMMUNITY_OUTLETS: CommunityOutletSeed[] = [
   },
   {
     slug: 'wspa',
+    commentOutletSlug: 'spartanburg-herald-journal',
     name: 'WSPA 7News',
     hubSlug: 'spartanburg',
     coverageHubs: ['spartanburg'],
@@ -232,6 +236,7 @@ export const COMMUNITY_OUTLETS: CommunityOutletSeed[] = [
   },
   {
     slug: 'greenville-journal',
+    commentOutletSlug: 'greenville-news',
     name: 'Greenville Journal',
     hubSlug: 'greenville',
     coverageHubs: ['greenville'],
@@ -253,6 +258,7 @@ export const COMMUNITY_OUTLETS: CommunityOutletSeed[] = [
   },
   {
     slug: 'upstate-business-journal',
+    commentOutletSlug: 'greenville-news',
     name: 'Upstate Business Journal',
     hubSlug: 'greenville',
     coverageHubs: ['greenville'],
@@ -280,6 +286,7 @@ export const COMMUNITY_OUTLETS: CommunityOutletSeed[] = [
     state: 'SC',
     kind: 'local_news',
     homepageUrl: 'https://www.postandcourier.com/',
+    feedUrl: 'https://www.postandcourier.com/search/?f=rss&t=article&c=news&l=20',
     participationMode: 'email',
     contactEmail: 'letters@postandcourier.com',
     submissionUrl: 'https://www.postandcourier.com/site/forms/online_services/letter_editor/',
@@ -298,6 +305,7 @@ export const COMMUNITY_OUTLETS: CommunityOutletSeed[] = [
   },
   {
     slug: 'charleston-city-paper',
+    commentOutletSlug: 'post-and-courier',
     name: 'Charleston City Paper',
     hubSlug: 'charleston',
     coverageHubs: CHARLESTON_METRO,
@@ -319,6 +327,7 @@ export const COMMUNITY_OUTLETS: CommunityOutletSeed[] = [
   },
   {
     slug: 'counton2',
+    commentOutletSlug: 'post-and-courier',
     name: 'WCBD News 2',
     hubSlug: 'charleston',
     coverageHubs: CHARLESTON_METRO,
@@ -340,6 +349,7 @@ export const COMMUNITY_OUTLETS: CommunityOutletSeed[] = [
   },
   {
     slug: 'mount-pleasant-news',
+    commentOutletSlug: 'post-and-courier',
     name: 'Town of Mount Pleasant news',
     hubSlug: 'mount-pleasant',
     coverageHubs: ['mount-pleasant'],
@@ -363,7 +373,7 @@ export const COMMUNITY_OUTLETS: CommunityOutletSeed[] = [
     slug: 'the-state',
     name: 'The State',
     hubSlug: 'columbia',
-    coverageHubs: ['columbia'],
+    coverageHubs: ['columbia', 'lexington'],
     state: 'SC',
     kind: 'local_news',
     homepageUrl: 'https://www.thestate.com/',
@@ -386,6 +396,7 @@ export const COMMUNITY_OUTLETS: CommunityOutletSeed[] = [
   },
   {
     slug: 'abccolumbia',
+    commentOutletSlug: 'the-state',
     name: 'ABC Columbia',
     hubSlug: 'columbia',
     coverageHubs: ['columbia'],

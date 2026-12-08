@@ -55,6 +55,7 @@ type CommunityThread = {
   externalId: string;
   outletSlug: string;
   outletName: string;
+  sourceName?: string;
   hubSlug: string;
   title: string;
   summary?: string;
@@ -69,6 +70,7 @@ type CommunityDraft = {
   threadUrl: string;
   outletSlug: string;
   outletName: string;
+  sourceName?: string;
   participationMode: string;
   hubSlug: string;
   channelNumber: number;
@@ -76,13 +78,13 @@ type CommunityDraft = {
   draftText: string;
   editedText?: string;
   disclosureText?: string;
+  emailSubject?: string;
   copyText?: string;
   wordCount?: number;
   decision?: string;
   passed?: boolean;
   reasons?: string[];
   operatorStatus: string;
-  operatorStatusReason?: string;
   reviewNote?: string;
   mailId?: string;
   error?: string;
@@ -188,7 +190,7 @@ export default function CommunityPanel({ token }: { token: string }) {
     const all = overview?.drafts ?? [];
     if (!statusFilter) return all;
     if (statusFilter === 'reviewable') {
-      return all.filter((d) => d.operatorStatus === 'pending' && d.passed);
+      return all.filter((d) => d.operatorStatus === 'pending' && d.passed === false);
     }
     return all.filter((d) => d.operatorStatus === statusFilter);
   }, [overview, statusFilter]);
@@ -214,7 +216,7 @@ export default function CommunityPanel({ token }: { token: string }) {
   async function handleSync() {
     await runAction(
       'sync',
-      () => adminFetch(token, '/admin-api/community/sync', {}),
+      () => adminFetch(token, '/admin-api/community/sync', {}).then((sync) => ({ sync })),
       'Sync complete.',
     );
   }
@@ -222,7 +224,10 @@ export default function CommunityPanel({ token }: { token: string }) {
   async function handleGenerate() {
     await runAction(
       'generate',
-      () => adminFetch(token, '/admin-api/community/generate', { limit: 3 }),
+      () =>
+        adminFetch(token, '/admin-api/community/generate', { limit: 3 }).then((generate) => ({
+          generate,
+        })),
       'Draft pass complete.',
     );
   }
@@ -298,7 +303,15 @@ export default function CommunityPanel({ token }: { token: string }) {
   }
 
   async function handleCopy(draft: CommunityDraft) {
-    const text = draft.copyText || draft.editedText || draft.draftText;
+    const id = String(draft._id ?? '');
+    const live = draftEdits[id] ?? draft.editedText ?? draft.draftText;
+    const signature = draft.disclosureText ?? '';
+    const text =
+      draft.operatorStatus === 'pending'
+        ? signature && !live.includes(signature)
+          ? `${live}\n\n${signature}`
+          : live
+        : draft.copyText || live;
     try {
       await navigator.clipboard.writeText(text);
       setCopied(String(draft._id ?? ''));
@@ -476,7 +489,7 @@ export default function CommunityPanel({ token }: { token: string }) {
                 onChange={(e) => setStatusFilter(e.target.value)}
               >
                 <option value="pending">Pending</option>
-                <option value="reviewable">Pending · passed</option>
+                <option value="reviewable">Pending · policy blocked</option>
                 <option value="approved">Approved</option>
                 <option value="sent">Sent</option>
                 <option value="posted">Posted</option>
@@ -499,6 +512,7 @@ export default function CommunityPanel({ token }: { token: string }) {
                 const value =
                   draftEdits[id] ?? draft.editedText ?? draft.draftText ?? '';
                 const email = isEmailDraft(draft);
+                const outlet = outlets.find((o) => o.slug === draft.outletSlug);
                 return (
                   <div
                     key={id}
@@ -518,14 +532,16 @@ export default function CommunityPanel({ token }: { token: string }) {
                           <span className={`adm-badge ${communityStatusClass(draft.operatorStatus)}`}>
                             {communityStatusLabel(draft.operatorStatus)}
                           </span>
-                          {draft.passed === false ? (
+                          {draft.passed === false && !draftEdits[id] ? (
                             <span className="adm-badge err" style={{ marginLeft: 6 }}>
                               policy block
                             </span>
                           ) : null}
                         </div>
                         <div className="geo-hint" style={{ margin: '4px 0 0' }}>
-                          {draft.outletName} · {draft.hubSlug} ·{' '}
+                          {draft.outletName}
+                          {draft.sourceName ? ` (story via ${draft.sourceName})` : ''} ·{' '}
+                          {draft.hubSlug} ·{' '}
                           <a href={draft.threadUrl} target="_blank" rel="noreferrer">
                             {truncateText(draft.threadTitle, 110)}
                           </a>{' '}
@@ -552,6 +568,20 @@ export default function CommunityPanel({ token }: { token: string }) {
                         Signature: {draft.disclosureText}
                       </div>
                     ) : null}
+                    {email && outlet?.contactEmail ? (
+                      <div className="geo-hint" style={{ margin: 0 }}>
+                        To: <span className="mono">{outlet.contactEmail}</span>
+                        {draft.emailSubject ? ` · Subject: ${draft.emailSubject}` : ''}
+                      </div>
+                    ) : null}
+                    {!email && outlet?.submissionUrl ? (
+                      <div className="geo-hint" style={{ margin: 0 }}>
+                        Submit at{' '}
+                        <a href={outlet.submissionUrl} target="_blank" rel="noreferrer">
+                          {threadHost(outlet.submissionUrl)}
+                        </a>
+                      </div>
+                    ) : null}
                     {Array.isArray(draft.reasons) && draft.reasons.length > 0 ? (
                       <div className="geo-hint" style={{ margin: 0, color: 'var(--warm)' }}>
                         {draft.reasons.join(' · ')}
@@ -568,11 +598,11 @@ export default function CommunityPanel({ token }: { token: string }) {
                         <button
                           type="button"
                           className="geo-btn active"
-                          disabled={busy !== null || draft.passed === false}
+                          disabled={busy !== null || !canApproveDraft(draft) || !value.trim()}
                           onClick={() => void handleApprove(draft)}
                           title={
                             draft.passed === false
-                              ? 'Fix the text until the policy check passes, then approve'
+                              ? 'Approve your edited text; the server re-runs the full policy check'
                               : email
                                 ? 'Queue a real email from the resident’s @aitown.tv mailbox'
                                 : 'Approve and unlock the copy-ready text'
@@ -632,7 +662,11 @@ export default function CommunityPanel({ token }: { token: string }) {
                                 disabled={busy !== null}
                                 onClick={() => void handleReject(draft)}
                               >
-                                {busy === `reject:${id}` ? 'Rejecting…' : 'Confirm Reject'}
+                                {busy === `reject:${id}`
+                                  ? 'Rejecting…'
+                                  : email && draft.operatorStatus === 'approved'
+                                    ? 'Cancel Queued Email & Reject'
+                                    : 'Confirm Reject'}
                               </button>
                             </>
                           ) : null}
@@ -758,7 +792,9 @@ export default function CommunityPanel({ token }: { token: string }) {
                       {truncateText(thread.title, 90)}
                     </a>
                     <span className="geo-hint" style={{ display: 'block', margin: 0 }}>
-                      {thread.outletName} · {threadHost(thread.url)} · {communityAge(thread.publishedAt)}
+                      {thread.outletName}
+                      {thread.sourceName ? ` (via ${thread.sourceName})` : ''} ·{' '}
+                      {threadHost(thread.url)} · {communityAge(thread.publishedAt)}
                     </span>
                   </span>
                   <span className="mono">{thread.hubSlug}</span>
@@ -773,7 +809,8 @@ export default function CommunityPanel({ token }: { token: string }) {
             <div>
               <div className="adm-card-title">Outlet Registry</div>
               <div className="geo-hint" style={{ margin: 0 }}>
-                Verified participation channels only. Discovery-only feeds ground drafts.
+                Verified participation channels only. Discovery feeds route stories into the
+                outlet that can publish a reply.
               </div>
             </div>
             <span className="adm-badge">{outlets.length}</span>

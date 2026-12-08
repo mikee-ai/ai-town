@@ -27,7 +27,7 @@ verified outlet feeds ──► communityThreads ──► deterministic match �
 
 | Thing | Path |
 | --- | --- |
-| Outlet registry (real data + provenance) | `convex/geo/communityOutlets.ts` |
+| Outlet registry (real data + provenance + feed routes) | `convex/geo/communityOutlets.ts` |
 | Pure matching / drafting / safety rules | `convex/geo/communityLogic.ts` |
 | Convex handlers, actions, cron entry | `convex/geo/community.ts` |
 | Tables | `convex/geo/schema.ts` (`communityOutlets`, `communityThreads`, `communityDrafts`) |
@@ -47,9 +47,25 @@ and whether the outlet accepts comments or is discovery-only.
 - **Web forms:** Asheville Citizen Times, Charlotte Observer, Greenville News, Island Packet,
   The Herald (Rock Hill).
 - **Manual forums:** Reddit Carolinas town subs, City-Data Charlotte, Urban Planet Charlotte.
-- **Discovery-only feeds:** Asheville city news, Charlotte Ledger, Lake Norman Publications,
-  WSPA, Greenville Journal, Upstate Business Journal, Charleston City Paper, WCBD, Mount
-  Pleasant, ABC Columbia. These ground drafts but are not comment targets.
+- **Discovery feeds:** Asheville city news, Charlotte Ledger, Lake Norman Publications, WSPA,
+  Greenville Journal, Upstate Business Journal, Charleston City Paper, WCBD, Mount Pleasant,
+  ABC Columbia, plus The Post and Courier's own feed.
+
+A discovery feed can name a `commentOutletSlug`; its stories then route to the outlet that
+can actually publish a reply. Every hub with a live route today:
+
+| Story source | Comment outlet | Hubs served |
+| --- | --- | --- |
+| Mountain Xpress, Asheville city news | Mountain Xpress (email) | Asheville |
+| Charlotte Ledger, Lake Norman Publications | Charlotte Observer (web form) | Dilworth, Ballantyne, Monroe, Weddington, Lake Norman |
+| WSPA | Spartanburg Herald-Journal (email) | Spartanburg |
+| Greenville Journal, Upstate Business Journal | Greenville News (web form) | Greenville |
+| Post and Courier, Charleston City Paper, WCBD, Mount Pleasant | Post and Courier (email) | Charleston, Mount Pleasant, Summerville |
+| ABC Columbia | The State (email) | Columbia, Lexington |
+
+Twelve live feeds produce roughly 200 grounded stories per sync; each is bound to the
+comment outlet, with the original publisher kept as `sourceName` (shown as “story via …”).
+Beaufort/Bluffton and Fort Mill remain manual-intake only until a working feed exists.
 
 `localFeeds` now points at four verified Carolinas RSS feeds (Mountain Xpress, Charleston
 City Paper, Greenville Journal, WCBD) instead of the retired WUNC/WFAE endpoints.
@@ -60,7 +76,9 @@ City Paper, Greenville Journal, WCBD) instead of the retired WUNC/WFAE endpoints
 2. **Full Sweep** — seeds outlets if empty, syncs every live feed, drafts up to 3 comments,
    reconciles queued mail. Safe to run repeatedly.
 3. Review the **Draft Queue**:
-   - Edit the text if needed. The server re-runs the entire safety check on approval.
+   - Edit the text if needed — including a draft flagged “policy block”. The server re-runs
+     the safety lint *and* re-checks thread freshness, outlet coverage, and every rate cap on
+     approval.
    - **Approve & Queue Email** — queues one real email from the resident's `@aitown.tv`
      mailbox through Stalwart. The existing bounce brake applies.
    - **Approve (Copy Ready)** — for web forms and forums. Copy the text, post it yourself,
@@ -73,7 +91,8 @@ City Paper, Greenville Journal, WCBD) instead of the retired WUNC/WFAE endpoints
 ## Rules the server enforces
 
 - Only enabled outlets that accept comments and cover the resident's town.
-- 1 comment per character per 24 h, 3 per 7 days, one comment per thread fleet-wide.
+- 1 draft per character per 24 h, 3 per 7 days, one draft per thread fleet-wide; all caps
+  are re-checked at approval, not just at draft time.
 - Per-outlet cooldown (30 days for letters, 3–7 days for forums).
 - Draft must contain ≥2 tokens from the real story, a local anchor, and stay under the
   outlet word limit.
@@ -83,7 +102,11 @@ City Paper, Greenville Journal, WCBD) instead of the retired WUNC/WFAE endpoints
   victims, death/injury/displacement, suicide, medical advice, named legal cases.
 - Jaccard < 0.34 against the last 25 fleet drafts.
 - Every draft carries: `— <Name>, <Town> (AI Town TV resident; drafted with AI assistance)`.
-- `approveCommunityDraft` re-validates the edited text before it queues anything.
+- `approveCommunityDraft` re-validates the edited text *and* eligibility before it queues
+  anything. Rejecting an approved email cancels its queued Stalwart row before marking the
+  draft rejected; a message already sent can only be reconciled.
+- The queue pauses at 30 pending drafts so a week away does not create an unreviewable pile.
+  Stories older than 14 days are pruned once they have no live draft.
 
 ## API (admin token required)
 
@@ -115,7 +138,8 @@ Other routes: `GET /outlets`, `GET /threads`, `GET /drafts`, `POST /seed`, `POST
 ## Cron
 
 `community desk sweep` runs every 45 minutes (`convex/crons.ts`): seed if empty → sync real
-feeds → reconcile approved mail → draft ≤3 comments. It never sends mail and never posts.
+feeds → prune stale stories → reconcile approved mail → draft ≤3 comments (unless the pending
+queue is full). It never sends mail and never posts.
 
 ## Deliberately not automated
 

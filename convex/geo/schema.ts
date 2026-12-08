@@ -971,6 +971,7 @@ export const geoTables = {
     kind: v.string(), // 'local_news' | 'alt_weekly' | 'city_government' | 'forum'
     homepageUrl: v.string(),
     feedUrl: v.optional(v.string()),
+    commentOutletSlug: v.optional(v.string()),
     participationMode: v.string(), // 'email' | 'web_form' | 'forum'
     contactEmail: v.optional(v.string()),
     submissionUrl: v.optional(v.string()),
@@ -1000,6 +1001,7 @@ export const geoTables = {
     externalId: v.string(),
     outletSlug: v.string(),
     outletName: v.string(),
+    sourceName: v.optional(v.string()),
     hubSlug: v.string(),
     coverageHubs: v.array(v.string()),
     state: v.string(),
@@ -1029,6 +1031,7 @@ export const geoTables = {
     threadUrl: v.string(),
     outletSlug: v.string(),
     outletName: v.string(),
+    sourceName: v.optional(v.string()),
     participationMode: v.string(),
     hubSlug: v.string(),
     idx: v.number(),

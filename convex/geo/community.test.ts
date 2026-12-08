@@ -12,6 +12,7 @@ import {
   deriveResidentInterests,
   deriveThreadTopics,
   hubState,
+  isThreadTopicEligible,
   outletCoversHub,
   parseCommunityDraftResponse,
   pickThreadForResident,
@@ -24,6 +25,7 @@ import {
   type CommunityThreadLike,
 } from './communityLogic';
 import { deriveVoiceProfile } from './groundedPresenceLogic';
+import { canApproveDraft, summarizeSweep } from '../../src/geo/communityHelpers';
 
 type Doc = Record<string, any> & { _id: string };
 
@@ -351,6 +353,16 @@ describe('Community Desk outlet registry (real data)', () => {
     }
   });
 
+  test('every feed route points at an enabled comment outlet that covers its town', () => {
+    for (const source of COMMUNITY_OUTLETS.filter((o) => o.commentOutletSlug)) {
+      const target = communityOutletSeed(String(source.commentOutletSlug));
+      expect(target).toBeTruthy();
+      expect(target?.acceptsComments).toBe(true);
+      expect(target?.enabled).toBe(true);
+      expect(outletCoversHub(target!, source.hubSlug)).toBe(true);
+    }
+  });
+
   test('state mapping and coverage are correct', () => {
     expect(hubState('dilworth')).toBe('NC');
     expect(hubState('charleston')).toBe('SC');
@@ -515,6 +527,45 @@ describe('Community Desk matching + drafting rules', () => {
       limit: 5,
     });
     expect(picked.length).toBe(1);
+  });
+
+  test('a discovery feed routes its story to the outlet that can actually publish it', () => {
+    const source: CommunityOutletLike = communityOutletSeed('charlotte-ledger')!;
+    const target: CommunityOutletLike = communityOutletSeed('charlotte-observer')!;
+    const thread = buildThreadFromFeedItem({
+      outlet: source,
+      commentOutlet: target,
+      item: {
+        externalId: 'https://charlotteledger.substack.com/p/transit',
+        title: 'Charlotte transit plan would add bus lanes on Independence Boulevard',
+        summary: 'The plan also rebuilds two intersections near the school corridor.',
+        url: 'https://charlotteledger.substack.com/p/transit',
+        publishedAt: NOW - 3_600_000,
+      },
+    });
+    expect(thread?.outletSlug).toBe('charlotte-observer');
+    expect(thread?.outletName).toBe('Charlotte Observer');
+    expect(thread?.sourceName).toBe('The Charlotte Ledger');
+    // A discovery-only feed with no route produces no dead-end thread.
+    expect(
+      buildThreadFromFeedItem({
+        outlet: source,
+        item: {
+          externalId: 'https://charlotteledger.substack.com/p/transit',
+          title: 'Charlotte transit plan would add bus lanes on Independence Boulevard',
+          summary: '',
+          url: 'https://charlotteledger.substack.com/p/transit',
+          publishedAt: NOW,
+        },
+      }),
+    ).toBeNull();
+  });
+
+  test('missing-person stories are blocked before drafting', () => {
+    expect(sensitiveTopicLabel('Javell Rhodes went missing after work')).toBe('missing person');
+    expect(
+      isThreadTopicEligible('Missing woman last seen near the Ravenel Bridge'),
+    ).toBe(false);
   });
 
   test('sensitive topics are blocked before drafting', () => {
@@ -788,6 +839,165 @@ describe('Community Desk Convex handlers', () => {
     expect(updated.mailId).toBe(result.send.mailId);
     expect(outletDoc.contactEmail).toBe('letters@mountainx.com');
     expect(threadDocId).toBeTruthy();
+  });
+
+  test('rejecting an approved email cancels the queued Stalwart row', async () => {
+    await communityHandlers.seedOutlets(db, { nowMs: NOW });
+    db.insert('communityThreads', {
+      externalId: 'https://mountainx.com/news/river-flood-repair',
+      outletSlug: 'mountain-xpress',
+      outletName: 'Mountain Xpress',
+      hubSlug: 'asheville',
+      coverageHubs: ['asheville'],
+      state: 'NC',
+      title: 'Asheville approves river flood repair plan for Riverside Drive',
+      summary: 'Crews will rebuild the greenway and two culverts along the river.',
+      url: 'https://mountainx.com/news/river-flood-repair',
+      publishedAt: NOW - 1000,
+      topics: ['flooding', 'environment'],
+      status: 'open',
+      fetchedAt: NOW,
+    });
+    const draftId = db.insert('communityDrafts', {
+      draftKey: '110:https://mountainx.com/news/river-flood-repair',
+      threadExternalId: 'https://mountainx.com/news/river-flood-repair',
+      threadTitle: 'Asheville approves river flood repair plan for Riverside Drive',
+      threadUrl: 'https://mountainx.com/news/river-flood-repair',
+      outletSlug: 'mountain-xpress',
+      outletName: 'Mountain Xpress',
+      participationMode: 'email',
+      hubSlug: 'asheville',
+      idx: 0,
+      channelNumber: 110,
+      characterName: 'Nora Bell',
+      draftText:
+        'I live in Asheville and drive Riverside Drive most mornings, so the river flood repair is not abstract to me. As a nurse, I care about whether the clinic route stays open during the next storm. What is the first fix residents will actually see?',
+      disclosureText: '— Nora Bell, Asheville (AI Town TV resident; drafted with AI assistance)',
+      copyText: '',
+      wordCount: 44,
+      decision: 'approve_draft',
+      passed: true,
+      reasons: [],
+      operatorStatus: 'pending',
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    await communityHandlers.approveDraft(db, { draftId, reviewedBy: 'tester', nowMs: NOW });
+    expect(db.dump('stalwartOutbox')[0].status).toBe('queued');
+
+    const rejected: any = await communityHandlers.rejectDraft(db, {
+      draftId,
+      reviewedBy: 'tester',
+      reviewNote: 'wrong angle',
+      nowMs: NOW + 1000,
+    });
+    expect(rejected.cancelledMail).toBe(true);
+    expect(db.dump('stalwartOutbox')[0].status).toBe('cancelled');
+    expect((db.get(draftId) as any).operatorStatus).toBe('rejected');
+  });
+
+  test('approval refuses a stale thread even if the text passes the lint', async () => {
+    await communityHandlers.seedOutlets(db, { nowMs: NOW });
+    db.insert('communityThreads', {
+      externalId: 'https://mountainx.com/news/old-river-plan',
+      outletSlug: 'mountain-xpress',
+      outletName: 'Mountain Xpress',
+      hubSlug: 'asheville',
+      coverageHubs: ['asheville'],
+      state: 'NC',
+      title: 'Asheville approves river flood repair plan for Riverside Drive',
+      summary: 'Crews will rebuild the greenway and two culverts along the river.',
+      url: 'https://mountainx.com/news/old-river-plan',
+      publishedAt: NOW - 20 * 86_400_000,
+      topics: ['flooding'],
+      status: 'open',
+      fetchedAt: NOW,
+    });
+    const draftId = db.insert('communityDrafts', {
+      draftKey: '110:https://mountainx.com/news/old-river-plan',
+      threadExternalId: 'https://mountainx.com/news/old-river-plan',
+      threadTitle: 'Asheville approves river flood repair plan for Riverside Drive',
+      threadUrl: 'https://mountainx.com/news/old-river-plan',
+      outletSlug: 'mountain-xpress',
+      outletName: 'Mountain Xpress',
+      participationMode: 'email',
+      hubSlug: 'asheville',
+      idx: 0,
+      channelNumber: 110,
+      characterName: 'Nora Bell',
+      draftText:
+        'I live in Asheville and drive Riverside Drive most mornings, so the river flood repair is not abstract to me. As a nurse, I care about whether the clinic route stays open during the next storm. What is the first fix residents will actually see?',
+      disclosureText: '— Nora Bell, Asheville (AI Town TV resident; drafted with AI assistance)',
+      copyText: '',
+      wordCount: 44,
+      decision: 'approve_draft',
+      passed: true,
+      reasons: [],
+      operatorStatus: 'pending',
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    await expect(
+      communityHandlers.approveDraft(db, { draftId, reviewedBy: 'tester', nowMs: NOW }),
+    ).rejects.toThrow('no longer eligible');
+    expect(db.dump('stalwartOutbox')).toHaveLength(0);
+  });
+
+  test('direct sync/generate results summarize without reporting zeros', () => {
+    expect(summarizeSweep({ fetched: 194, inserted: 7, errors: [] })).toContain(
+      'Synced 194 thread(s), inserted 7',
+    );
+    expect(
+      summarizeSweep({ created: [{}, {}], paused: true, pending: 30 }),
+    ).toContain('drafted 2');
+    expect(canApproveDraft({ operatorStatus: 'pending' })).toBe(true);
+    expect(canApproveDraft({ operatorStatus: 'approved' })).toBe(false);
+  });
+
+  test('approval refuses an outlet that does not cover the resident', async () => {
+    await communityHandlers.seedOutlets(db, { nowMs: NOW });
+    db.insert('communityThreads', {
+      externalId: 'https://www.charlotteobserver.com/news/transit-plan',
+      outletSlug: 'charlotte-observer',
+      outletName: 'Charlotte Observer',
+      hubSlug: 'dilworth',
+      coverageHubs: ['dilworth'],
+      state: 'NC',
+      title: 'Charlotte council weighs new transit plan for Independence Boulevard',
+      summary: 'The plan would add bus-only lanes and rebuild two intersections.',
+      url: 'https://www.charlotteobserver.com/news/transit-plan',
+      publishedAt: NOW - 1000,
+      topics: ['transit'],
+      status: 'open',
+      fetchedAt: NOW,
+    });
+    const draftId = db.insert('communityDrafts', {
+      draftKey: '110:https://www.charlotteobserver.com/news/transit-plan',
+      threadExternalId: 'https://www.charlotteobserver.com/news/transit-plan',
+      threadTitle: 'Charlotte council weighs new transit plan for Independence Boulevard',
+      threadUrl: 'https://www.charlotteobserver.com/news/transit-plan',
+      outletSlug: 'charlotte-observer',
+      outletName: 'Charlotte Observer',
+      participationMode: 'web_form',
+      hubSlug: 'asheville',
+      idx: 0,
+      channelNumber: 110,
+      characterName: 'Nora Bell',
+      draftText:
+        'I live in Asheville and drive Independence Boulevard most mornings, so the transit plan is not abstract to me. As a nurse, I care about whether the clinic route stays open during construction. What is the first fix residents will actually see?',
+      disclosureText: '— Nora Bell, Asheville (AI Town TV resident; drafted with AI assistance)',
+      copyText: '',
+      wordCount: 45,
+      decision: 'approve_draft',
+      passed: true,
+      reasons: [],
+      operatorStatus: 'pending',
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    await expect(
+      communityHandlers.approveDraft(db, { draftId, reviewedBy: 'tester', nowMs: NOW }),
+    ).rejects.toThrow('outlet does not cover this town');
   });
 
   test('approving a web-form draft queues no email and exposes copy text', async () => {

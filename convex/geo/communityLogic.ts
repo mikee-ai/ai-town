@@ -32,6 +32,8 @@ export interface CommunityOutletLike {
   kind: string;
   homepageUrl: string;
   feedUrl?: string;
+  /** Discovery feed that routes into this outlet's letters/comments channel. */
+  commentOutletSlug?: string;
   participationMode: CommunityParticipationMode | string;
   contactEmail?: string;
   submissionUrl?: string;
@@ -50,6 +52,8 @@ export interface CommunityThreadLike {
   externalId: string;
   outletSlug: string;
   outletName: string;
+  /** Original publisher when a discovery feed routes to a different comment outlet. */
+  sourceName?: string;
   hubSlug: string;
   coverageHubs: string[];
   state: string;
@@ -128,6 +132,7 @@ export const MAX_DRAFTS_PER_THREAD = 1;
 export const DRAFT_OVERLAP_LIMIT = 0.34;
 export const MAX_BATCH_PER_OUTLET = 1;
 export const MAX_BATCH_PER_HUB = 2;
+export const MAX_PENDING_DRAFTS = 30;
 
 const DAY_MS = 86_400_000;
 
@@ -280,6 +285,10 @@ const SENSITIVE_TOPIC_PATTERNS: Array<{ label: string; re: RegExp }> = [
     re: /\b(killed|died|dead|fatal|injured|hospitalized|displaced)\b/i,
   },
   {
+    label: 'missing person',
+    re: /\b(went missing|missing (man|woman|teen|child|girl|boy|person)|runaway|disappeared|human remains)\b/i,
+  },
+  {
     label: 'suicide or self-harm',
     re: /\b(suicide|self-harm|overdose)\b/i,
   },
@@ -321,12 +330,12 @@ const FORBIDDEN_DRAFT_PATTERNS: Array<{ label: string; re: RegExp }> = [
   { label: 'emoji', re: /[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u },
   {
     label: 'unverified factual claim',
-    re: /\b(studies show|research proves|everyone knows|nobody wants|always|never)\b/i,
+    re: /\b(studies show|research proves|everyone knows|nobody wants)\b/i,
   },
 ];
 
 const INELIGIBLE_THREAD_TITLE =
-  /\b(letters? to the editor|obituar|death notice|classified|legal notice|public notice|voter guide|endorsement|election results|crime report|police blotter|arrest|missing person)\b/i;
+  /\b(letters? to the editor|obituar|death notice|classified|legal notice|public notice|voter guide|endorsement|election results|crime report|police blotter|arrest|missing person|missing (woman|man|teen|child|girl|boy)|went missing|runaway|human remains)\b/i;
 
 const LOCAL_ANCHOR_HINTS = [
   'neighborhood',
@@ -742,6 +751,18 @@ export function parseCommunityDraftResponse(raw: string, maxWords: number): stri
  * Deterministic fallback used when the LLM is offline. It never invents facts: it
  * reuses the story's own title tokens plus the resident's role and town.
  */
+const FALLBACK_VERB_TOKENS = new Set(
+  `approve approves approved weigh weighs weighed consider considers considered vote votes voted
+   plan plans planned launch launches launched open opens opened close closes closed bring brings
+   brought ring rings rang mark marks marked honor honors honored celebrate celebrates celebrated
+   hold holds held join joins joined seek seeks sought add adds added cut cuts cutting keep keeps
+   kept make makes made move moves moved name names named pick picks picked set sets setting start
+   starts started stop stops stopped win wins won fight fights fought push pushes pushed urge urges
+   urged ask asks asked tell tells told show shows showed warn warns warned report reports reported`
+    .split(/\s+/)
+    .filter(Boolean),
+);
+
 export function synthesizeCommunityDraft(args: {
   resident: CommunityResidentLike;
   thread: CommunityThreadLike;
@@ -749,7 +770,10 @@ export function synthesizeCommunityDraft(args: {
   voice: VoiceProfile;
 }): string {
   const { resident, thread, voice } = args;
-  const tokens = [...tokenSet(thread.title)].filter((t) => t.length >= 5);
+  // Skip headline verbs so the fallback says "the council detail", not "the approves detail".
+  const tokens = [...tokenSet(thread.title)].filter(
+    (t) => t.length >= 5 && !FALLBACK_VERB_TOKENS.has(t),
+  );
   const anchor = tokens[0] ?? 'this';
   const second = tokens[1] ?? 'the details';
   const templates =
@@ -902,9 +926,13 @@ export function validateCommunityDraft(args: {
 
 export function buildThreadFromFeedItem(args: {
   outlet: CommunityOutletLike;
+  /** Comment channel that covers the same town; defaults to the publisher itself. */
+  commentOutlet?: CommunityOutletLike;
   item: { externalId: string; title: string; summary: string; url: string; publishedAt: number };
 }): CommunityThreadLike | null {
-  const { outlet, item } = args;
+  const { outlet, commentOutlet, item } = args;
+  const target = commentOutlet ?? outlet;
+  if (!target.enabled || !target.acceptsComments) return null;
   if (!isThreadTopicEligible(item.title)) return null;
   if (sensitiveTopicLabel(item.title, item.summary)) return null;
   const url = (item.url ?? '').trim();
@@ -912,8 +940,9 @@ export function buildThreadFromFeedItem(args: {
   const hubSlug = outlet.hubSlug === 'network' ? 'network' : outlet.hubSlug;
   return {
     externalId: url,
-    outletSlug: outlet.slug,
-    outletName: outlet.name,
+    outletSlug: target.slug,
+    outletName: target.name,
+    ...(target.slug !== outlet.slug ? { sourceName: outlet.name } : {}),
     hubSlug,
     coverageHubs: [...(outlet.coverageHubs ?? [])],
     state: outlet.state,

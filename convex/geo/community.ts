@@ -30,7 +30,10 @@ import {
   deriveThreadTopics,
   isThreadFresh,
   isThreadTopicEligible,
+  MAX_PENDING_DRAFTS,
+  outletCoversHub,
   parseCommunityDraftResponse,
+  scoreThreadForResident,
   selectCommunityCandidates,
   sensitiveTopicLabel,
   synthesizeCommunityDraft,
@@ -69,6 +72,7 @@ function outletLike(doc: any): CommunityOutletLike {
     kind: String(doc.kind ?? 'local_news'),
     homepageUrl: String(doc.homepageUrl ?? ''),
     ...(doc.feedUrl ? { feedUrl: String(doc.feedUrl) } : {}),
+    ...(doc.commentOutletSlug ? { commentOutletSlug: String(doc.commentOutletSlug) } : {}),
     participationMode: String(doc.participationMode ?? 'web_form'),
     ...(doc.contactEmail ? { contactEmail: String(doc.contactEmail) } : {}),
     ...(doc.submissionUrl ? { submissionUrl: String(doc.submissionUrl) } : {}),
@@ -88,6 +92,7 @@ function threadLike(doc: any): CommunityThreadLike {
     externalId: String(doc.externalId ?? ''),
     outletSlug: String(doc.outletSlug ?? ''),
     outletName: String(doc.outletName ?? ''),
+    ...(doc.sourceName ? { sourceName: String(doc.sourceName) } : {}),
     hubSlug: String(doc.hubSlug ?? 'network'),
     coverageHubs: Array.isArray(doc.coverageHubs) ? doc.coverageHubs.map(String) : [],
     state: String(doc.state ?? 'BOTH'),
@@ -144,6 +149,7 @@ function seedDoc(seed: CommunityOutletSeed, nowMs: number) {
     kind: seed.kind,
     homepageUrl: seed.homepageUrl,
     ...(seed.feedUrl ? { feedUrl: seed.feedUrl } : {}),
+    ...(seed.commentOutletSlug ? { commentOutletSlug: seed.commentOutletSlug } : {}),
     participationMode: seed.participationMode,
     ...(seed.contactEmail ? { contactEmail: seed.contactEmail } : {}),
     ...(seed.submissionUrl ? { submissionUrl: seed.submissionUrl } : {}),
@@ -198,16 +204,7 @@ export const communityHandlers = {
     const hub = args.hubSlug?.trim().toLowerCase();
     return rows
       .filter((o) => (args.enabledOnly ? o.enabled : true))
-      .filter((o) => {
-        if (!hub) return true;
-        const coverage = Array.isArray(o.coverageHubs) ? o.coverageHubs : [];
-        if (coverage.includes('*') || coverage.includes(hub) || o.hubSlug === hub) return true;
-        if (o.hubSlug === 'network') {
-          const found = CAROLINAS_HUB_LOCATIONS.find((h) => h.slug === hub);
-          return o.state === 'BOTH' || (found ? found.state === o.state : false);
-        }
-        return false;
-      })
+      .filter((o) => (hub ? outletCoversHub(outletLike(o), hub) : true))
       .sort((a, b) => String(a.name).localeCompare(String(b.name)));
   },
 
@@ -230,13 +227,14 @@ export const communityHandlers = {
         await db.patch(existing._id, {
           outletSlug: thread.outletSlug,
           outletName: thread.outletName,
+          sourceName: thread.sourceName,
           hubSlug: thread.hubSlug,
           coverageHubs: thread.coverageHubs,
           state: thread.state,
           title: thread.title,
           summary: thread.summary,
           url: thread.url,
-          author: thread.author,
+          ...(thread.author ? { author: thread.author } : {}),
           publishedAt: thread.publishedAt,
           topics: thread.topics,
           status: thread.status,
@@ -248,6 +246,7 @@ export const communityHandlers = {
           externalId: thread.externalId,
           outletSlug: thread.outletSlug,
           outletName: thread.outletName,
+          ...(thread.sourceName ? { sourceName: thread.sourceName } : {}),
           hubSlug: thread.hubSlug,
           coverageHubs: thread.coverageHubs,
           state: thread.state,
@@ -478,7 +477,7 @@ export const communityHandlers = {
     if (draft.operatorStatus === 'sent' || draft.operatorStatus === 'posted') {
       throw new Error(`Conflict: draft ${args.draftId} already ${draft.operatorStatus}`);
     }
-    if (draft.operatorStatus === 'approved' && draft.mailId) {
+    if (draft.mailId) {
       throw new Error(`Conflict: draft ${args.draftId} already queued as ${draft.mailId}`);
     }
 
@@ -508,11 +507,25 @@ export const communityHandlers = {
       .query('communityDrafts')
       .withIndex('createdAt')
       .order('desc')
-      .take(40);
+      .take(80);
     const recentFleetTexts = recentRows
       .filter((d) => String(d._id) !== String(draft._id) && d.operatorStatus !== 'rejected')
       .map((d) => String(d.draftText ?? ''))
       .slice(0, 25);
+
+    // Re-check the whole send: freshness, coverage, thread status, and every rate cap.
+    const eligibility = scoreThreadForResident({
+      resident: residentData,
+      outlet,
+      thread,
+      drafts: recentRows
+        .filter((d) => String(d._id) !== String(draft._id))
+        .map(draftLike),
+      nowMs,
+    });
+    if (eligibility.blocked) {
+      throw new Error(`Draft is no longer eligible: ${eligibility.blocked}`);
+    }
 
     const check = validateCommunityDraft({
       draftText,
@@ -608,7 +621,28 @@ export const communityHandlers = {
     if (draft.operatorStatus === 'sent' || draft.operatorStatus === 'posted') {
       throw new Error(`Conflict: draft ${args.draftId} already ${draft.operatorStatus}`);
     }
+    if (draft.operatorStatus === 'rejected') {
+      throw new Error(`Conflict: draft ${args.draftId} already rejected`);
+    }
     const reviewedBy = (args.reviewedBy ?? 'operator').trim() || 'operator';
+    let cancelledMail = false;
+    if (draft.mailId) {
+      const outbox: any = await db
+        .query('stalwartOutbox')
+        .withIndex('mailId', (q) => q.eq('mailId', draft.mailId))
+        .first();
+      if (outbox?.status === 'sent') {
+        throw new Error('Conflict: the email already sent; reconcile it instead of rejecting');
+      }
+      if (outbox && (outbox.status === 'queued' || outbox.status === 'claimed')) {
+        await db.patch(outbox._id, {
+          status: 'cancelled',
+          error: 'cancelled by operator before send',
+          updatedAt: nowMs,
+        } as any);
+        cancelledMail = true;
+      }
+    }
     const patch: Record<string, any> = {
       operatorStatus: 'rejected',
       reviewedBy,
@@ -627,10 +661,14 @@ export const communityHandlers = {
       idx: draft.idx,
       channelNumber: draft.channelNumber,
       characterName: draft.characterName,
-      details: { draftId: String(draft._id), outletSlug: draft.outletSlug },
+      details: { draftId: String(draft._id), outletSlug: draft.outletSlug, cancelledMail },
       createdAt: nowMs,
     });
-    return { ok: true as const, draft: { ...draft, ...patch, _id: String(draft._id) } };
+    return {
+      ok: true as const,
+      draft: { ...draft, ...patch, _id: String(draft._id) },
+      cancelledMail,
+    };
   },
 
   async markDraftPosted(
@@ -971,6 +1009,7 @@ export const insertDraft = internalMutation({
     threadUrl: v.string(),
     outletSlug: v.string(),
     outletName: v.string(),
+    sourceName: v.optional(v.string()),
     participationMode: v.string(),
     hubSlug: v.string(),
     idx: v.number(),
@@ -1011,6 +1050,7 @@ export const insertDraft = internalMutation({
       threadUrl: args.threadUrl,
       outletSlug: args.outletSlug,
       outletName: args.outletName,
+      ...(args.sourceName ? { sourceName: args.sourceName } : {}),
       participationMode: args.participationMode,
       hubSlug: args.hubSlug,
       idx: args.idx,
@@ -1033,6 +1073,42 @@ export const insertDraft = internalMutation({
   },
 });
 
+export const countPendingDrafts = internalQuery({
+  args: {},
+  handler: async (ctx) => {
+    const rows = await ctx.db
+      .query('communityDrafts')
+      .withIndex('statusTime', (q) => q.eq('operatorStatus', 'pending'))
+      .take(MAX_PENDING_DRAFTS + 1);
+    return rows.length;
+  },
+});
+
+/** Drop discovered stories older than the 14-day window; drafts keep their own copy. */
+export const pruneCommunity = internalMutation({
+  args: { nowMs: v.optional(v.number()) },
+  handler: async (ctx, args) => {
+    const nowMs = args.nowMs ?? Date.now();
+    const cutoff = nowMs - 14 * DAY_MS;
+    const stale = await ctx.db
+      .query('communityThreads')
+      .withIndex('publishedAt', (q) => q.lt('publishedAt', cutoff))
+      .take(100);
+    let deleted = 0;
+    for (const row of stale) {
+      // Keep stories that still have a live draft so an operator can approve or reject it.
+      const liveDrafts = await ctx.db
+        .query('communityDrafts')
+        .withIndex('thread', (q) => q.eq('threadExternalId', String(row.externalId)))
+        .take(5);
+      if (liveDrafts.some((d) => d.operatorStatus !== 'rejected')) continue;
+      await ctx.db.delete(row._id);
+      deleted += 1;
+    }
+    return { ok: true as const, deleted };
+  },
+});
+
 /* ------------------------------------------------------------------ */
 /* Actions: live feed sync + draft generation                          */
 /* ------------------------------------------------------------------ */
@@ -1050,6 +1126,9 @@ export interface CommunitySyncResult {
 
 async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncResult> {
   const outletDocs: any[] = await ctx.runQuery((internal.geo as any).community.getOutletsInternal, {});
+  const outletBySlug = new Map(
+    outletDocs.map((doc) => [String(doc.slug ?? ''), outletLike(doc)] as const),
+  );
   const errors: string[] = [];
   const outletStatuses: Record<string, { ok: boolean; count: number; error?: string }> = {};
   const threads = new Map<string, CommunityThreadLike>();
@@ -1063,6 +1142,26 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
     if (!url) {
       outletStatuses[outlet.slug] = { ok: false, count: 0, error: 'invalid feed URL' };
       errors.push(`${outlet.slug}: invalid feed URL`);
+      continue;
+    }
+    const commentOutlet = outlet.commentOutletSlug
+      ? outletBySlug.get(outlet.commentOutletSlug)
+      : undefined;
+    if (outlet.commentOutletSlug && !commentOutlet) {
+      outletStatuses[outlet.slug] = {
+        ok: false,
+        count: 0,
+        error: `comment outlet missing: ${outlet.commentOutletSlug}`,
+      };
+      errors.push(`${outlet.slug}: comment outlet missing`);
+      continue;
+    }
+    if (commentOutlet && (!commentOutlet.enabled || !commentOutlet.acceptsComments)) {
+      outletStatuses[outlet.slug] = {
+        ok: false,
+        count: 0,
+        error: `comment outlet disabled: ${commentOutlet.slug}`,
+      };
       continue;
     }
     try {
@@ -1079,7 +1178,11 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
       const items = parseRssOrAtom(raw, url, nowMs);
       let count = 0;
       for (const item of items) {
-        const thread = buildThreadFromFeedItem({ outlet, item });
+        const thread = buildThreadFromFeedItem({
+          outlet,
+          ...(commentOutlet ? { commentOutlet } : {}),
+          item,
+        });
         if (!thread) continue;
         threads.set(thread.externalId, thread);
         count += 1;
@@ -1119,6 +1222,8 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
 interface GenerateResult {
   ok: true;
   candidates: number;
+  paused?: boolean;
+  pending?: number;
   created: Array<{
     draftId: string;
     channelNumber: number;
@@ -1138,6 +1243,20 @@ async function runCommunityGenerate(
   ctx: any,
   opts: { limit: number; hubSlug?: string; nowMs: number },
 ): Promise<GenerateResult> {
+  const pending = Number(
+    await ctx.runQuery((internal.geo as any).community.countPendingDrafts, {}),
+  );
+  if (pending >= MAX_PENDING_DRAFTS) {
+    return {
+      ok: true,
+      candidates: 0,
+      created: [],
+      skipped: [],
+      errors: [],
+      paused: true,
+      pending,
+    };
+  }
   const candidates: CommunityCandidate[] = await ctx.runQuery(
     (internal.geo as any).community.getDraftCandidatesInternal,
     { limit: opts.limit, hubSlug: opts.hubSlug, nowMs: opts.nowMs },
@@ -1228,6 +1347,7 @@ async function runCommunityGenerate(
       threadUrl: thread.url,
       outletSlug: outlet.slug,
       outletName: outlet.name,
+      ...(thread.sourceName ? { sourceName: thread.sourceName } : {}),
       participationMode: outlet.participationMode,
       hubSlug: resident.hubSlug,
       idx: resident.idx,
@@ -1312,6 +1432,14 @@ export const communityTick = internalAction({
       out.syncError = err instanceof Error ? err.message : String(err);
     }
     try {
+      out.prune = await ctx.runMutation(
+        (internal.geo as any).community.pruneCommunity,
+        { nowMs },
+      );
+    } catch (err) {
+      out.pruneError = err instanceof Error ? err.message : String(err);
+    }
+    try {
       out.reconcile = await ctx.runMutation(
         (internal.geo as any).community.reconcileDraftStatuses,
         { nowMs },
@@ -1339,6 +1467,10 @@ export const communitySweep = action({
       {},
     );
     const sync = await runCommunitySync(ctx, nowMs);
+    const prune = await ctx.runMutation(
+      (internal.geo as any).community.pruneCommunity,
+      { nowMs },
+    );
     const generate = await runCommunityGenerate(ctx, {
       limit: clamp(args.limit ?? 3, 1, MAX_CANDIDATES_PER_RUN),
       hubSlug: args.hubSlug,
@@ -1348,6 +1480,6 @@ export const communitySweep = action({
       (internal.geo as any).community.reconcileDraftStatuses,
       { nowMs },
     );
-    return { ok: true, seed, sync, generate, reconcile };
+    return { ok: true, seed, sync, prune, generate, reconcile };
   },
 });
