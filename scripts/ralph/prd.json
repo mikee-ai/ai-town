@@ -37,7 +37,7 @@
       ],
       "priority": 2,
       "passes": false,
-      "notes": "CLAIMED agent-buffy-8f21 2026-12-08T15:19:14Z"
+      "notes": "CLAIMED agent-buffy-8f21 2026-12-08T15:19:14Z | PARTIAL 2026-12-08T15:22:54Z — the pure half is green: src/geo/stage3d/vehicles.ts ships Lane/prepareLane/sampleLane/crossTrackError/laneLateral, VehicleBody + integrateBicycleModel + purePursuitSteer + clearanceAhead + stepVehicles (dock phases, clearance braking, pure-pursuit steering, bicycle integration, pairwise impulse exchange at restitution 0.2) and spawnVehicle/spawnDeliveryRun (dwell 20-40 s, deterministic from the run seed). vehicles.test.ts 6/6: pure-pursuit 1.5 m -> <= 0.2 m in 3 s, turn radius == wheelBase/tan(steer) within 5 % with monotonic yaw, stops behind a crossing walker and resumes, 10 s determinism, median <= 0.03 ms/frame with 3 vans, dock dwell + despawn. stage3d.test.ts 74/74, tsc 0 errors, build OK. NOT DONE, so passes stays false: scenes.ts lane-polyline/dock authoring from the hub street data, renderer.ts + next/StageNextRenderer.ts (van mesh, rotating wheels, brake/tail quads) and the Cinema browser proof. Placed in its own module rather than physics.ts because physics.ts/renderer.ts were being edited by peers at claim time. | CLAIM RELEASED agent-buffy-8f21 2026-12-08T15:22:54Z"
     },
     {
       "id": "US-003",
