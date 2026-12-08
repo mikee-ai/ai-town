@@ -956,4 +956,163 @@ export const geoTables = {
     .index('sourceTime', ['source', 'publishedAt'])
     .index('hubTime', ['hubSlug', 'publishedAt'])
     .index('publishedAt', ['publishedAt']),
+
+  /**
+   * Community Desk: real Carolinas outlets with a verified participation channel.
+   * `coverageHubs` lets one metro newsroom serve several town hubs; `['*']` = statewide.
+   * `acceptsComments=false` rows are discovery-only feeds that ground drafts.
+   */
+  communityOutlets: defineTable({
+    slug: v.string(),
+    name: v.string(),
+    hubSlug: v.string(),
+    coverageHubs: v.array(v.string()),
+    state: v.string(), // 'NC' | 'SC' | 'BOTH'
+    kind: v.string(), // 'local_news' | 'alt_weekly' | 'city_government' | 'forum'
+    homepageUrl: v.string(),
+    feedUrl: v.optional(v.string()),
+    participationMode: v.string(), // 'email' | 'web_form' | 'forum'
+    contactEmail: v.optional(v.string()),
+    submissionUrl: v.optional(v.string()),
+    guidelinesUrl: v.optional(v.string()),
+    guidelinesSummary: v.string(),
+    maxWords: v.number(),
+    cooldownDays: v.number(),
+    topics: v.array(v.string()),
+    acceptsComments: v.boolean(),
+    disclosureRequired: v.boolean(),
+    verifiedAt: v.number(),
+    enabled: v.boolean(),
+    notes: v.string(),
+    sourceUrl: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('slug', ['slug'])
+    .index('hub', ['hubSlug'])
+    .index('enabled', ['enabled']),
+
+  /**
+   * Community Desk: real local stories / forum threads, deduped by canonical URL.
+   * Kept for 14 days; `coverageHubs` is copied from the outlet at ingest time.
+   */
+  communityThreads: defineTable({
+    externalId: v.string(),
+    outletSlug: v.string(),
+    outletName: v.string(),
+    hubSlug: v.string(),
+    coverageHubs: v.array(v.string()),
+    state: v.string(),
+    title: v.string(),
+    summary: v.string(),
+    url: v.string(),
+    author: v.optional(v.string()),
+    publishedAt: v.number(),
+    topics: v.array(v.string()),
+    status: v.string(), // 'open' | 'closed'
+    fetchedAt: v.number(),
+  })
+    .index('externalId', ['externalId'])
+    .index('hubTime', ['hubSlug', 'publishedAt'])
+    .index('outletTime', ['outletSlug', 'publishedAt'])
+    .index('publishedAt', ['publishedAt']),
+
+  /**
+   * Community Desk: one in-voice comment draft per resident/thread, gated by an operator.
+   * Email outlets enqueue through `stalwartOutbox`; web/forum outlets expose copy-ready
+   * text and are marked posted by hand. `operatorStatus` is the source of truth.
+   */
+  communityDrafts: defineTable({
+    draftKey: v.string(),
+    threadExternalId: v.string(),
+    threadTitle: v.string(),
+    threadUrl: v.string(),
+    outletSlug: v.string(),
+    outletName: v.string(),
+    participationMode: v.string(),
+    hubSlug: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    characterName: v.string(),
+    draftText: v.string(),
+    editedText: v.optional(v.string()),
+    disclosureText: v.string(),
+    emailSubject: v.optional(v.string()),
+    emailBody: v.optional(v.string()),
+    copyText: v.string(),
+    wordCount: v.number(),
+    decision: v.string(), // 'approve_draft' | 'rewrite' | 'delay' | 'skip'
+    passed: v.boolean(),
+    reasons: v.array(v.string()),
+    operatorStatus: v.string(), // 'pending' | 'approved' | 'rejected' | 'posted' | 'sent' | 'failed'
+    reviewedBy: v.optional(v.string()),
+    reviewedAt: v.optional(v.number()),
+    reviewNote: v.optional(v.string()),
+    approvedBy: v.optional(v.string()),
+    approvedAt: v.optional(v.number()),
+    sentAt: v.optional(v.number()),
+    postedAt: v.optional(v.number()),
+    postedBy: v.optional(v.string()),
+    mailId: v.optional(v.string()),
+    commId: v.optional(v.string()),
+    error: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+  })
+    .index('draftKey', ['draftKey'])
+    .index('statusTime', ['operatorStatus', 'createdAt'])
+    .index('character', ['channelNumber', 'createdAt'])
+    .index('thread', ['threadExternalId', 'createdAt'])
+    .index('outlet', ['outletSlug', 'createdAt'])
+    .index('createdAt', ['createdAt']),
+
+  /**
+   * In-world internet: a fictional publication. Blogs, the simulated subreddit,
+   * the photo feed and the local paper are all sites (kind discriminators).
+   * Unit 1 seeds exactly one: the pinned `dilworth-porch` blog.
+   */
+  webSites: defineTable({
+    hubSlug: v.string(),
+    hubName: v.string(),
+    slug: v.string(),
+    kind: v.string(), // 'blog' | 'subreddit' | 'photos' | 'news'
+    title: v.string(),
+    tagline: v.string(),
+    ownerChannelNumber: v.optional(v.number()),
+    ownerName: v.optional(v.string()),
+    createdAt: v.number(),
+  })
+    .index('hub', ['hubSlug', 'kind'])
+    .index('slug', ['slug'])
+    .index('owner', ['ownerChannelNumber']),
+
+  /**
+   * One thing published on an in-world site. Comments are a separate table (unit 2),
+   * so ranking and counters stay simple. `commentCount`/`score` default to 0 so
+   * unit 2 needs no migration of this table.
+   */
+  webPosts: defineTable({
+    siteSlug: v.string(),
+    siteKind: v.string(),
+    hubSlug: v.string(),
+    hubName: v.string(),
+    authorChannelNumber: v.number(),
+    authorName: v.string(),
+    authorHandle: v.string(),
+    title: v.optional(v.string()),
+    body: v.string(),
+    placeKey: v.optional(v.string()),
+    placeName: v.optional(v.string()),
+    simMinute: v.number(),
+    createdAt: v.number(),
+    sourceKind: v.optional(v.string()), // 'localFeed' | 'townEvent' | 'geoArc' | 'none'
+    sourceId: v.optional(v.string()),
+    commentCount: v.number(),
+    score: v.number(),
+    pinned: v.optional(v.boolean()),
+  })
+    .index('site', ['siteSlug', 'createdAt'])
+    .index('author', ['authorChannelNumber', 'createdAt'])
+    .index('hub', ['hubSlug', 'createdAt'])
+    .index('by_slug', ['siteSlug', 'simMinute']),
 };

@@ -17,6 +17,7 @@ import {
   type LiveGpsFix,
 } from '../../convex/geo/locationHistoryLogic';
 import AutonomyMailPanel from './AutonomyMailPanel';
+import CommunityPanel from './CommunityPanel';
 import {
   buildStalwartReplyPayload,
   formatReplySubject,
@@ -645,7 +646,7 @@ export default function AdminConsole({
   const [allowlistDraft, setAllowlistDraft] = useState('');
   const [flash, setFlash] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const [busyAction, setBusyAction] = useState<string | null>(null);
-  const [adminView, setAdminView] = useState<'identity' | 'autonomy'>('identity');
+  const [adminView, setAdminView] = useState<'identity' | 'autonomy' | 'community'>('identity');
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -2009,6 +2010,14 @@ export default function AdminConsole({
           </button>
           <button
             type="button"
+            className={`geo-btn${adminView === 'community' ? ' active' : ''}`}
+            onClick={() => setAdminView('community')}
+            title="Real Carolinas stories, in-voice drafts, and approved comments from each resident’s @aitown.tv mailbox"
+          >
+            Community Desk
+          </button>
+          <button
+            type="button"
             className="geo-btn"
             disabled={busyAction !== null}
             onClick={handleSyncAllDevices}
@@ -2075,6 +2084,8 @@ export default function AdminConsole({
 
       {adminView === 'autonomy' ? (
         <AutonomyMailPanel token={token} initialChannel={selectedCh} />
+      ) : adminView === 'community' ? (
+        <CommunityPanel token={token} />
       ) : (
       <div className="adm-workspace">
         {/* Left pane: 1,620-resident searchable/filterable roster */}

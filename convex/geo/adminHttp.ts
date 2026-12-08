@@ -1802,4 +1802,219 @@ export function registerAdminHttpRoutes(http: HttpRouter): void {
       });
     }),
   });
+
+  /* ==================== COMMUNITY DESK (real-world comments) ==================== */
+
+  http.route({
+    path: '/admin-api/community/overview',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const hubSlug =
+        (url.searchParams.get('hub') ?? url.searchParams.get('hubSlug') ?? '').trim() || undefined;
+      const limitRaw = url.searchParams.get('limit');
+      const parsedLimit =
+        limitRaw !== null && limitRaw.trim() !== '' ? Number(limitRaw) : Number.NaN;
+      return ctx.runQuery((api.geo as any).community.communityOverview, {
+        token,
+        hubSlug,
+        limit: Number.isFinite(parsedLimit) ? Math.floor(parsedLimit) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/community/outlets',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const hubSlug =
+        (url.searchParams.get('hub') ?? url.searchParams.get('hubSlug') ?? '').trim() || undefined;
+      const enabled = (url.searchParams.get('enabled') ?? '').trim().toLowerCase();
+      return ctx.runQuery((api.geo as any).community.listCommunityOutlets, {
+        token,
+        hubSlug,
+        enabledOnly: enabled === '1' || enabled === 'true',
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/community/threads',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const hubSlug =
+        (url.searchParams.get('hub') ?? url.searchParams.get('hubSlug') ?? '').trim() || undefined;
+      const limitRaw = url.searchParams.get('limit');
+      const parsedLimit =
+        limitRaw !== null && limitRaw.trim() !== '' ? Number(limitRaw) : Number.NaN;
+      return ctx.runQuery((api.geo as any).community.listCommunityThreads, {
+        token,
+        hubSlug,
+        limit: Number.isFinite(parsedLimit) ? Math.floor(parsedLimit) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/community/drafts',
+    method: 'GET',
+    handler: withAdminAuth((ctx, _req, token, url) => {
+      const status =
+        (url.searchParams.get('status') ?? url.searchParams.get('operatorStatus') ?? '').trim() ||
+        undefined;
+      const chRaw = url.searchParams.get('ch') ?? url.searchParams.get('channelNumber');
+      const ch = chRaw !== null && chRaw.trim() !== '' ? Number(chRaw) : Number.NaN;
+      const limitRaw = url.searchParams.get('limit');
+      const parsedLimit =
+        limitRaw !== null && limitRaw.trim() !== '' ? Number(limitRaw) : Number.NaN;
+      return ctx.runQuery((api.geo as any).community.listCommunityDrafts, {
+        token,
+        operatorStatus: status,
+        channelNumber: Number.isFinite(ch) ? Math.floor(ch) : undefined,
+        limit: Number.isFinite(parsedLimit) ? Math.floor(parsedLimit) : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/community/seed',
+    method: 'POST',
+    handler: withAdminAuth((ctx, _req, token) =>
+      ctx.runMutation((api.geo as any).community.seedCommunityOutlets, { token }),
+    ),
+  });
+
+  http.route({
+    path: '/admin-api/community/sync',
+    method: 'POST',
+    handler: withAdminAuth((ctx, _req, token) =>
+      ctx.runAction((api.geo as any).community.syncCommunityThreads, { token }),
+    ),
+  });
+
+  http.route({
+    path: '/admin-api/community/generate',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const limit = body.limit !== undefined ? Number(body.limit) : undefined;
+      const hubSlug =
+        typeof body.hubSlug === 'string' && body.hubSlug.trim()
+          ? body.hubSlug.trim()
+          : undefined;
+      return ctx.runAction((api.geo as any).community.generateCommunityDrafts, {
+        token,
+        limit: Number.isFinite(limit) ? limit : undefined,
+        hubSlug,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/community/sweep',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const limit = body.limit !== undefined ? Number(body.limit) : undefined;
+      const hubSlug =
+        typeof body.hubSlug === 'string' && body.hubSlug.trim()
+          ? body.hubSlug.trim()
+          : undefined;
+      return ctx.runAction((api.geo as any).community.communitySweep, {
+        token,
+        limit: Number.isFinite(limit) ? limit : undefined,
+        hubSlug,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/community/approve',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const draftId = typeof body.draftId === 'string' ? body.draftId.trim() : '';
+      if (!draftId) throw new Error('draftId is required');
+      return ctx.runMutation((api.geo as any).community.approveCommunityDraft, {
+        token,
+        draftId,
+        editedText: typeof body.editedText === 'string' ? body.editedText : undefined,
+        reviewedBy: typeof body.reviewedBy === 'string' ? body.reviewedBy : undefined,
+        reviewNote: typeof body.reviewNote === 'string' ? body.reviewNote : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/community/reject',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const draftId = typeof body.draftId === 'string' ? body.draftId.trim() : '';
+      if (!draftId) throw new Error('draftId is required');
+      return ctx.runMutation((api.geo as any).community.rejectCommunityDraft, {
+        token,
+        draftId,
+        reviewNote: typeof body.reviewNote === 'string' ? body.reviewNote : undefined,
+        reviewedBy: typeof body.reviewedBy === 'string' ? body.reviewedBy : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/community/mark-posted',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const draftId = typeof body.draftId === 'string' ? body.draftId.trim() : '';
+      if (!draftId) throw new Error('draftId is required');
+      return ctx.runMutation((api.geo as any).community.markCommunityDraftPosted, {
+        token,
+        draftId,
+        postedBy: typeof body.postedBy === 'string' ? body.postedBy : undefined,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/community/outlet',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const slug = typeof body.slug === 'string' ? body.slug.trim() : '';
+      if (!slug) throw new Error('slug is required');
+      if (typeof body.enabled !== 'boolean') throw new Error('enabled must be a boolean');
+      return ctx.runMutation((api.geo as any).community.setCommunityOutletEnabled, {
+        token,
+        slug,
+        enabled: body.enabled,
+      });
+    }),
+  });
+
+  http.route({
+    path: '/admin-api/community/threads',
+    method: 'POST',
+    handler: withAdminAuth(async (ctx, req, token) => {
+      const body = await parseJsonBody(req);
+      const outletSlug = typeof body.outletSlug === 'string' ? body.outletSlug.trim() : '';
+      const title = typeof body.title === 'string' ? body.title.trim() : '';
+      const url = typeof body.url === 'string' ? body.url.trim() : '';
+      if (!outletSlug) throw new Error('outletSlug is required');
+      if (!title) throw new Error('title is required');
+      if (!url) throw new Error('url is required');
+      const publishedAtRaw = body.publishedAt !== undefined ? Number(body.publishedAt) : undefined;
+      return ctx.runMutation((api.geo as any).community.addCommunityThread, {
+        token,
+        outletSlug,
+        title,
+        summary: typeof body.summary === 'string' ? body.summary : undefined,
+        url,
+        author: typeof body.author === 'string' ? body.author : undefined,
+        publishedAt:
+          publishedAtRaw !== undefined && Number.isFinite(publishedAtRaw)
+            ? publishedAtRaw
+            : undefined,
+      });
+    }),
+  });
 }

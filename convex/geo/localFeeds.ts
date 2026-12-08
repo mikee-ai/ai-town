@@ -25,7 +25,8 @@ export const DEFAULT_FEED_UPSTREAM_URLS: Record<FeedSource, string> = {
   nws: 'https://api.weather.gov/alerts/active?area=NC,SC',
   ncdot: 'https://eapps.ncdot.gov/services/traffic-prod/v1/incidents/?recent=true',
   scdot: 'https://www.511sc.org/api/v2/get/incidents',
-  rss: 'https://www.wunc.org/rss.xml,https://www.wfae.org/rss.xml',
+  // Verified 2026-12-08 from this host; WUNC/WFAE retired their public RSS endpoints.
+  rss: 'https://mountainx.com/feed/,https://charlestoncitypaper.com/feed/,https://greenvillejournal.com/feed/,https://www.counton2.com/feed/',
 };
 
 const ENV_KEY_BY_SOURCE: Record<FeedSource, string> = {

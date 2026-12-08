@@ -1,0 +1,989 @@
+import { beforeEach, describe, expect, test } from 'bun:test';
+import { communityHandlers } from './community';
+import {
+  COMMUNITY_OUTLETS,
+  communityOutletSeed,
+} from './communityOutlets';
+import {
+  buildCommunityDraftMessages,
+  buildThreadFromFeedItem,
+  composeCommunityPayload,
+  composeDisclosure,
+  deriveResidentInterests,
+  deriveThreadTopics,
+  hubState,
+  outletCoversHub,
+  parseCommunityDraftResponse,
+  pickThreadForResident,
+  selectCommunityCandidates,
+  sensitiveTopicLabel,
+  synthesizeCommunityDraft,
+  validateCommunityDraft,
+  type CommunityOutletLike,
+  type CommunityResidentLike,
+  type CommunityThreadLike,
+} from './communityLogic';
+import { deriveVoiceProfile } from './groundedPresenceLogic';
+
+type Doc = Record<string, any> & { _id: string };
+
+const INDEXES: Record<string, Record<string, string[]>> = {
+  communityOutlets: { slug: ['slug'], hub: ['hubSlug'], enabled: ['enabled'] },
+  communityThreads: {
+    externalId: ['externalId'],
+    hubTime: ['hubSlug', 'publishedAt'],
+    outletTime: ['outletSlug', 'publishedAt'],
+    publishedAt: ['publishedAt'],
+  },
+  communityDrafts: {
+    draftKey: ['draftKey'],
+    statusTime: ['operatorStatus', 'createdAt'],
+    character: ['channelNumber', 'createdAt'],
+    thread: ['threadExternalId', 'createdAt'],
+    outlet: ['outletSlug', 'createdAt'],
+    createdAt: ['createdAt'],
+  },
+  townsfolk: {
+    channel: ['channelNumber'],
+    hubIdx: ['hubSlug', 'idx'],
+    hub: ['hubSlug'],
+  },
+  hubs: { slug: ['slug'] },
+  stalwartOutbox: {
+    status: ['status'],
+    channelCreatedAt: ['channelNumber', 'createdAt'],
+    mailId: ['mailId'],
+    createdAt: ['createdAt'],
+    statusCreatedAt: ['status', 'createdAt'],
+  },
+  stalwartBrakeState: { key: ['key'] },
+  characterComms: {
+    character: ['hubSlug', 'idx', 'createdAt'],
+    channelNum: ['channelNumber', 'createdAt'],
+    outbox: ['channel', 'status', 'createdAt'],
+    statusTime: ['status', 'createdAt'],
+    createdAt: ['createdAt'],
+  },
+  adminAuditLog: {
+    recent: ['createdAt'],
+    character: ['hubSlug', 'idx', 'createdAt'],
+    channel: ['channelNumber', 'createdAt'],
+  },
+  operatorAlerts: {
+    statusTime: ['status', 'updatedAt'],
+    channelCategory: ['channelNumber', 'category', 'status'],
+  },
+};
+
+class FakeQuery {
+  private predicates: Array<(doc: Doc) => boolean> = [];
+  private sortFields: string[] = [];
+  private dir: 1 | -1 = 1;
+
+  constructor(
+    private readonly db: FakeDb,
+    private readonly table: string,
+  ) {}
+
+  withIndex(name: string, build?: (q: any) => any) {
+    this.sortFields = INDEXES[this.table]?.[name] ?? [];
+    if (build) {
+      const builder = {
+        eq: (field: string, val: unknown) => {
+          this.predicates.push((d) => d[field] === val);
+          return builder;
+        },
+        gt: (field: string, val: any) => {
+          this.predicates.push((d) => d[field] !== undefined && d[field] > val);
+          return builder;
+        },
+        gte: (field: string, val: any) => {
+          this.predicates.push((d) => d[field] !== undefined && d[field] >= val);
+          return builder;
+        },
+        lt: (field: string, val: any) => {
+          this.predicates.push((d) => d[field] !== undefined && d[field] < val);
+          return builder;
+        },
+      };
+      build(builder);
+    }
+    return this;
+  }
+
+  filter(fn: (q: any) => any) {
+    const q = {
+      eq: (lhs: any, rhs: any) => (d: Doc) => (typeof lhs === 'function' ? lhs(d) : d[lhs]) === rhs,
+      field: (name: string) => (d: Doc) => d[name],
+    };
+    const pred = fn(q);
+    if (typeof pred === 'function') this.predicates.push(pred);
+    return this;
+  }
+
+  order(direction: 'asc' | 'desc') {
+    this.dir = direction === 'desc' ? -1 : 1;
+    return this;
+  }
+
+  private rows(): Doc[] {
+    let rows = [...(this.db.tables[this.table] ?? [])];
+    rows = rows.filter((d) => this.predicates.every((p) => p(d)));
+    const fields = this.sortFields.length > 0 ? this.sortFields : ['_id'];
+    rows.sort((a, b) => {
+      for (const f of fields) {
+        const av = a[f];
+        const bv = b[f];
+        if (av === bv) continue;
+        if (av === undefined) return -1;
+        if (bv === undefined) return 1;
+        return av < bv ? -1 : 1;
+      }
+      return 0;
+    });
+    if (this.dir === -1) rows.reverse();
+    return rows;
+  }
+
+  collect() {
+    return this.rows();
+  }
+
+  take(n: number) {
+    return this.rows().slice(0, Math.max(0, n));
+  }
+
+  first() {
+    return this.rows()[0] ?? null;
+  }
+
+  unique() {
+    const rows = this.rows();
+    if (rows.length > 1) throw new Error(`unique() found ${rows.length} rows in ${this.table}`);
+    return rows[0] ?? null;
+  }
+}
+
+class FakeDb {
+  readonly tables: Record<string, Doc[]> = {};
+  readonly indexes = INDEXES;
+  private seq = 0;
+
+  query(table: string) {
+    if (!this.tables[table]) this.tables[table] = [];
+    return new FakeQuery(this, table);
+  }
+
+  insert(table: string, doc: Record<string, any>) {
+    if (!this.tables[table]) this.tables[table] = [];
+    const id = `${table}:${++this.seq}`;
+    this.tables[table].push({ ...doc, _id: id });
+    return id;
+  }
+
+  patch(id: string, patch: Record<string, any>) {
+    for (const rows of Object.values(this.tables)) {
+      const hit = rows.find((d) => d._id === id);
+      if (hit) {
+        Object.assign(hit, patch);
+        return;
+      }
+    }
+    throw new Error(`patch: ${id} not found`);
+  }
+
+  get(id: string) {
+    for (const rows of Object.values(this.tables)) {
+      const hit = rows.find((d) => d._id === id);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  normalizeId(table: string, id: string) {
+    const hit = (this.tables[table] ?? []).find((d) => d._id === id);
+    return hit ? id : null;
+  }
+
+  dump(table: string): Doc[] {
+    return [...(this.tables[table] ?? [])];
+  }
+}
+
+const NOW = Date.UTC(2026, 11, 8, 15, 0, 0);
+
+function outlet(slug: string): CommunityOutletLike {
+  const seed = communityOutletSeed(slug);
+  if (!seed) throw new Error(`missing seed ${slug}`);
+  return seed;
+}
+
+function resident(overrides: Partial<CommunityResidentLike> = {}): CommunityResidentLike {
+  return {
+    hubSlug: 'dilworth',
+    hubName: 'Charlotte (Dilworth)',
+    idx: 0,
+    channelNumber: 326,
+    name: 'Maya Whitfield',
+    age: 34,
+    role: 'teacher',
+    workplace: 'Dilworth Elementary',
+    bio: 'Maya teaches fourth grade and walks the same three blocks to school every morning.',
+    traits: ['curious', 'neighborly', 'practical'],
+    currentGoal: 'Get a sidewalk fixed on Lexington Avenue.',
+    persona: {
+      characterfile: {
+        bio: ['Fourth-grade teacher in Dilworth.'],
+        lore: ['Grew up off Central Avenue.'],
+        knowledge: ['Knows the school board budget calendar.'],
+        style: { all: ['plainspoken'], chat: ['asks follow-up questions'] },
+      },
+    },
+    ...overrides,
+  };
+}
+
+function thread(overrides: Partial<CommunityThreadLike> = {}): CommunityThreadLike {
+  return {
+    externalId: 'https://www.charlotteobserver.com/news/transit-plan-independence',
+    outletSlug: 'charlotte-observer',
+    outletName: 'Charlotte Observer',
+    hubSlug: 'dilworth',
+    coverageHubs: ['dilworth', 'ballantyne', 'monroe', 'weddington', 'lake-norman'],
+    state: 'NC',
+    title: 'Charlotte council weighs new transit plan for Independence Boulevard',
+    summary:
+      'The plan would add bus-only lanes and rebuild two intersections near the school corridor.',
+    url: 'https://www.charlotteobserver.com/news/transit-plan-independence',
+    publishedAt: NOW - 2 * 3_600_000,
+    topics: ['transit', 'traffic', 'development'],
+    status: 'open',
+    ...overrides,
+  };
+}
+
+const GOOD_DRAFT =
+  'I live in Dilworth and drive Independence Boulevard most mornings, so the transit plan is not abstract to me. As a teacher, I care about whether the new bus lanes actually run when school starts. What is the first concrete change residents will see?';
+
+function withVoiceCasing(text: string, channelNumber: number): string {
+  return deriveVoiceProfile(channelNumber, 'dilworth').casing === 'lowercase'
+    ? text.toLowerCase()
+    : text;
+}
+
+function seedBase(db: FakeDb) {
+  db.insert('hubs', { slug: 'dilworth', name: 'Charlotte (Dilworth)', order: 3, state: 'NC' });
+  db.insert('hubs', { slug: 'asheville', name: 'Asheville', order: 1, state: 'NC' });
+  db.insert('townsfolk', {
+    hubSlug: 'dilworth',
+    hubName: 'Charlotte (Dilworth)',
+    idx: 0,
+    channelNumber: 326,
+    name: 'Maya Whitfield',
+    age: 34,
+    role: 'teacher',
+    workplace: 'Dilworth Elementary',
+    bio: 'Maya teaches fourth grade in Dilworth.',
+    traits: ['curious', 'neighborly'],
+    persona: { characterfile: { bio: [], lore: [], knowledge: [], style: { all: [], chat: [] } } },
+  });
+  db.insert('townsfolk', {
+    hubSlug: 'asheville',
+    hubName: 'Asheville',
+    idx: 0,
+    channelNumber: 110,
+    name: 'Nora Bell',
+    age: 41,
+    role: 'nurse',
+    workplace: 'Mission Hospital',
+    bio: 'Nora is an ER nurse who lives near the river.',
+    traits: ['steady', 'observant'],
+    persona: null,
+  });
+}
+
+describe('Community Desk outlet registry (real data)', () => {
+  test('every seed is unique, verified, and has a real participation channel', () => {
+    const slugs = COMMUNITY_OUTLETS.map((o) => o.slug);
+    expect(new Set(slugs).size).toBe(slugs.length);
+    for (const o of COMMUNITY_OUTLETS) {
+      expect(o.verifiedAt).toBeGreaterThan(0);
+      expect(o.coverageHubs.length).toBeGreaterThan(0);
+      expect(o.homepageUrl.startsWith('https://')).toBe(true);
+      if (o.feedUrl) expect(o.feedUrl.startsWith('https://')).toBe(true);
+      if (o.participationMode === 'email') {
+        expect(o.acceptsComments).toBe(true);
+        expect(o.contactEmail).toMatch(/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i);
+      }
+      if (o.acceptsComments) {
+        expect(Boolean(o.submissionUrl || o.contactEmail)).toBe(true);
+        expect(o.maxWords).toBeGreaterThan(0);
+        expect(o.cooldownDays).toBeGreaterThan(0);
+      }
+      expect(['NC', 'SC', 'BOTH']).toContain(o.state);
+      expect(o.disclosureRequired).toBe(true);
+    }
+  });
+
+  test('all 15 Carolinas hubs have at least one commentable outlet', () => {
+    const hubs = [
+      'asheville',
+      'ballantyne',
+      'beaufort',
+      'bluffton',
+      'charleston',
+      'dilworth',
+      'columbia',
+      'fort-mill',
+      'greenville',
+      'lake-norman',
+      'monroe',
+      'mount-pleasant',
+      'spartanburg',
+      'summerville',
+      'weddington',
+    ];
+    for (const hub of hubs) {
+      const hits = COMMUNITY_OUTLETS.filter(
+        (o) => o.acceptsComments && outletCoversHub(o, hub),
+      );
+      expect(hits.length).toBeGreaterThan(0);
+    }
+  });
+
+  test('state mapping and coverage are correct', () => {
+    expect(hubState('dilworth')).toBe('NC');
+    expect(hubState('charleston')).toBe('SC');
+    expect(hubState('network')).toBe('BOTH');
+    expect(outletCoversHub(outlet('post-and-courier'), 'mount-pleasant')).toBe(true);
+    expect(outletCoversHub(outlet('post-and-courier'), 'dilworth')).toBe(false);
+    expect(outletCoversHub(outlet('reddit-carolinas'), 'spartanburg')).toBe(true);
+  });
+});
+
+describe('Community Desk matching + drafting rules', () => {
+  test('role aliases expand into real story topics', () => {
+    const interests = deriveResidentInterests(resident());
+    expect(interests).toContain('school');
+    expect(interests).toContain('education');
+    expect(deriveThreadTopics('Council approves school corridor plan', '')).toContain('schools');
+  });
+
+  test('buildThreadFromFeedItem maps a real item and skips ineligible titles', () => {
+    const built = buildThreadFromFeedItem({
+      outlet: outlet('charlotte-observer'),
+      item: {
+        externalId: 'guid-1',
+        title: 'Charlotte council weighs new transit plan for Independence Boulevard',
+        summary: 'Bus-only lanes and two rebuilt intersections.',
+        url: 'https://www.charlotteobserver.com/news/transit',
+        publishedAt: NOW,
+      },
+    });
+    expect(built?.externalId).toBe('https://www.charlotteobserver.com/news/transit');
+    expect(built?.topics).toContain('transit');
+    expect(
+      buildThreadFromFeedItem({
+        outlet: outlet('charlotte-observer'),
+        item: {
+          externalId: 'guid-2',
+          title: 'Letters to the editor: transit plan is a mistake',
+          summary: '',
+          url: 'https://www.charlotteobserver.com/opinion/letter',
+          publishedAt: NOW,
+        },
+      }),
+    ).toBeNull();
+    expect(
+      buildThreadFromFeedItem({
+        outlet: outlet('charlotte-observer'),
+        item: {
+          externalId: 'guid-3',
+          title: 'Police investigate shooting on South Boulevard',
+          summary: '',
+          url: 'https://www.charlotteobserver.com/crime',
+          publishedAt: NOW,
+        },
+      }),
+    ).toBeNull();
+  });
+
+  test('pickThreadForResident requires coverage, freshness, and no duplicate thread', () => {
+    const target = thread();
+    const candidate = pickThreadForResident({
+      resident: resident(),
+      threads: [target],
+      outlets: [outlet('charlotte-observer')],
+      drafts: [],
+      nowMs: NOW,
+      localHour: 10,
+    });
+    expect(candidate?.thread.externalId).toBe(target.externalId);
+    expect(candidate?.score).toBeGreaterThan(0);
+
+    const outOfArea = pickThreadForResident({
+      resident: resident({ hubSlug: 'asheville', hubName: 'Asheville' }),
+      threads: [target],
+      outlets: [outlet('charlotte-observer')],
+      drafts: [],
+      nowMs: NOW,
+      localHour: 10,
+    });
+    expect(outOfArea).toBeNull();
+
+    const alreadyDrafted = pickThreadForResident({
+      resident: resident(),
+      threads: [target],
+      outlets: [outlet('charlotte-observer')],
+      drafts: [
+        {
+          channelNumber: 999,
+          outletSlug: 'charlotte-observer',
+          threadExternalId: target.externalId,
+          operatorStatus: 'pending',
+          createdAt: NOW - 1000,
+          draftText: 'other',
+        },
+      ],
+      nowMs: NOW,
+      localHour: 10,
+    });
+    expect(alreadyDrafted).toBeNull();
+  });
+
+  test('per-character 24h cap and outlet cooldown are enforced', () => {
+    const target = thread();
+    const dailyCap = pickThreadForResident({
+      resident: resident(),
+      threads: [target],
+      outlets: [outlet('charlotte-observer')],
+      drafts: [
+        {
+          channelNumber: 326,
+          outletSlug: 'some-other-outlet',
+          threadExternalId: 'https://example.com/other',
+          operatorStatus: 'pending',
+          createdAt: NOW - 1000,
+          draftText: 'other',
+        },
+      ],
+      nowMs: NOW,
+      localHour: 10,
+    });
+    expect(dailyCap).toBeNull();
+
+    const cooldown = pickThreadForResident({
+      resident: resident(),
+      threads: [target],
+      outlets: [outlet('charlotte-observer')],
+      drafts: [
+        {
+          channelNumber: 326,
+          outletSlug: 'charlotte-observer',
+          threadExternalId: 'https://example.com/older-thread',
+          operatorStatus: 'sent',
+          createdAt: NOW - 3 * 86_400_000,
+          draftText: 'older',
+        },
+      ],
+      nowMs: NOW,
+      localHour: 10,
+    });
+    // The 24h cap is also hit here; prove the outlet cooldown alone by using a 2-day-old draft.
+    expect(cooldown).toBeNull();
+  });
+
+  test('selectCommunityCandidates spreads the batch across outlets and hubs', () => {
+    const threads = [
+      thread(),
+      thread({
+        externalId: 'https://www.charlotteobserver.com/news/second',
+        title: 'Charlotte zoning vote could add duplexes near Dilworth',
+      }),
+      thread({
+        externalId: 'https://www.charlotteobserver.com/news/third',
+        title: 'Charlotte school calendar changes again for next year',
+      }),
+    ];
+    const picked = selectCommunityCandidates({
+      residents: [resident(), resident({ idx: 1, channelNumber: 327, name: 'Theo' })],
+      threads,
+      outlets: [outlet('charlotte-observer')],
+      drafts: [],
+      nowMs: NOW,
+      localHour: 10,
+      limit: 5,
+    });
+    expect(picked.length).toBe(1);
+  });
+
+  test('sensitive topics are blocked before drafting', () => {
+    expect(sensitiveTopicLabel('City council election results are in')).toContain('election');
+    expect(sensitiveTopicLabel('Suspect arrested in homicide case')).toContain('crime');
+    expect(sensitiveTopicLabel('New greenway opens along the creek')).toBeNull();
+  });
+
+  test('draft check passes a grounded, local, clean comment', () => {
+    const target = thread();
+    const o = outlet('charlotte-observer');
+    const text = withVoiceCasing(GOOD_DRAFT, 326);
+    const check = validateCommunityDraft({
+      draftText: text,
+      disclosure: composeDisclosure({ resident: resident(), outlet: o }),
+      outlet: o,
+      thread: target,
+      resident: resident(),
+      voice: deriveVoiceProfile(326, 'dilworth'),
+      recentFleetTexts: [],
+    });
+    expect(check.pass).toBe(true);
+    expect(check.decision).toBe('approve_draft');
+    expect(check.checks.grounded).toBe(true);
+    expect(check.checks.safe).toBe(true);
+  });
+
+  test('URLs, phone numbers, marketing copy, and word-limit breaks fail closed', () => {
+    const target = thread();
+    const o = outlet('charlotte-observer');
+    const base = {
+      disclosure: '— Maya, Dilworth (AI Town TV resident; drafted with AI assistance)',
+      outlet: o,
+      thread: target,
+      resident: resident(),
+      voice: deriveVoiceProfile(326, 'dilworth'),
+      recentFleetTexts: [],
+    };
+    expect(
+      validateCommunityDraft({ ...base, draftText: `${GOOD_DRAFT} See https://aitown.tv for more.` })
+        .pass,
+    ).toBe(false);
+    expect(
+      validateCommunityDraft({ ...base, draftText: `${GOOD_DRAFT} Call 704-555-1212.` }).pass,
+    ).toBe(false);
+    expect(
+      validateCommunityDraft({
+        ...base,
+        draftText: `${GOOD_DRAFT} This hidden gem is a must-visit!`,
+      }).pass,
+    ).toBe(false);
+    expect(
+      validateCommunityDraft({
+        ...base,
+        draftText: 'I live in Dilworth and like the bus.',
+      }).pass,
+    ).toBe(false);
+  });
+
+  test('duplicate phrasing is rejected fleet-wide', () => {
+    const target = thread();
+    const o = outlet('charlotte-observer');
+    const text = withVoiceCasing(GOOD_DRAFT, 326);
+    const check = validateCommunityDraft({
+      draftText: text,
+      disclosure: composeDisclosure({ resident: resident(), outlet: o }),
+      outlet: o,
+      thread: target,
+      resident: resident(),
+      voice: deriveVoiceProfile(326, 'dilworth'),
+      recentFleetTexts: [text],
+    });
+    expect(check.pass).toBe(false);
+    expect(check.checks.noDuplicate).toBe(false);
+  });
+
+  test('payload carries the honest disclosure and a clean subject', () => {
+    const o = outlet('charlotte-observer');
+    const payload = composeCommunityPayload({
+      draftText: GOOD_DRAFT,
+      disclosure: composeDisclosure({ resident: resident(), outlet: o }),
+      outlet: o,
+      thread: thread(),
+    });
+    expect(payload.emailSubject.startsWith('Letter to the editor:')).toBe(true);
+    expect(payload.emailBody).toContain('drafted with AI assistance');
+    expect(payload.emailBody).toContain('Dilworth');
+    expect(payload.wordCount).toBeGreaterThan(20);
+  });
+
+  test('deterministic fallback is grounded and passes the same check', () => {
+    const target = thread();
+    const o = outlet('charlotte-observer');
+    for (const ch of [326, 327, 328, 329]) {
+      const r = resident({ channelNumber: ch, idx: ch - 326 });
+      const voice = deriveVoiceProfile(ch, 'dilworth');
+      const draft = synthesizeCommunityDraft({ resident: r, thread: target, outlet: o, voice });
+      const check = validateCommunityDraft({
+        draftText: draft,
+        disclosure: composeDisclosure({ resident: r, outlet: o }),
+        outlet: o,
+        thread: target,
+        resident: r,
+        voice,
+        recentFleetTexts: [],
+      });
+      expect(check.pass).toBe(true);
+    }
+  });
+
+  test('LLM response parsing strips fences, labels, and links and clamps words', () => {
+    const parsed = parseCommunityDraftResponse(
+      '```text\nComment: "This is the draft https://example.com and it keeps going."\n```',
+      500,
+    );
+    expect(parsed.startsWith('This is the draft')).toBe(true);
+    expect(parsed).not.toContain('https://');
+    const clamped = parseCommunityDraftResponse('one two three four five', 3);
+    expect(clamped).toBe('one two three');
+  });
+
+  test('prompt carries persona, outlet limit, and anti-overlap guidance', () => {
+    const messages = buildCommunityDraftMessages({
+      resident: resident(),
+      outlet: outlet('charlotte-observer'),
+      thread: thread(),
+      voice: deriveVoiceProfile(326, 'dilworth'),
+      recentFleetTexts: ['another resident already said this'],
+    });
+    expect(messages).toHaveLength(2);
+    expect(messages[0].content).toContain('Maya Whitfield');
+    expect(messages[0].content).toContain('At most 250 words');
+    expect(messages[0].content).toContain('another resident already said this');
+    expect(messages[1].content).toContain('Independence Boulevard');
+  });
+});
+
+describe('Community Desk Convex handlers', () => {
+  let db: FakeDb;
+
+  beforeEach(() => {
+    db = new FakeDb();
+    seedBase(db);
+  });
+
+  test('seedOutlets inserts the registry, re-seeds without clobbering the operator toggle', async () => {
+    const first = await communityHandlers.seedOutlets(db, { nowMs: NOW });
+    expect(first.inserted).toBe(COMMUNITY_OUTLETS.length);
+    const row: any = db
+      .dump('communityOutlets')
+      .find((o) => o.slug === 'charlotte-observer');
+    expect(row.name).toBe('Charlotte Observer');
+    db.patch(row._id, { enabled: false });
+
+    const second = await communityHandlers.seedOutlets(db, { nowMs: NOW + 1000 });
+    expect(second.inserted).toBe(0);
+    expect(second.updated).toBe(COMMUNITY_OUTLETS.length);
+    const again: any = db
+      .dump('communityOutlets')
+      .find((o) => o.slug === 'charlotte-observer');
+    expect(again.enabled).toBe(false);
+  });
+
+  test('saveThreadBatch dedupes by canonical URL and updates the title', async () => {
+    const t = thread();
+    const first = await communityHandlers.saveThreadBatch(db, { threads: [t], nowMs: NOW });
+    expect(first.inserted).toBe(1);
+    const second = await communityHandlers.saveThreadBatch(db, {
+      threads: [{ ...t, title: 'Charlotte council weighs transit plan (updated)' }],
+      nowMs: NOW + 1000,
+    });
+    expect(second.inserted).toBe(0);
+    expect(second.updated).toBe(1);
+    expect(db.dump('communityThreads')).toHaveLength(1);
+    expect(db.dump('communityThreads')[0].title).toContain('updated');
+  });
+
+  test('addThread validates the outlet, URL, and sensitive-topic blocklist', async () => {
+    await communityHandlers.seedOutlets(db, { nowMs: NOW });
+    const added = await communityHandlers.addThread(db, {
+      outletSlug: 'reddit-carolinas',
+      title: 'Best coffee on the west side?',
+      url: 'https://www.reddit.com/r/Charlotte/comments/abc/coffee/',
+      summary: 'Looking for a quiet spot with outlets.',
+      nowMs: NOW,
+    });
+    expect(added.ok).toBe(true);
+    expect(db.dump('communityThreads')).toHaveLength(1);
+
+    await expect(
+      communityHandlers.addThread(db, {
+        outletSlug: 'reddit-carolinas',
+        title: 'Who are you voting for in the election?',
+        url: 'https://www.reddit.com/r/Charlotte/comments/def/election/',
+        nowMs: NOW,
+      }),
+    ).rejects.toThrow(/sensitive/i);
+
+    await expect(
+      communityHandlers.addThread(db, {
+        outletSlug: 'reddit-carolinas',
+        title: 'New greenway opens along Little Sugar Creek',
+        url: 'javascript:alert(1)',
+        nowMs: NOW,
+      }),
+    ).rejects.toThrow(/http/i);
+  });
+
+  test('approving an email draft queues exactly one Stalwart email and one comm row', async () => {
+    await communityHandlers.seedOutlets(db, { nowMs: NOW });
+    const outletDoc: any = db
+      .dump('communityOutlets')
+      .find((o) => o.slug === 'mountain-xpress');
+    const threadDocId = db.insert('communityThreads', {
+      externalId: 'https://mountainx.com/news/river-flood-repair',
+      outletSlug: 'mountain-xpress',
+      outletName: 'Mountain Xpress',
+      hubSlug: 'asheville',
+      coverageHubs: ['asheville'],
+      state: 'NC',
+      title: 'Asheville approves river flood repair plan for Riverside Drive',
+      summary: 'Crews will rebuild the greenway and two culverts along the river.',
+      url: 'https://mountainx.com/news/river-flood-repair',
+      publishedAt: NOW - 1000,
+      topics: ['flooding', 'environment', 'transit'],
+      status: 'open',
+      fetchedAt: NOW,
+    });
+
+    const draftText =
+      'I live in Asheville and drive Riverside Drive most mornings, so the river flood repair is not abstract to me. As a nurse, I care about whether the clinic route stays open during the next storm. What is the first fix residents will actually see?';
+    const draftId = db.insert('communityDrafts', {
+      draftKey: '110:https://mountainx.com/news/river-flood-repair',
+      threadExternalId: 'https://mountainx.com/news/river-flood-repair',
+      threadTitle: 'Asheville approves river flood repair plan for Riverside Drive',
+      threadUrl: 'https://mountainx.com/news/river-flood-repair',
+      outletSlug: 'mountain-xpress',
+      outletName: 'Mountain Xpress',
+      participationMode: 'email',
+      hubSlug: 'asheville',
+      idx: 0,
+      channelNumber: 110,
+      characterName: 'Nora Bell',
+      draftText,
+      disclosureText: '— Nora Bell, Asheville (AI Town TV resident; drafted with AI assistance)',
+      copyText: draftText,
+      wordCount: 44,
+      decision: 'approve_draft',
+      passed: true,
+      reasons: [],
+      operatorStatus: 'pending',
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+
+    const result: any = await communityHandlers.approveDraft(db, {
+      draftId,
+      reviewedBy: 'tester',
+      nowMs: NOW,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.send?.mailId).toMatch(/^ch0110-mail-\d+$/);
+    expect(db.dump('stalwartOutbox')).toHaveLength(1);
+    expect(db.dump('characterComms')).toHaveLength(1);
+    expect(db.dump('stalwartOutbox')[0].toAddress).toBe('letters@mountainx.com');
+    expect(db.dump('stalwartOutbox')[0].fromAddress).toBe('ch0110@aitown.tv');
+    expect(db.dump('stalwartOutbox')[0].body).toContain('drafted with AI assistance');
+    expect(db.dump('adminAuditLog')).toHaveLength(1);
+    const updated: any = db.get(draftId);
+    expect(updated.operatorStatus).toBe('approved');
+    expect(updated.mailId).toBe(result.send.mailId);
+    expect(outletDoc.contactEmail).toBe('letters@mountainx.com');
+    expect(threadDocId).toBeTruthy();
+  });
+
+  test('approving a web-form draft queues no email and exposes copy text', async () => {
+    await communityHandlers.seedOutlets(db, { nowMs: NOW });
+    db.insert('communityThreads', {
+      externalId: 'https://www.charlotteobserver.com/news/transit-plan-independence',
+      outletSlug: 'charlotte-observer',
+      outletName: 'Charlotte Observer',
+      hubSlug: 'dilworth',
+      coverageHubs: ['dilworth'],
+      state: 'NC',
+      title: 'Charlotte council weighs new transit plan for Independence Boulevard',
+      summary: 'Bus-only lanes and rebuilt intersections near the school corridor.',
+      url: 'https://www.charlotteobserver.com/news/transit-plan-independence',
+      publishedAt: NOW - 1000,
+      topics: ['transit', 'traffic'],
+      status: 'open',
+      fetchedAt: NOW,
+    });
+    const draftId = db.insert('communityDrafts', {
+      draftKey: '326:https://www.charlotteobserver.com/news/transit-plan-independence',
+      threadExternalId: 'https://www.charlotteobserver.com/news/transit-plan-independence',
+      threadTitle: 'Charlotte council weighs new transit plan for Independence Boulevard',
+      threadUrl: 'https://www.charlotteobserver.com/news/transit-plan-independence',
+      outletSlug: 'charlotte-observer',
+      outletName: 'Charlotte Observer',
+      participationMode: 'web_form',
+      hubSlug: 'dilworth',
+      idx: 0,
+      channelNumber: 326,
+      characterName: 'Maya Whitfield',
+      draftText: GOOD_DRAFT,
+      disclosureText: '— Maya Whitfield, Charlotte (Dilworth) (AI Town TV resident; drafted with AI assistance)',
+      copyText: GOOD_DRAFT,
+      wordCount: 43,
+      decision: 'approve_draft',
+      passed: true,
+      reasons: [],
+      operatorStatus: 'pending',
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+
+    const result: any = await communityHandlers.approveDraft(db, {
+      draftId,
+      reviewedBy: 'tester',
+      nowMs: NOW,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.send).toBeNull();
+    expect(db.dump('stalwartOutbox')).toHaveLength(0);
+    const updated: any = db.get(draftId);
+    expect(updated.operatorStatus).toBe('approved');
+    expect(updated.copyText).toContain('drafted with AI assistance');
+
+    const posted: any = await communityHandlers.markDraftPosted(db, {
+      draftId,
+      postedBy: 'tester',
+      nowMs: NOW + 1000,
+    });
+    expect(posted.ok).toBe(true);
+    expect((db.get(draftId) as any).operatorStatus).toBe('posted');
+
+    await expect(
+      communityHandlers.markDraftPosted(db, { draftId, nowMs: NOW + 2000 }),
+    ).rejects.toThrow(/approved/i);
+  });
+
+  test('reject blocks later approval and records the note', async () => {
+    await communityHandlers.seedOutlets(db, { nowMs: NOW });
+    const draftId = db.insert('communityDrafts', {
+      draftKey: '326:reject-test',
+      threadExternalId: 'reject-test',
+      threadTitle: 'Charlotte council weighs new transit plan for Independence Boulevard',
+      threadUrl: 'https://example.com/reject-test',
+      outletSlug: 'charlotte-observer',
+      outletName: 'Charlotte Observer',
+      participationMode: 'web_form',
+      hubSlug: 'dilworth',
+      idx: 0,
+      channelNumber: 326,
+      characterName: 'Maya Whitfield',
+      draftText: GOOD_DRAFT,
+      disclosureText: '',
+      copyText: GOOD_DRAFT,
+      wordCount: 43,
+      decision: 'approve_draft',
+      passed: true,
+      reasons: [],
+      operatorStatus: 'pending',
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    await communityHandlers.rejectDraft(db, {
+      draftId,
+      reviewNote: 'Too close to a real letter already sent.',
+      reviewedBy: 'tester',
+      nowMs: NOW,
+    });
+    const rejected: any = db.get(draftId);
+    expect(rejected.operatorStatus).toBe('rejected');
+    expect(rejected.reviewNote).toContain('Too close');
+    await expect(
+      communityHandlers.approveDraft(db, { draftId, nowMs: NOW + 1000 }),
+    ).rejects.toThrow(/already rejected/i);
+  });
+
+  test('reconcile flips approved drafts to sent or failed from the outbox', async () => {
+    const sentDraft = db.insert('communityDrafts', {
+      draftKey: 'a',
+      threadExternalId: 'a',
+      outletSlug: 'mountain-xpress',
+      participationMode: 'email',
+      channelNumber: 110,
+      operatorStatus: 'approved',
+      mailId: 'ch0110-mail-0001',
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    const failedDraft = db.insert('communityDrafts', {
+      draftKey: 'b',
+      threadExternalId: 'b',
+      outletSlug: 'mountain-xpress',
+      participationMode: 'email',
+      channelNumber: 110,
+      operatorStatus: 'approved',
+      mailId: 'ch0110-mail-0002',
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    db.insert('stalwartOutbox', {
+      mailId: 'ch0110-mail-0001',
+      status: 'sent',
+      sentAt: NOW + 500,
+      updatedAt: NOW + 500,
+    });
+    db.insert('stalwartOutbox', {
+      mailId: 'ch0110-mail-0002',
+      status: 'bounced',
+      bounceType: 'hard',
+      error: '550 mailbox unavailable',
+      updatedAt: NOW + 500,
+    });
+    const out = await communityHandlers.reconcileDraftStatuses(db, { nowMs: NOW + 1000 });
+    expect(out.sent).toBe(1);
+    expect(out.failed).toBe(1);
+    expect((db.get(sentDraft) as any).operatorStatus).toBe('sent');
+    expect((db.get(failedDraft) as any).operatorStatus).toBe('failed');
+    expect((db.get(failedDraft) as any).error).toContain('550');
+  });
+
+  test('listDrafts/overview filter by status and hub without leaking other towns', async () => {
+    await communityHandlers.seedOutlets(db, { nowMs: NOW });
+    db.insert('communityThreads', {
+      externalId: 'https://mountainx.com/news/a',
+      outletSlug: 'mountain-xpress',
+      outletName: 'Mountain Xpress',
+      hubSlug: 'asheville',
+      coverageHubs: ['asheville'],
+      state: 'NC',
+      title: 'Asheville greenway opens along the river',
+      summary: '',
+      url: 'https://mountainx.com/news/a',
+      publishedAt: NOW - 1000,
+      topics: ['trails'],
+      status: 'open',
+      fetchedAt: NOW,
+    });
+    db.insert('communityDrafts', {
+      draftKey: 'x',
+      threadExternalId: 'x',
+      outletSlug: 'mountain-xpress',
+      participationMode: 'email',
+      hubSlug: 'asheville',
+      channelNumber: 110,
+      characterName: 'Nora',
+      draftText: 'draft',
+      operatorStatus: 'pending',
+      passed: true,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    const asheville = await communityHandlers.overview(db, {
+      hubSlug: 'asheville',
+      nowMs: NOW,
+    });
+    expect(asheville.stats.pending).toBe(1);
+    const dilworth = await communityHandlers.overview(db, {
+      hubSlug: 'dilworth',
+      nowMs: NOW,
+    });
+    expect(dilworth.stats.pending).toBe(0);
+    const pending = await communityHandlers.listDrafts(db, {
+      operatorStatus: 'pending',
+      limit: 10,
+    });
+    expect(pending).toHaveLength(1);
+  });
+});

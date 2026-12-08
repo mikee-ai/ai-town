@@ -131,6 +131,15 @@ crons.interval(
   {},
 );
 
+// Community Desk: sync real local threads, reconcile sends, draft up to 3 resident comments.
+// Drafts never send themselves — approval is an operator action in /admin.
+crons.interval(
+  'community desk sweep',
+  { minutes: 45 },
+  (internal.geo as any).community.communityTick,
+  {},
+);
+
 export default crons;
 
 const TablesToVacuum: TableNames[] = [
