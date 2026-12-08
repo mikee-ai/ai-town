@@ -112,9 +112,21 @@ the skull at grazing angles, exposing skin plus the open edge (the ring). Fix:
       (assert on emitted vertices, not a screenshot). — 528 rays green (azimuths 60–300°
       avoid the protruding ears, which are skin by anatomy)
 - [ ] CH 110 Close shows a hair cap on the previously bald resident; no ring seam.
-      — NOT verified visually: preview screenshot capture returned empty images; only the
-      page/DOM + 0-console-error state was confirmed live.
-- [x] Jest: new case in `stage3d.test.ts` covers the 22 silhouette/gender combos.
+      — **NO — looked for real on 2026-12-08T15:15Z and the head is still bald.** Headless
+      Chrome 158, 1280×720, live `https://aitown.tv/?mode=tv&ch=110&minute=600`, free-camera
+      zoomed on the star's head (8/12/16 notches): 0 console errors, 0 failed requests
+      (frames in `agent-stories/proof/f1-ch110-close/`). Odell's head is a bare glossy skin
+      dome with a hard vertical seam up the back of the skull — D1 unchanged.
+      **The live TV view does not render `humanMesh.ts` at all:** it runs the three.js
+      `StageNextRenderer`, whose actors are rigged GLB avatars (`char_m1..m3`). CH 110 →
+      idx 109 → `mModels[109 % 3]` = `char_m2.glb`, and that GLB ships a `Wolf3D_Hair` node
+      with **no hair mesh** (9 meshes, none hair), so no cap can draw. Compounding it,
+      `wearsHat = Math.abs(idx) % 6 === 0` sets `hairMeshes[].visible = false` town-wide.
+      The closed-shell fix is therefore correct for the legacy engine but invisible on
+      screen; the bald scalp has to be fixed in the GLB avatar path.
+- [x] Jest: `src/geo/stage3d/hairScalp.test.ts` (moved out of `stage3d.test.ts` so a peer
+      rewrite of the engine suite cannot drop it) covers the 22 silhouette/gender combos —
+      `npx tsc --noEmit` and `npm run build` green, 2026-12-08.
 - [x] `npx tsc --noEmit` passes.
 
 ### F2 🟡 P0 — Faces that survive TV distance
