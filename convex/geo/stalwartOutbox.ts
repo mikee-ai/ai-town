@@ -36,7 +36,7 @@ export const STALE_CLAIM_MS = 10 * 60_000;
 export const BRAKE_STATE_KEY = 'stalwart_outbox_brake';
 export const BRAKE_COUNTERS_VERSION = 1;
 
-const ACK_STATUSES = ['sent', 'bounced', 'complained', 'failed'] as const;
+const ACK_STATUSES = ['sent', 'bounced', 'complained', 'failed', 'cancelled'] as const;
 type AckStatus = (typeof ACK_STATUSES)[number];
 const BOUNCE_TYPES = ['hard', 'soft'] as const;
 
@@ -732,6 +732,12 @@ export const stalwartOutboxHandlers = {
       return {
         ok: false as const,
         error: `Cannot ack Stalwart mail ${mailId} in status "${row.status}"`,
+      };
+    }
+    if (status === 'cancelled' && row.status !== 'queued') {
+      return {
+        ok: false as const,
+        error: `Only queued mail can be cancelled; ${mailId} is ${row.status}`,
       };
     }
 

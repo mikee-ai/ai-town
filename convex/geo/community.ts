@@ -56,6 +56,8 @@ const FEED_TIMEOUT_MS = 12_000;
 const FEED_USER_AGENT = 'aitown.tv community desk (ops@aitown.tv)';
 const MAX_CANDIDATES_PER_RUN = 10;
 const MAX_HUBS_PER_RUN = 4;
+const MAX_THREADS_PER_HUB = 60;
+const MAX_RESIDENT_SCAN = 180;
 
 function clamp(n: number, min: number, max: number): number {
   if (!Number.isFinite(n)) return min;
@@ -306,6 +308,10 @@ export const communityHandlers = {
       .withIndex('slug', (q) => q.eq('slug', args.outletSlug))
       .first();
     if (!outlet) throw new Error(`Outlet not found: ${args.outletSlug}`);
+    if (!outlet.enabled) throw new Error(`Outlet is disabled: ${args.outletSlug}`);
+    if (!outlet.acceptsComments) {
+      throw new Error('That feed is discovery-only; choose an outlet that accepts comments');
+    }
 
     const title = (args.title ?? '').trim().slice(0, 200);
     if (!isThreadTopicEligible(title)) {
@@ -513,12 +519,34 @@ export const communityHandlers = {
       .map((d) => String(d.draftText ?? ''))
       .slice(0, 25);
 
+    // Caps must be read through each subject index: a global newest-80 window can miss
+    // a character's own drafts after a busy day.
+    const characterRows: any[] = await db
+      .query('communityDrafts')
+      .withIndex('character', (q) => q.eq('channelNumber', draft.channelNumber))
+      .order('desc')
+      .take(40);
+    const outletRows: any[] = await db
+      .query('communityDrafts')
+      .withIndex('outlet', (q) => q.eq('outletSlug', outlet.slug))
+      .order('desc')
+      .take(20);
+    const threadRows: any[] = await db
+      .query('communityDrafts')
+      .withIndex('thread', (q) => q.eq('threadExternalId', draft.threadExternalId))
+      .take(5);
+    const capRows = [
+      ...new Map(
+        [...characterRows, ...outletRows, ...threadRows].map((d) => [String(d._id), d]),
+      ).values(),
+    ];
+
     // Re-check the whole send: freshness, coverage, thread status, and every rate cap.
     const eligibility = scoreThreadForResident({
       resident: residentData,
       outlet,
       thread,
-      drafts: recentRows
+      drafts: capRows
         .filter((d) => String(d._id) !== String(draft._id))
         .map(draftLike),
       nowMs,
@@ -578,6 +606,7 @@ export const communityHandlers = {
       }
       patch.mailId = send.mailId;
       patch.commId = send.commId;
+      patch.hasMail = true;
     }
 
     await db.patch(draft._id, patch as any);
@@ -634,12 +663,21 @@ export const communityHandlers = {
       if (outbox?.status === 'sent') {
         throw new Error('Conflict: the email already sent; reconcile it instead of rejecting');
       }
-      if (outbox && (outbox.status === 'queued' || outbox.status === 'claimed')) {
-        await db.patch(outbox._id, {
+      if (outbox?.status === 'claimed') {
+        throw new Error('Conflict: the sender already claimed this email; wait for reconciliation');
+      }
+      if (outbox?.status === 'queued') {
+        const cancelled = await stalwartOutboxHandlers.ackStalwartDelivery(db, {
+          mailId: draft.mailId,
           status: 'cancelled',
+          channelNumber: draft.channelNumber,
           error: 'cancelled by operator before send',
-          updatedAt: nowMs,
-        } as any);
+          workerId: 'operator',
+          nowMs,
+        });
+        if (!cancelled.ok) {
+          throw new Error(`Could not cancel queued email: ${cancelled.error}`);
+        }
         cancelledMail = true;
       }
     }
@@ -711,11 +749,22 @@ export const communityHandlers = {
 
   async reconcileDraftStatuses(db: DatabaseWriter, args: { nowMs?: number } = {}) {
     const nowMs = args.nowMs ?? Date.now();
-    const rows: any[] = await db
+    const mailRows: any[] = await db
+      .query('communityDrafts')
+      .withIndex('statusMail', (q) => q.eq('operatorStatus', 'approved').eq('hasMail', true))
+      .order('desc')
+      .take(50);
+    // Legacy approved rows created before `hasMail` existed: pick up any with a mailId.
+    const legacyRows: any[] = await db
       .query('communityDrafts')
       .withIndex('statusTime', (q) => q.eq('operatorStatus', 'approved'))
       .order('desc')
       .take(50);
+    const rows = [
+      ...new Map(
+        [...mailRows, ...legacyRows.filter((d) => d.mailId)].map((d) => [String(d._id), d]),
+      ).values(),
+    ];
     let sent = 0;
     let failed = 0;
     for (const draft of rows) {
@@ -970,7 +1019,7 @@ export const getDraftCandidatesInternal = internalQuery({
       );
     }
 
-    const residents: CommunityResidentLike[] = [];
+    let residents: CommunityResidentLike[] = [];
     for (const hubSlug of selectedHubs) {
       const docs: any[] = await ctx.db
         .query('townsfolk')
@@ -982,6 +1031,26 @@ export const getDraftCandidatesInternal = internalQuery({
       }
     }
     if (residents.length === 0) return [];
+    if (residents.length > MAX_RESIDENT_SCAN) {
+      const rotation = Math.floor(nowMs / 3_600_000) % residents.length;
+      residents = [...residents.slice(rotation), ...residents.slice(0, rotation)].slice(
+        0,
+        MAX_RESIDENT_SCAN,
+      );
+    }
+
+    // Keep the query inside Convex's 1s budget: newest stories only, capped per hub.
+    const selectedHubSet = new Set(selectedHubs);
+    const perHub = new Map<string, number>();
+    const shortlisted: CommunityThreadLike[] = [];
+    for (const thread of threads) {
+      if (thread.hubSlug !== 'network' && !selectedHubSet.has(thread.hubSlug)) continue;
+      const count = perHub.get(thread.hubSlug) ?? 0;
+      if (count >= MAX_THREADS_PER_HUB) continue;
+      perHub.set(thread.hubSlug, count + 1);
+      shortlisted.push(thread);
+    }
+    if (shortlisted.length === 0) return [];
 
     const draftRows: any[] = await ctx.db
       .query('communityDrafts')
@@ -991,7 +1060,7 @@ export const getDraftCandidatesInternal = internalQuery({
 
     return selectCommunityCandidates({
       residents,
-      threads,
+      threads: shortlisted,
       outlets,
       drafts: draftRows.map(draftLike),
       nowMs,
@@ -1028,6 +1097,13 @@ export const insertDraft = internalMutation({
   },
   handler: async (ctx, args) => {
     const nowMs = args.nowMs ?? Date.now();
+    const pendingRows: any[] = await ctx.db
+      .query('communityDrafts')
+      .withIndex('statusTime', (q) => q.eq('operatorStatus', 'pending'))
+      .take(MAX_PENDING_DRAFTS);
+    if (pendingRows.length >= MAX_PENDING_DRAFTS) {
+      return { ok: false as const, error: 'pending queue full' };
+    }
     const existing: any = await ctx.db
       .query('communityDrafts')
       .withIndex('draftKey', (q) => q.eq('draftKey', args.draftKey))

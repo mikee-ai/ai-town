@@ -266,7 +266,7 @@ const INTEREST_ALIASES: Record<string, string[]> = {
 const SENSITIVE_TOPIC_PATTERNS: Array<{ label: string; re: RegExp }> = [
   {
     label: 'election or candidate politics',
-    re: /\b(elections?|ballots?|candidates?|primary runoff|midterms?|polling place|vote for|voter guide|city council race)\b/i,
+    re: /\b(elections?|ballots?|ballot measure|candidates?|primary runoff|midterms?|polling place|vote for|voter guide|city council race|mayor|mayoral|school board|county commission|sheriff race|referendum)\b/i,
   },
   {
     label: 'abortion or reproductive politics',
@@ -512,14 +512,57 @@ function outletCooldownActive(
   );
 }
 
+/** O(1) lookup tables so selection does not rescan every draft for every resident/thread. */
+export interface CommunityDraftStats {
+  threadIds: Set<string>;
+  channel24h: Map<number, number>;
+  channel7d: Map<number, number>;
+  outlet24h: Map<string, number>;
+  lastByChannelOutlet: Map<string, number>;
+}
+
+export function buildCommunityDraftStats(
+  drafts: CommunityDraftLike[],
+  nowMs: number,
+): CommunityDraftStats {
+  const stats: CommunityDraftStats = {
+    threadIds: new Set(),
+    channel24h: new Map(),
+    channel7d: new Map(),
+    outlet24h: new Map(),
+    lastByChannelOutlet: new Map(),
+  };
+  for (const d of drafts) {
+    if (d.operatorStatus === 'rejected') continue;
+    const created = Number(d.createdAt ?? 0);
+    stats.threadIds.add(d.threadExternalId);
+    if (nowMs - created < DAY_MS) {
+      stats.channel24h.set(d.channelNumber, (stats.channel24h.get(d.channelNumber) ?? 0) + 1);
+      stats.outlet24h.set(d.outletSlug, (stats.outlet24h.get(d.outletSlug) ?? 0) + 1);
+    }
+    if (nowMs - created < 7 * DAY_MS) {
+      stats.channel7d.set(d.channelNumber, (stats.channel7d.get(d.channelNumber) ?? 0) + 1);
+    }
+    const key = `${d.channelNumber}:${d.outletSlug}`;
+    stats.lastByChannelOutlet.set(
+      key,
+      Math.max(stats.lastByChannelOutlet.get(key) ?? 0, created),
+    );
+  }
+  return stats;
+}
+
 export function scoreThreadForResident(args: {
   resident: CommunityResidentLike;
   outlet: CommunityOutletLike;
   thread: CommunityThreadLike;
   drafts: CommunityDraftLike[];
   nowMs: number;
+  draftStats?: CommunityDraftStats;
+  threadTokens?: Set<string>;
+  interests?: Set<string>;
 }): { score: number; reasons: string[]; blocked: string | null } {
-  const { resident, outlet, thread, drafts, nowMs } = args;
+  const { resident, outlet, thread, drafts, nowMs, draftStats } = args;
   const reasons: string[] = [];
 
   if (!outlet.enabled) return { score: 0, reasons, blocked: 'outlet disabled' };
@@ -536,29 +579,58 @@ export function scoreThreadForResident(args: {
   const sensitive = sensitiveTopicLabel(thread.title, thread.summary);
   if (sensitive) return { score: 0, reasons, blocked: `sensitive topic: ${sensitive}` };
 
-  if (hasFleetDraftOnThread(drafts, thread.externalId)) {
+  const threadHasDraft = draftStats
+    ? draftStats.threadIds.has(thread.externalId)
+    : hasFleetDraftOnThread(drafts, thread.externalId);
+  if (threadHasDraft) {
     return { score: 0, reasons, blocked: 'another resident already has a draft on this thread' };
   }
-  if (
-    outletCooldownActive(drafts, resident.channelNumber, outlet.slug, outlet.cooldownDays, nowMs)
-  ) {
+  const cooldownKey = `${resident.channelNumber}:${outlet.slug}`;
+  const lastAt = draftStats
+    ? (draftStats.lastByChannelOutlet.get(cooldownKey) ?? 0)
+    : Math.max(
+        0,
+        ...drafts
+          .filter(
+            (d) =>
+              d.channelNumber === resident.channelNumber &&
+              d.outletSlug === outlet.slug &&
+              d.operatorStatus !== 'rejected',
+          )
+          .map((d) => Number(d.createdAt ?? 0)),
+      );
+  const cooldownActive = draftStats
+    ? lastAt > 0 && nowMs - lastAt < Math.max(1, outlet.cooldownDays) * DAY_MS
+    : outletCooldownActive(
+        drafts,
+        resident.channelNumber,
+        outlet.slug,
+        outlet.cooldownDays,
+        nowMs,
+      );
+  if (cooldownActive) {
     return { score: 0, reasons, blocked: 'character is inside this outlet cooldown' };
   }
-  if (countDraftsSince(drafts, resident.channelNumber, nowMs - DAY_MS) >= MAX_DRAFTS_PER_CHARACTER_24H) {
+  const channel24h = draftStats
+    ? (draftStats.channel24h.get(resident.channelNumber) ?? 0)
+    : countDraftsSince(drafts, resident.channelNumber, nowMs - DAY_MS);
+  if (channel24h >= MAX_DRAFTS_PER_CHARACTER_24H) {
     return { score: 0, reasons, blocked: 'character already drafted in the last 24h' };
   }
-  if (
-    countDraftsSince(drafts, resident.channelNumber, nowMs - 7 * DAY_MS) >=
-    MAX_DRAFTS_PER_CHARACTER_7D
-  ) {
+  const channel7d = draftStats
+    ? (draftStats.channel7d.get(resident.channelNumber) ?? 0)
+    : countDraftsSince(drafts, resident.channelNumber, nowMs - 7 * DAY_MS);
+  if (channel7d >= MAX_DRAFTS_PER_CHARACTER_7D) {
     return { score: 0, reasons, blocked: 'character hit the 7-day draft cap' };
   }
-  const outletFleet24h = drafts.filter(
-    (d) =>
-      d.outletSlug === outlet.slug &&
-      d.operatorStatus !== 'rejected' &&
-      nowMs - Number(d.createdAt ?? 0) < DAY_MS,
-  ).length;
+  const outletFleet24h = draftStats
+    ? (draftStats.outlet24h.get(outlet.slug) ?? 0)
+    : drafts.filter(
+        (d) =>
+          d.outletSlug === outlet.slug &&
+          d.operatorStatus !== 'rejected' &&
+          nowMs - Number(d.createdAt ?? 0) < DAY_MS,
+      ).length;
   if (outletFleet24h >= MAX_DRAFTS_PER_OUTLET_24H) {
     return { score: 0, reasons, blocked: 'outlet hit the fleet 24h cap' };
   }
@@ -576,8 +648,9 @@ export function scoreThreadForResident(args: {
     reasons.push('statewide story');
   }
 
-  const threadTokens = tokenSet(`${thread.title} ${thread.summary} ${thread.topics.join(' ')}`);
-  const interests = new Set(deriveResidentInterests(resident));
+  const threadTokens =
+    args.threadTokens ?? tokenSet(`${thread.title} ${thread.summary} ${thread.topics.join(' ')}`);
+  const interests = args.interests ?? new Set(deriveResidentInterests(resident));
   let overlap = 0;
   for (const token of threadTokens) if (interests.has(token)) overlap += 1;
   if (overlap > 0) {
@@ -609,17 +682,29 @@ export function pickThreadForResident(args: {
   drafts: CommunityDraftLike[];
   nowMs: number;
   localHour: number;
+  draftStats?: CommunityDraftStats;
+  threadTokens?: Map<string, Set<string>>;
 }): CommunityCandidate | null {
-  const { resident, threads, outlets, drafts, nowMs, localHour } = args;
+  const { resident, threads, outlets, drafts, nowMs, localHour, draftStats, threadTokens } = args;
   const voice = deriveVoiceProfile(resident.channelNumber, resident.hubSlug);
   if (!isHourWithinActiveWindow(localHour, voice.activeHourStart, voice.activeHourEnd)) return null;
 
   const outletBySlug = new Map(outlets.map((o) => [o.slug, o]));
+  const interests = new Set(deriveResidentInterests(resident));
   let best: CommunityCandidate | null = null;
   for (const thread of threads) {
     const outlet = outletBySlug.get(thread.outletSlug);
     if (!outlet) continue;
-    const result = scoreThreadForResident({ resident, outlet, thread, drafts, nowMs });
+    const result = scoreThreadForResident({
+      resident,
+      outlet,
+      thread,
+      drafts,
+      nowMs,
+      draftStats,
+      threadTokens: threadTokens?.get(thread.externalId),
+      interests,
+    });
     if (result.blocked) continue;
     if (!best || result.score > best.score) {
       best = { resident, outlet, thread, voice, score: result.score, reasons: result.reasons };
@@ -642,6 +727,11 @@ export function selectCommunityCandidates(args: {
   const perOutlet = new Map<string, number>();
   const perHub = new Map<string, number>();
   const usedThreads = new Set<string>();
+  const draftStats = buildCommunityDraftStats(drafts, nowMs);
+  const threadTokens = new Map(
+    threads.map((t) => [t.externalId, tokenSet(`${t.title} ${t.summary} ${t.topics.join(' ')}`)]),
+  );
+  const distinctOutlets = new Set(threads.map((t) => t.outletSlug)).size;
 
   // Rotate the resident order hourly so the whole roster gets a turn over time.
   const rotation = residents.length > 0 ? Math.floor(nowMs / 3_600_000) % residents.length : 0;
@@ -649,6 +739,7 @@ export function selectCommunityCandidates(args: {
 
   for (const resident of ordered) {
     if (picked.length >= Math.max(1, limit)) break;
+    if (perOutlet.size >= distinctOutlets) break;
     const candidate = pickThreadForResident({
       resident,
       threads,
@@ -656,6 +747,8 @@ export function selectCommunityCandidates(args: {
       drafts,
       nowMs,
       localHour,
+      draftStats,
+      threadTokens,
     });
     if (!candidate) continue;
     if (usedThreads.has(candidate.thread.externalId)) continue;

@@ -1048,6 +1048,7 @@ export const geoTables = {
     passed: v.boolean(),
     reasons: v.array(v.string()),
     operatorStatus: v.string(), // 'pending' | 'approved' | 'rejected' | 'posted' | 'sent' | 'failed'
+    hasMail: v.optional(v.boolean()),
     reviewedBy: v.optional(v.string()),
     reviewedAt: v.optional(v.number()),
     reviewNote: v.optional(v.string()),
@@ -1064,6 +1065,7 @@ export const geoTables = {
   })
     .index('draftKey', ['draftKey'])
     .index('statusTime', ['operatorStatus', 'createdAt'])
+    .index('statusMail', ['operatorStatus', 'hasMail'])
     .index('character', ['channelNumber', 'createdAt'])
     .index('thread', ['threadExternalId', 'createdAt'])
     .index('outlet', ['outletSlug', 'createdAt'])

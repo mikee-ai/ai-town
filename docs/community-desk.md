@@ -91,8 +91,10 @@ City Paper, Greenville Journal, WCBD) instead of the retired WUNC/WFAE endpoints
 ## Rules the server enforces
 
 - Only enabled outlets that accept comments and cover the resident's town.
-- 1 draft per character per 24 h, 3 per 7 days, one draft per thread fleet-wide; all caps
-  are re-checked at approval, not just at draft time.
+- 1 draft per character per 24 h, 3 per 7 days, one draft per thread fleet-wide; approval
+  re-reads each subject through its `character`, `outlet`, and `thread` index, so a busy
+  global queue cannot hide a character's recent drafts. Draft selection is bounded to 60
+  stories per hub and 180 residents per pass to stay inside Convex's 1 s query budget.
 - Per-outlet cooldown (30 days for letters, 3–7 days for forums).
 - Draft must contain ≥2 tokens from the real story, a local anchor, and stay under the
   outlet word limit.
@@ -103,8 +105,9 @@ City Paper, Greenville Journal, WCBD) instead of the retired WUNC/WFAE endpoints
 - Jaccard < 0.34 against the last 25 fleet drafts.
 - Every draft carries: `— <Name>, <Town> (AI Town TV resident; drafted with AI assistance)`.
 - `approveCommunityDraft` re-validates the edited text *and* eligibility before it queues
-  anything. Rejecting an approved email cancels its queued Stalwart row before marking the
-  draft rejected; a message already sent can only be reconciled.
+  anything. Rejecting an approved email cancels it only while its Stalwart row is still
+  queued; once the sender claims it, reject refuses and the draft is reconciled from the
+  delivery result instead.
 - The queue pauses at 30 pending drafts so a week away does not create an unreviewable pile.
   Stories older than 14 days are pruned once they have no live draft.
 

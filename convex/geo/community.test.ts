@@ -40,6 +40,7 @@ const INDEXES: Record<string, Record<string, string[]>> = {
   communityDrafts: {
     draftKey: ['draftKey'],
     statusTime: ['operatorStatus', 'createdAt'],
+    statusMail: ['operatorStatus', 'hasMail'],
     character: ['channelNumber', 'createdAt'],
     thread: ['threadExternalId', 'createdAt'],
     outlet: ['outletSlug', 'createdAt'],
@@ -954,6 +955,109 @@ describe('Community Desk Convex handlers', () => {
     expect(canApproveDraft({ operatorStatus: 'approved' })).toBe(false);
   });
 
+  test('approval uses the character index, not a global newest-80 window', async () => {
+    await communityHandlers.seedOutlets(db, { nowMs: NOW });
+    db.insert('communityThreads', {
+      externalId: 'https://mountainx.com/news/river-plan',
+      outletSlug: 'mountain-xpress',
+      outletName: 'Mountain Xpress',
+      hubSlug: 'asheville',
+      coverageHubs: ['asheville'],
+      state: 'NC',
+      title: 'Asheville approves river flood repair plan for Riverside Drive',
+      summary: 'Crews will rebuild the greenway and two culverts along the river.',
+      url: 'https://mountainx.com/news/river-plan',
+      publishedAt: NOW - 1000,
+      topics: ['flooding'],
+      status: 'open',
+      fetchedAt: NOW,
+    });
+    // This character already drafted 30 seconds ago; it must be found via the character index
+    // even after 80 unrelated newer drafts push it out of the global window.
+    db.insert('communityDrafts', {
+      draftKey: '110:prior',
+      threadExternalId: 'prior',
+      outletSlug: 'the-state',
+      participationMode: 'email',
+      hubSlug: 'asheville',
+      channelNumber: 110,
+      operatorStatus: 'pending',
+      draftText: 'prior draft',
+      createdAt: NOW - 30_000,
+      updatedAt: NOW - 30_000,
+    });
+    for (let i = 0; i < 90; i += 1) {
+      db.insert('communityDrafts', {
+        draftKey: `filler-${i}`,
+        threadExternalId: `filler-${i}`,
+        outletSlug: 'charlotte-observer',
+        participationMode: 'web_form',
+        hubSlug: 'dilworth',
+        channelNumber: 900 + i,
+        operatorStatus: 'pending',
+        draftText: `filler ${i}`,
+        createdAt: NOW + i,
+        updatedAt: NOW + i,
+      });
+    }
+    const draftId = db.insert('communityDrafts', {
+      draftKey: '110:target',
+      threadExternalId: 'https://mountainx.com/news/river-plan',
+      threadTitle: 'Asheville approves river flood repair plan for Riverside Drive',
+      threadUrl: 'https://mountainx.com/news/river-plan',
+      outletSlug: 'mountain-xpress',
+      outletName: 'Mountain Xpress',
+      participationMode: 'email',
+      hubSlug: 'asheville',
+      idx: 0,
+      channelNumber: 110,
+      characterName: 'Nora Bell',
+      draftText:
+        'I live in Asheville and drive Riverside Drive most mornings, so the river flood repair is not abstract to me. As a nurse, I care about whether the clinic route stays open during the next storm. What is the first fix residents will actually see?',
+      disclosureText: '— Nora Bell, Asheville (AI Town TV resident; drafted with AI assistance)',
+      copyText: '',
+      wordCount: 44,
+      decision: 'approve_draft',
+      passed: true,
+      reasons: [],
+      operatorStatus: 'pending',
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    await expect(
+      communityHandlers.approveDraft(db, { draftId, reviewedBy: 'tester', nowMs: NOW }),
+    ).rejects.toThrow('already drafted in the last 24h');
+  });
+
+  test('reject refuses to cancel an email the sender already claimed', async () => {
+    await communityHandlers.seedOutlets(db, { nowMs: NOW });
+    db.insert('stalwartOutbox', {
+      mailId: 'ch0110-mail-0009',
+      channelNumber: 110,
+      status: 'claimed',
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    const draftId = db.insert('communityDrafts', {
+      draftKey: '110:claimed',
+      threadExternalId: 'claimed',
+      outletSlug: 'mountain-xpress',
+      participationMode: 'email',
+      hubSlug: 'asheville',
+      channelNumber: 110,
+      operatorStatus: 'approved',
+      hasMail: true,
+      mailId: 'ch0110-mail-0009',
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    await expect(
+      communityHandlers.rejectDraft(db, { draftId, reviewedBy: 'tester', nowMs: NOW }),
+    ).rejects.toThrow('already claimed');
+    expect((db.get(draftId) as any).operatorStatus).toBe('approved');
+    expect(db.dump('stalwartOutbox')[0].status).toBe('claimed');
+  });
+
   test('approval refuses an outlet that does not cover the resident', async () => {
     await communityHandlers.seedOutlets(db, { nowMs: NOW });
     db.insert('communityThreads', {
@@ -1113,6 +1217,7 @@ describe('Community Desk Convex handlers', () => {
       participationMode: 'email',
       channelNumber: 110,
       operatorStatus: 'approved',
+      hasMail: true,
       mailId: 'ch0110-mail-0001',
       createdAt: NOW,
       updatedAt: NOW,
@@ -1124,6 +1229,7 @@ describe('Community Desk Convex handlers', () => {
       participationMode: 'email',
       channelNumber: 110,
       operatorStatus: 'approved',
+      hasMail: true,
       mailId: 'ch0110-mail-0002',
       createdAt: NOW,
       updatedAt: NOW,
