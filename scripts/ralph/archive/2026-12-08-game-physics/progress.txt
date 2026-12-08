@@ -1,0 +1,20 @@
+# Ralph Progress Log
+Started: 2026-12-08
+Project: AI Town Carolinas - Game Physics (ralph/aitown-game-physics)
+Slate: agent-stories/PHYSICS_STORIES.md, Epics P-T, eight open stories.
+Note for the first iteration: P1 (Broadphase + CollisionLayer) and P2 (PropBody +
+stepProps) are already shipped in src/geo/stage3d/physics.ts, so they are not in the
+slate. Q1 is half-present as StreetTrafficSim (traffic.ts: fixed-lane cruise, 3.5 m
+smooth braking, parked-car colliders) - the open half is the bicycle model, pure-pursuit
+lane following, docks and spawn/despawn. Confirm with the loop's step 3 before writing.
+Previous run archived to archive/2026-12-08-aitown-autonomy-wave2/.
+---
+
+## Codebase Patterns
+- Physics is hand-rolled in src/geo/stage3d/physics.ts: no cannon-es, Rapier or ammo, ever.
+- Every system steps inside the shared 60 Hz accumulator and must be seeded/deterministic;
+  jest asserts against seeded runs, never wall-clock.
+- Pool everything and mask sleeping bodies out of the pool walk; dormant systems cost ~0.
+- Physics hooks in one place: the stepActors call site in renderer.ts.
+- Ship dormant by default (disabled flag, empty manifest, zero-probability event) so a
+  merged story changes nothing a viewer can see until a later story turns it on.

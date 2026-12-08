@@ -1,0 +1,142 @@
+{
+  "project": "AI Town Carolinas - Game Physics",
+  "branchName": "ralph/aitown-game-physics",
+  "description": "Game physics pass for aitown.tv: vehicles, ragdolls, destruction and ballistics. Backlog: agent-stories/PHYSICS_STORIES.md (Epics P-T). P1 (Broadphase + CollisionLayer) and P2 (PropBody + stepProps) already shipped in src/geo/stage3d/physics.ts, so this slate starts at the eight open stories, roots first. All work is frontend-only, hand-rolled physics (no cannon-es/Rapier/ammo), fixed 60 Hz timestep, seeded and deterministic, and ships dormant by default so the live stream is unchanged until a later story turns it on.",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "R1: Scripted ragdoll - stumbles, faints, getting back up",
+      "description": "As a viewer, I want a resident who trips, faints or drops a load to actually fall and get back up, so the stream's money shots stop happening off-camera. PHYSICS_STORIES R1. Files: physics.ts (RagdollState + startRagdoll/stepRagdolls), humanMesh.ts (pose read-out while ragdolled), characters.ts (scripted intents stumble/faint/overload-drop). Dormant by default: one rig per active event, not per resident; 6-particle Verlet skeleton rooted at the current pelvis; recovery blends ragdoll to normal animation over the last 0.4 s; budget <= 0.03 ms/frame while one rig is live, ~0 dormant.",
+      "acceptanceCriteria": [
+        "Segment lengths stay within tolerance across the fall (same invariant the existing VerletChain test asserts)",
+        "Recovery: pelvis returns within 3 cm of its pre-event standing position",
+        "Determinism: two seeded faint runs produce identical final particle positions",
+        "Isolation: a second resident's state map is unchanged during the event",
+        "Frame budget: <= 0.03 ms/frame while one rig is live and ~0 when dormant",
+        "Tests pass: npm test -- src/geo/stage3d/stage3d.test.ts",
+        "Typecheck passes: npx tsc --noEmit",
+        "Verify in browser: CH 110 gym, plus a restaurant faint"
+      ],
+      "priority": 1,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-002",
+      "title": "Q1: Delivery vans that actually drive",
+      "description": "As a viewer, I want delivery vans that drive, brake, park and despawn on real streets, so the town reads as a living economy instead of painted roads. PHYSICS_STORIES Q1. Already present: StreetTrafficSim (traffic.ts) cruises fixed lanes with 3.5 m smooth braking and car colliders - confirm that with step 3 of the loop before writing code, and build the missing half: a kinematic bicycle model (pos/heading/speed/steerAngle/wheelBase integrated at the fixed timestep), pure-pursuit lane following over authored per-hub lane polylines, intersection reservation 3 m ahead of the bumper, vehicle-vs-vehicle impulse exchange (restitution 0.2), and 1-3 delivery runs per hub that spawn at the edge, dwell 20-40 s at a flagged dock and despawn. Files: physics.ts (VehicleBody + stepVehicles), scenes.ts (lane polylines from realworld.ts street data, loading docks), renderer.ts (van mesh with rotating wheels and brake/tail emissive quads). Budget <= 0.03 ms/frame with 3 vans live.",
+      "acceptanceCriteria": [
+        "Pure-pursuit: van on a fixed lane polyline converges to <= 0.2 m cross-track error within 3 s",
+        "Bicycle model: steering radius approximates wheelBase / tan(steerAngle) within 5%, and yaw increases monotonically for a held left steer",
+        "Stop test: van halts fully behind an actor crossing its lane and resumes after the lane clears",
+        "Determinism over 10 simulated seconds",
+        "Frame budget: <= 0.03 ms/frame with 3 vans live",
+        "Tests pass: npm test -- src/geo/stage3d/stage3d.test.ts",
+        "Typecheck passes: npx tsc --noEmit",
+        "Verify in browser: any hub street scene, Cinema camera"
+      ],
+      "priority": 2,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-003",
+      "title": "T1: Projectile core - gravity, drag, bounce",
+      "description": "As an engine owner, I need one correct pooled projectile integrator so fireworks (T2), thrown balls (T3) and knockdowns (R2) all have a physics substrate. PHYSICS_STORIES T1. Files: physics.ts (Projectile + spawnProjectile/stepProjectiles), renderer.ts (draw through the existing instanced-particle path). Pooled max 128; explicit Euler at the fixed timestep with quadratic drag, ground bounce + tangential friction, max 3 bounces then rest and despawn into a particle splash; sphere-vs-static-AABB, sphere-vs-prop and sphere-vs-actor-capsule; the only entry point is an explicit physics.spawnProjectile({origin, velocity, ...}) - ambient code paths never spawn. Budget <= 0.02 ms/frame with 16 live projectiles.",
+      "acceptanceCriteria": [
+        "Range: a 15 m/s 45-degree launch on level ground lands within 2% of the analytic vacuum range minus a stated drag correction",
+        "Bounce: energy strictly decreasing; despawn after exactly 3 bounces",
+        "Wall: sphere-vs-AABB reflection matches the normal-component prediction exactly",
+        "Determinism: two seeded runs produce identical trajectories",
+        "Frame budget: <= 0.02 ms/frame with 16 live projectiles",
+        "Tests pass: npm test -- src/geo/stage3d/stage3d.test.ts",
+        "Typecheck passes: npx tsc --noEmit"
+      ],
+      "priority": 3,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-004",
+      "title": "Q2: Street life - yielding, curb waits, near-miss events",
+      "description": "As a viewer, I want residents to step back from a moving van and wait at the curb, so traffic and people read as sharing one street. PHYSICS_STORIES Q2. Depends on Q1 (US-002). Files: physics.ts (vehicle-avoidance term in the stepActors steering block), behavior.ts (routes that cross lanes, curb waypoints). Danger cone that widens with vehicle speed produces a lateral steering force plus a forward pause; curb waypoints dwell until the nearest vehicle is beyond a ~2.5 s time gap, walking anyway after ~6 s; one-shot nearMiss event when a vehicle passes within 1.2 m without contact; parked vans become live furniture-equivalent colliders while dwelling.",
+      "acceptanceCriteria": [
+        "Curb test: a route across an occupied lane pauses >= 1.5 s and never intersects the van's swept path",
+        "Flinch test: an actor 0.9 m from a passing van gains lateral velocity away from the lane, then resumes",
+        "No deadlock: 4 residents at one curb over 60 sim-seconds all eventually cross",
+        "Tests pass: npm test -- src/geo/stage3d/stage3d.test.ts",
+        "Typecheck passes: npx tsc --noEmit",
+        "Verify in browser"
+      ],
+      "priority": 4,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-005",
+      "title": "R2: Impulse knockdowns - vehicles, projectiles, props",
+      "description": "As a viewer, I want contact to matter: a van that clips a resident, a ball that catches someone, a crate shoved at speed puts them down and they get up. PHYSICS_STORIES R2. Depends on R1 (US-001), Q1 (US-002) and T1 (US-003). Files: physics.ts (vehicleHit/projectileHit/propHit consumers calling startRagdoll with an impulse), characters.ts (knockdown kind: heavier fall, longer recovery than stumble). One impulse threshold J_min splits stumble from knockdown; recovery window scales 1.5-4 s with impact speed; an actor ragdolled in the last 8 s is immune to new knockdowns; knockedDown(actorId, byKind) goes on the world event list.",
+      "acceptanceCriteria": [
+        "Threshold: identical contact geometry at 0.8x and 1.2x J_min yields stumble and knockdown respectively",
+        "Impulse: ragdoll initial pelvis velocity matches the contact normal within tolerance",
+        "Cooldown: a second contact inside 8 s spawns no second rig",
+        "Tests pass: npm test -- src/geo/stage3d/stage3d.test.ts",
+        "Typecheck passes: npx tsc --noEmit",
+        "Verify in browser"
+      ],
+      "priority": 5,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-006",
+      "title": "S1: Breakable props and settling debris",
+      "description": "As a viewer, I want venues that can take damage - a knocked-over bin, shattered storefront glass, splintered crates - so the town reads as a place with weather and bad drivers. PHYSICS_STORIES S1. Depends on P2 (shipped) and T1 (US-003). Files: physics.ts (Breakable + spawnDebris), venueCloner.ts / scenes.ts (breakable descriptors: debris count, sizes, shard colour), renderer.ts (intact mesh to broken-state mesh plus debris instances). Destruction is authored, not simulated: an impulse threshold flips intact to broken, spawns a pre-authored debris recipe as ordinary PropBodies, adds a 6-10 particle shatter flash, despawns debris after 30-90 s and restores the intact prop on a 60-180 s schedule. Budget <= 0.05 ms/frame with <= 24 debris awake.",
+      "acceptanceCriteria": [
+        "Threshold: contact below threshold leaves the prop intact",
+        "Recipe: a break spawns exactly n debris with total volume within 20% of the intact prop's",
+        "Cleanup: after lifetime all debris are pooled and the intact prop is restored",
+        "Determinism over the full break-settle-despawn cycle",
+        "Frame budget: <= 0.05 ms/frame with <= 24 debris awake",
+        "Tests pass: npm test -- src/geo/stage3d/stage3d.test.ts",
+        "Typecheck passes: npx tsc --noEmit",
+        "Verify in browser"
+      ],
+      "priority": 6,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-007",
+      "title": "T3: Throwables, the wind field, and the storm pass",
+      "description": "As a viewer, I want residents to throw a ball to each other and a storm to knock loose things over, so collisions, ballistics and knockdowns close into one system. PHYSICS_STORIES T3. Depends on P2 (shipped), T1 (US-003) and R2 (US-005). Files: physics.ts (global wind {dirX, dirZ, gustMph} read by stepProjectiles and the actors' existing wind push, ThrowIntent API), behavior.ts (pickup / throw at a partner with seeded accuracy error), characters.ts (throw pose hooks). Drag becomes wind-relative |v-w|(v-w); a throw computes a ballistic arc with sigma 2-4 degrees and hands the held prop's body to the projectile; a catch within the catch window returns it, a bad throw can stagger through R2; when gustMph passes a hub threshold, blueprint-tagged loose signs and bins are tested against the S1 threshold - no new destruction code.",
+      "acceptanceCriteria": [
+        "Wind: with constant crosswind w, a vacuum-range shot lands within 15% of the analytic 0.5*k*|w|*t^2-order displacement (assert against numeric integration)",
+        "Throw/catch: seeded throw to a stationary catcher 6 m away catches >= 80% over 50 seeds",
+        "Storm: flagged bins with threshold below the gust impulse break within one gust window, and others do not",
+        "Tests pass: npm test -- src/geo/stage3d/stage3d.test.ts",
+        "Typecheck passes: npx tsc --noEmit",
+        "Verify in browser"
+      ],
+      "priority": 7,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "US-008",
+      "title": "T2: Seeded fireworks and celebration shows",
+      "description": "As a viewer, I want fireworks over hub celebrations, so ballistics becomes visible without touching any resident's behaviour. PHYSICS_STORIES T2 (P2 polish). Depends on T1 (US-003). Files: physics.ts (FireworkShow scheduler queueing shell launches, burst to particle fan), scenes.ts (per-hub launch points, start time, count), renderer.ts (emissive burst treatment through the existing particle shader path). Shell launches up, despawns at apex or timer and emits 30-60 particles (peony, willow, crackle); shows are seeded and replay identically; attached to the calendar the town already runs, capped at 1 live show per hub and 4 town-wide, with at most ~120 live particles and 4 airborne shells; events emitted for the audio layer later.",
+      "acceptanceCriteria": [
+        "Determinism: the same-seed show twice produces identical trajectories and burst timings",
+        "Budget: peak live particles stay <= cap across a full show",
+        "Timing: launches align to the schedule within one tick",
+        "Tests pass: npm test -- src/geo/stage3d/stage3d.test.ts",
+        "Typecheck passes: npx tsc --noEmit",
+        "Verify in browser"
+      ],
+      "priority": 8,
+      "passes": false,
+      "notes": ""
+    }
+  ]
+}

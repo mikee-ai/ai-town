@@ -1,183 +1,27 @@
-# Ralph Progress Log — AI Town Autonomy Wave 2
-Started: 2026-12-01
+# Ralph Progress Log
+Started: 2026-12-08
+Project: AI Town Carolinas - Game Physics (ralph/aitown-game-physics)
+Slate: agent-stories/PHYSICS_STORIES.md, Epics P-T, eight open stories.
+Note for the first iteration: P1 (Broadphase + CollisionLayer) and P2 (PropBody +
+stepProps) are already shipped in src/geo/stage3d/physics.ts, so they are not in the
+slate. Q1 is half-present as StreetTrafficSim (traffic.ts: fixed-lane cruise, 3.5 m
+smooth braking, parked-car colliders) - the open half is the bicycle model, pure-pursuit
+lane following, docks and spawn/despawn. Confirm with the loop's step 3 before writing.
+Previous run archived to archive/2026-12-08-aitown-autonomy-wave2/.
+---
 
 ## Codebase Patterns
-- Branch is `ralph/aitown-autonomy-wave2` (already checked out). Do NOT switch branches.
-- Run TypeScript verification with `npx tsc --noEmit`.
-- Run Convex geo unit tests with `bun test convex/geo/<file>.test.ts` (and `bun test workers/email-inbound/src/reports.test.ts` for US-002).
-- Run Python unit tests with `python3 -m unittest scripts/<file>.py`.
-- In `convex/geo/adminHttp.ts`, call new functions via `(api.geo as any).<module>.<fn>`.
-- In `convex/crons.ts`, inspect how existing `crons.interval(...)` calls `internal.geo.*` and cast `(internal.geo as any).*` if `convex/_generated/api.d.ts` hasn't been regenerated yet.
-- In `scripts/computer_orchestrator.py`, keep `--user={os.getuid()}:{os.getgid()}` and `--entrypoint /bin/bash` for `mode="shell"` intact — those were verified live on `mikee-eq`.
-- Never use public `ntfy.sh` or closed-source SaaS; self-hosted `ntfy` is `http://127.0.0.1:8486/aitown-alerts`.
-- `workers/email-inbound` has its own `node_modules` (postal-mime); keep pure parsers free of
-  Worker-only imports so `bun test` runs them from the repo root without that dir.
-- The deliverability ingest body shape is the source of truth for report parsers — see
-  `convex/geo/deliverability.ts` `IngestDeliverabilityReportArgs` before changing `reports.ts`.
-- Container secrets go through `--env-file` only: `run_single_job` writes a `0600` temp file
-  (`write_env_file`), passes it as `env_file=` to `build_docker_command`, and deletes it in a
-  `finally` (`remove_env_file`). Never add a secret-bearing `-e KEY=value` to the argv.
-- `mode="task"` runs `--entrypoint python3 <image> -c TASK_RUNNER_SCRIPT`; `mode="shell"`
-  keeps `--entrypoint /bin/bash`, `mode="browser"` keeps the image default entrypoint.
----
+- Physics is hand-rolled in src/geo/stage3d/physics.ts: no cannon-es, Rapier or ammo, ever.
+- Every system steps inside the shared 60 Hz accumulator and must be seeded/deterministic;
+  jest asserts against seeded runs, never wall-clock.
+- Pool everything and mask sleeping bodies out of the pool walk; dormant systems cost ~0.
+- Physics hooks in one place: the stepActors call site in renderer.ts.
+- Ship dormant by default (disabled flag, empty manifest, zero-probability event) so a
+  merged story changes nothing a viewer can see until a later story turns it on.
 
-## 2026-12-01 15:52 - US-001 (Stuck-Job & Stale-Claim Reclaimer + Stalwart Brake Reset)
-- Added `characterComputersHandlers.reclaimStaleComputerJobs`: reclaims `claimed`/`running`
-  jobs whose last progress (`startedAt ?? claimedAt ?? updatedAt`) is older than
-  `timeoutSec + graceSec (default 60)`. Requeues once (`attempts < maxAttempts`, default 2),
-  fails afterwards with `reclaimed: ...`, and returns the owning computer row to `idle`
-  (only when its `activeJobId`/`lastJobId` matches a reclaimed job).
-- Added `characterComputers.reclaimStaleComputerJobs` (admin mutation) and
-  `reclaimStaleComputerJobsInternal` (internalMutation for cron).
-- Added `stalwartOutboxHandlers.reclaimStaleStalwartClaims` (requeues `claimed` rows older
-  than 10 min, clears workerId/claimedAt, keeps attempts) +
-  `resetStalwartBounceBrake` (resolves open `stalwart_bounce_brake` alerts, writes the
-  `brakeResetAt` cutoff to the new `stalwartBrakeState` singleton row).
-- `loadBrake` now ignores terminal deliveries with `updatedAt < brakeResetAt`, so an
-  acknowledged bad batch cannot keep claims frozen; post-reset bounces re-trip normally.
-- Wired POST `/admin-api/computer/reclaim-stale`, `/admin-api/comms/stalwart/reclaim-stale`,
-  `/admin-api/comms/stalwart/reset-brake` in `convex/geo/adminHttp.ts`.
-- Added two 10-minute `crons.interval` jobs in `convex/crons.ts`.
-- Files changed: convex/geo/characterComputers.ts, convex/geo/stalwartOutbox.ts,
-  convex/geo/schema.ts, convex/geo/adminHttp.ts, convex/crons.ts,
-  convex/geo/characterComputers.test.ts, convex/geo/stalwartOutbox.test.ts.
-- Verified: `bun test convex/geo/characterComputers.test.ts convex/geo/stalwartOutbox.test.ts`
-  (41 pass / 0 fail) and `npx tsc --noEmit` (clean).
-- **Learnings for future iterations:**
-  - Crash recovery must bypass `nextJobStatus`: `running -> requeue` is not a legal
-    transition, so reclaim patches status directly instead of replaying the state machine.
-  - The bounce brake is a *window* over `stalwartOutbox` terminal rows keyed by `updatedAt`;
-    any new brake input (e.g. complaint ingest) must go through `loadBrake` to respect
-    `brakeResetAt`.
-  - `stalwartBrakeState` is a singleton keyed by `key = 'stalwart_outbox_brake'`; add the
-    row lazily with `insert` when absent rather than seeding it in a migration.
----
-
-## 2026-12-01 16:18 - US-003 (Per-Character Proxy Env-File & Headless Agent Zero Task Mode)
-- `characterComputersHandlers.claimNextComputerJob` now returns `characterEmail`
-  (`<workspace.slug>@aitown.tv`, e.g. `ch0110@aitown.tv`) and `egressHint` from the
-  `characterDevices` row: `{ homeSignupExitIp, proxyRef, egressMode }` or `null`.
-  `safeProxyRef` strips `user:pass@` from `proxyEndpoint`, so a worker learns *which*
-  proxy is bound but never receives the credential.
-- `scripts/computer_orchestrator.py`: `collect_container_env` gathers `HTTP_PROXY`/
-  `HTTPS_PROXY`/`NO_PROXY` + `AITOWN_LLM_BASE_URL`/`AITOWN_LLM_API_KEY`/`AITOWN_LLM_MODEL`
-  plus `AITOWN_CHARACTER_EMAIL`/`AITOWN_EGRESS_HINT`; `write_env_file` writes them to a
-  `0600` temp file (key/newline validated) that is removed in a `finally` even when docker
-  fails. `build_docker_command` takes `env_file=` and emits `--env-file`, no inline secrets.
-- `mode="task"` now runs `--entrypoint python3 <image> -c TASK_RUNNER_SCRIPT`: one
-  OpenAI-compatible `/chat/completions` turn against `AITOWN_LLM_BASE_URL`, JSON on stdout,
-  exit 0/1, and a dry-run summary when the base URL is unset (no TUI, no stdin).
-- `claim_and_run_once` forwards `characterEmail`/`egressHint` from the claim into the job.
-- Files changed: convex/geo/characterComputers.ts, convex/geo/characterComputers.test.ts,
-  scripts/computer_orchestrator.py, scripts/test_computer_orchestrator.py.
-- Verified: `python3 -m unittest scripts/test_computer_orchestrator.py` (37 pass),
-  `bun test convex/geo/characterComputers.test.ts` (20 pass / 0 fail), `npx tsc --noEmit`
-  (clean), plus a `--mode task --dry-run` CLI smoke test.
-- **Learnings for future iterations:**
-  - `docker run` reads `--env-file` client-side, so the file only needs to be readable by
-    the orchestrator uid; it must still be `0600` because it holds the proxy password.
-  - Dry-run must not create the env file (tests assert an empty temp dir); it returns
-    `env_file_keys` (names only) instead of values.
-  - `run_single_job` builds the command *inside* the try that owns the env file, so a
-    rejected mode/prompt still cleans the temp file up.
----
-
-## 2026-12-01 16:05 - US-002 (Cloudflare Email Worker DMARC & TLS-RPT Auto-Ingest)
-- Added `workers/email-inbound/src/reports.ts`: pure `parseDmarcXml(xmlText)`,
-  `parseTlsRptJson(jsonText)`, `parseDeliverabilityReport(text)` (XML/JSON sniff) and
-  `maybeGunzip(bytes)`. Parsed objects are already shaped like the ingest body.
-- DMARC: `policy_evaluated` wins (it already encodes alignment); when absent, an
-  `auth_results` spf/dkim entry counts only if its domain is aligned with `<header_from>`.
-  `date_range` seconds are converted to ms. Multiple `<record>` blocks fold into
-  total/spf/dkim/dmarcAligned counters.
-- TLS-RPT: `total-*-session-count` summed across every `policies[]` entry; `policy-domain`
-  is the reporting domain; ISO `date-range` parsed via `Date.parse`.
-- `index.ts`: recipients `dmarc@aitown.tv` / `tlsrpt@aitown.tv` (header + parsed `To`, including
-  groups) branch to `AITOWN_DELIVERABILITY_URL` (default
-  `https://aitown.tv/admin-api/email/deliverability/ingest`); report attachments are
-  gzip-inflated when needed, plain-text body is the fallback; dedupes by `reportType:reportId`.
-  Ordinary resident mail still goes to `/admin-api/comms/inbound` unchanged.
-- Added `AITOWN_DELIVERABILITY_URL` to `wrangler.jsonc` vars.
-- Files changed: workers/email-inbound/src/{reports.ts,reports.test.ts,index.ts},
-  workers/email-inbound/wrangler.jsonc.
-- Verified: `bun test workers/email-inbound/src/reports.test.ts` (7 pass / 0 fail) and
-  `npx tsc --noEmit` (clean). No browser verification needed (no UI change).
-- **Learnings for future iterations:**
-  - `parseDmarcXml` takes the `<spf>`/`<dkim>` result from inside `policy_evaluated`; extracting
-    all `<spf>` blocks from a record would also match the `auth_results` wrapper, so scope
-    the block first.
-  - `message.setReject` on a report mailbox is only used when nothing parses or ingest
-    returns 400 — transient 5xx must `throw` so Cloudflare retries the delivery.
----
-
-## 2026-12-01 16:42 - US-004 (Fail-Closed Autonomous Trigger Dispatcher Script & Tests)
-- Added `scripts/autonomy_dispatcher.py`: paced, fail-closed dispatcher over
-  `/admin-api/presence/profile`, `/admin-api/computer/status`, `/admin-api/comms/history`,
-  and `POST /admin-api/computer/run` (`mode="task"` only). CLI: `--once`, `--dry-run`,
-  `--base-url` (default `http://127.0.0.1:8808`), `--channels 110,442|sample`,
-  `--max-jobs` (default 3), `--pause-sec` (default 5), `--json`.
-- Pure decision helper `select_eligible_trigger(profile, computer_status, local_hour, now_ms)`
-  skips (never raises) on `profile_unavailable` / `status_unavailable` / `quarantined` /
-  `busy` (`claimed`|`running` or `activeJobId`) / `no_active_hours` /
-  `outside_active_hours` (inclusive + midnight wrap, same rule as
-  `isHourWithinActiveWindow`) / `posted_within_24h` (from `lastPostAt` on status or
-  profile, `cooldownRemainingMs` reported).
-- Eligible characters get a draft-only prompt (`build_task_prompt`) carrying the voice
-  context (casing, length style, rating bias, chronotype window, preferred communities)
-  and hard rules: never post/reply/email/DM, never invent a visit, return
-  `{"draftText": ...}` for the `# A` pre-post gate.
-- Reuses `computer_orchestrator.{load_admin_token, validate_base_url, redact_secrets,
-  CHARACTER_COUNT}` so token handling, the loopback-http refusal, and log redaction stay
-  in one place. Fetch/enqueue errors on a channel become `fetch_failed: ...` /
-  `enqueue_failed: ...` skips, never a crash or a partial publish.
-- Added `scripts/test_autonomy_dispatcher.py` (41 tests): active-hour gating incl.
-  boundaries and night-owl wrap, 24h cooldown, busy/quarantined precedence, prompt
-  contents + length bound, channel parsing, dry-run enqueues nothing, real
-  `mode="task"` payload to `/admin-api/computer/run`, max-jobs pacing, CLI
-  dry-run/JSON output.
-- Files changed: scripts/autonomy_dispatcher.py (new), scripts/test_autonomy_dispatcher.py (new).
-- Verified: `python3 -m unittest scripts/test_autonomy_dispatcher.py` (41 pass, OK) and
-  `npx tsc --noEmit` (exit 0). No UI change, so no browser verification needed.
-- **Learnings for future iterations:**
-  - The dispatcher must never call `/admin-api/presence/evaluate` itself — that is the
-    operator/console path. It only enqueues draft-only computer jobs.
-  - `POST /admin-api/computer/run` already fails closed server-side (quarantine, 15-active
-    cap, prompt validation), so the dispatcher's own gate is defence in depth; keep both.
-  - Read routes are token-gated too, so `--dry-run` still needs the admin token for the
-    GETs even though it performs no POST.
----
-
-## 2026-12-01 16:58 - US-005 (/admin Console Autonomy & Mail Operations Panel)
-- Added `src/geo/AutonomyMailPanel.tsx`: operator panel over GET `/admin-api/computer/jobs`,
-  `/admin-api/presence/drafts`, `/admin-api/comms/stalwart/health`, and
-  `/admin-api/email/deliverability/summary?days=30` (Promise.allSettled so one bad route
-  never blanks the other three; failures surface as a red banner).
-- Deliverability card: health-grade badge (healthy→ok, warning→warn, critical→err), SPF /
-  DKIM / DMARC-aligned / TLS-success rates, message + session counts, the summary `reasons`
-  list, and an explicit "no reports yet" hint (unknown is never rendered as healthy).
-- Stalwart card: brake badge + reason banner, queue counts (queued/claimed/failed/cancelled),
-  sent/hard-bounce/complaint rates + min sample, `Reclaim Stale Claims` button, and
-  `Reset Bounce Brake` (danger) only when `tripped`.
-- Run Computer Job form (ch, mode task|shell|browser, prompt) → POST
-  `/admin-api/computer/run`, plus `Reclaim Stale Jobs` → POST `/admin-api/computer/reclaim-stale`.
-- Recent `# A` drafts list (decision/passed badge, platform, place, reasons) and the last 25
-  computer jobs (status/mode badge, attempts, prompt, error, output excerpt).
-- `src/geo/AdminConsole.tsx`: new `adminView` state + `Identity Vault` / `Autonomy & Mail`
-  toggle buttons in `.adm-actions`; the Autonomy view renders the panel in place of
-  `.adm-workspace` (identity view unchanged).
-- `src/geo/admin.css`: `.adm-autonomy`, `.adm-autonomy-head`, `.adm-reason-list` styles.
-- Files changed: src/geo/AutonomyMailPanel.tsx (new), src/geo/AdminConsole.tsx,
-  src/geo/admin.css.
-- Verified: `npx tsc --noEmit` (exit 0) and `npm run build` (exit 0, built in ~5s).
-  No browser verification was run (no browser tooling in this loop) — the tab and cards
-  need a manual click-through on https://aitown.tv/admin.
-- **Learnings for future iterations:**
-  - The admin UI uses Convex `useQuery` for most data, but the Autonomy panel talks to
-    `/admin-api/*` directly. Relative paths work in production because aitown.tv proxies
-    `/admin-api` to the Convex HTTP router; `API_BASE` falls back to `VITE_CONVEX_SITE_URL`.
-  - `listGroundedDrafts` returns a bare array, while `listComputerJobs`, `getStalwartHealth`
-    and the deliverability summary return `{ ok: true, ... }`. `adminFetch` tolerates both
-    and turns `ok: false` into a thrown error.
-  - Brake-reset correctness depends on `loadBrake` honouring `brakeResetAt`; the panel just
-    POSTs and re-reads health, so any new brake input still has to go through `loadBrake`.
----
+## In-world web, unit 1 (2026-12-08) — WEB-01..WEB-04 verified by hand, not by a ralph iteration
+- Slate swapped in from the game-physics slate, which is archived at scripts/ralph/archive/2026-12-08-game-physics/ (prd.json + progress.txt), not deleted.
+- WEB-01: webSites + webPosts in convex/geo/schema.ts. WEB-02: convex/web/webLogic.ts, jest 16/16. WEB-03: seedPorch -> Lily Hartley / ch 541 (dilworth idx 0), run1 1 site + 3 posts, run2 0/0/3. WEB-04: ?mode=web&site=dilworth-porch renders title, 3 posts, byline ch 541, real venue datelines, live NWS desk line.
+- grounded 0: the live NWS feed had 2 active alerts, both western NC (asheville) and none for Mecklenburg, so no feed-provenance line was claimed on a Dilworth post. Re-seed with {"reset":true} once an advisory covers the hub.
+- dev data note: geo/seed:seedTownsfolk was re-run for `dilworth` only to backfill channelNumber (the hub's rows predated it). Names for that hub were regenerated by the current generator.
+- `npx tsc --noEmit` reports 2 pre-existing errors in convex/agent/embeddingsCache.ts (a file modified in the working tree before this work); every file in this change is clean and `npx vite build` exits 0.
