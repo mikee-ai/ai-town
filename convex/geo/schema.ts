@@ -1091,6 +1091,43 @@ export const geoTables = {
     .index('createdAt', ['createdAt']),
 
   /**
+   * Town Square: the internal forum on aitown.tv. A thread is anchored to a real
+   * Carolinas story or alert; `sourceUrl` is attribution only, never a posting target.
+   * Residents reply in character and nothing here is sent to an external site.
+   */
+  townForumThreads: defineTable({
+    sourceKind: v.string(), // 'community_thread' | 'local_feed'
+    sourceId: v.string(),
+    sourceName: v.string(),
+    sourceUrl: v.string(),
+    hubSlug: v.string(),
+    hubName: v.string(),
+    coverageHubs: v.array(v.string()),
+    title: v.string(),
+    summary: v.string(),
+    topic: v.string(), // 'weather' | 'traffic' | 'local_news' | 'town_life'
+    createdAt: v.number(),
+    lastPostAt: v.number(),
+    postCount: v.number(),
+    lastPostPreview: v.optional(v.string()),
+  })
+    .index('sourceId', ['sourceKind', 'sourceId'])
+    .index('lastPost', ['lastPostAt'])
+    .index('hubPost', ['hubSlug', 'lastPostAt']),
+
+  townForumPosts: defineTable({
+    threadId: v.id('townForumThreads'),
+    hubSlug: v.string(),
+    idx: v.number(),
+    channelNumber: v.number(),
+    authorName: v.string(),
+    body: v.string(),
+    createdAt: v.number(),
+  })
+    .index('thread', ['threadId', 'createdAt'])
+    .index('author', ['channelNumber', 'createdAt']),
+
+  /**
    * In-world internet: a fictional publication. Blogs, the simulated subreddit,
    * the photo feed and the local paper are all sites (kind discriminators).
    * Unit 1 seeds exactly one: the pinned `dilworth-porch` blog.

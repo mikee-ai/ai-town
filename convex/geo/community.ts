@@ -1264,6 +1264,25 @@ export const countPendingDrafts = internalQuery({
   },
 });
 
+/**
+ * Internal write seams used by `communityTick` / `communitySweep`.
+ *
+ * These were previously referenced without ever being defined — every sync
+ * failed with `Couldn't resolve api.geo.community.saveThreadBatch`. Wire them
+ * to the shared handlers so sync and reconcile actually tick.
+ */
+export const saveThreadBatch = internalMutation({
+  args: { threads: v.array(v.any()), nowMs: v.optional(v.number()) },
+  handler: async (ctx, args) =>
+    communityHandlers.saveThreadBatch(ctx.db as DatabaseWriter, args as { threads: CommunityThreadLike[]; nowMs?: number }),
+});
+
+export const reconcileDraftStatuses = internalMutation({
+  args: { nowMs: v.optional(v.number()) },
+  handler: async (ctx, args) =>
+    communityHandlers.reconcileDraftStatuses(ctx.db as DatabaseWriter, args as { nowMs?: number }),
+});
+
 /** Drop discovered stories older than the 14-day window; drafts keep their own copy. */
 export const pruneCommunity = internalMutation({
   args: { nowMs: v.optional(v.number()) },

@@ -140,6 +140,16 @@ crons.interval(
   {},
 );
 
+// Town Square: open forum threads on fresh real stories and add resident voices.
+// Entirely local to aitown.tv — seedThreads/reactToRecentThreads only read
+// `communityThreads` and `localFeedItems`; they never post to external systems.
+crons.interval(
+  'town forum sweep',
+  { minutes: 45 },
+  (internal.geo as any).townForum.townForumTick,
+  {},
+);
+
 export default crons;
 
 const TablesToVacuum: TableNames[] = [

@@ -2,6 +2,7 @@ import { dayOf, formatTownTime, minuteOfDay, statusAt } from '../../convex/geo/g
 import { formatCh, type HubDetail, type HubWeather, type Resident, type TownEvent } from './types';
 import PollsPanel from './PollsPanel';
 import EventsPanel from './EventsPanel';
+import TownSquarePanel from './TownSquarePanel';
 
 type Chat = {
   _id?: string;
@@ -240,6 +241,7 @@ export default function TownPanel({
       <div className="geo-section-title">overheard in {hub.name}</div>
       <PollsPanel hubSlug={hub.slug} />
       <EventsPanel hubSlug={hub.slug} onWatchChannel={onWatchChannel} />
+      <TownSquarePanel hubSlug={hub.slug} />
       {chats.length ? (
         chats.map((c) => (
           <div className="geo-chat" key={c._id ?? `${c.simMinute}-${c.names.join()}`}>
