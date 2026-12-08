@@ -206,11 +206,11 @@ scripted intents `stumble`, `faint`, `overload-drop`).
 4. Determinism: the rig takes the seeded RNG — same event and seed, same fall.
 **Budget:** ≤ 0.03 ms/frame while one rig is live; ~0 dormant.
 **Accept:**
-- [ ] Segment lengths stay within tolerance across the fall (same invariant the existing
+- [x] Segment lengths stay within tolerance across the fall (same invariant the existing
       VerletChain test asserts).
-- [ ] Recovery: pelvis returns within 3 cm of its pre-event standing position.
-- [ ] Determinism: two seeded `faint` runs → identical final particle positions.
-- [ ] Isolation: a second resident's state map is unchanged during the event.
+- [x] Recovery: pelvis returns within 3 cm of its pre-event standing position.
+- [x] Determinism: two seeded `faint` runs → identical final particle positions.
+- [x] Isolation: a second resident's state map is unchanged during the event.
 - [ ] Verify in browser (CH 110 gym; a restaurant faint).
 
 ### R2 🟢 P1 — Impulse knockdowns: vehicles, projectiles, props

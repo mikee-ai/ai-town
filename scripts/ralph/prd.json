@@ -19,7 +19,7 @@
       ],
       "priority": 1,
       "passes": false,
-      "notes": ""
+      "notes": "TIMEOUT 2026-12-08 - reached: R1 rig shipped (RagdollState + startRagdoll/stepRagdolls, 6-particle Verlet skeleton, 11 distance bones, gravity + ground friction, seeded LCG, decaying get-up anchor + 0.4 s blend), ragdollBodyTilt read-out, RAGDOLL_POSE_FOR_KIND, wired into both renderers behind a dormant __ragdoll(ch) hook; stage3d 74/74 incl. 4 new R1 tests (links <3%, pelvis within 3 cm, exact seeded replay, neighbour untouched, budget) - missing: browser check, the local vite Three.js loop never stepped its physics world (rig.t stayed 0) - next: run __ragdoll('faint',110) on the deployed spark build where the loop is live; npm run build is red on untouched peer WIP convex/geo/townForum*.ts"
     },
     {
       "id": "US-002",
@@ -37,7 +37,7 @@
       ],
       "priority": 2,
       "passes": false,
-      "notes": ""
+      "notes": "CLAIMED agent-buffy-8f21 2026-12-08T15:19:14Z"
     },
     {
       "id": "US-003",
