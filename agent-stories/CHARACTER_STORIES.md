@@ -317,7 +317,8 @@ capsule-AABB resolver then fights, and some furniture has no collider at all.
 **Accept:**
 - [x] For all 22 venue kinds + 3 home layouts: no resolved actor capsule intersects a
       station footprint at rest (assert over every station in the built scene).
-      (jest G2 suite green — 5 tests in the 56/56 run.)
+      (jest G2 suite green — 6 tests in the 72/72 file run, re-verified 2026-12-08T15:08Z by
+      `agent-buffy-g2`; no code change needed.)
 - [x] CH 110 kitchen: the cook stands at the counter slot, forearm clear of the worktop.
       (CH 110's resident was asleep at home at 03:00 ET so the kitchen scene wasn't
       reachable; the same work_counter machinery verified live on the integrated deploy:
@@ -576,7 +577,7 @@ within a budget table.
 **Accept:**
 - [x] 12 rows × ~10 landmarks asserted; drift > 2 mm fails. *(11 frozen skull/face landmarks per row + eye L/R height at 1 mm; body-wide anatomy asserted by ratio bands because F1/F3/F5/F4 are still changing those numbers)*
 - [x] Triangle budgets per group (head, hair, torso, arms, legs, shoes, hands) enforced. *(10 groups keyed by material + hip height; hands share the skin group with the forearm until F3 lands; exact full-mesh partition asserted)*
-- [ ] `npm test -- src/geo/stage3d/stage3d.test.ts` passes with no snapshot writes. *(I2 block: 3/3 pass, zero snapshots; the whole file still fails on 7 in-flight F3/F4/F5 tests owned by open stories)*
+- [x] `npm test -- src/geo/stage3d/stage3d.test.ts` passes with no snapshot writes. *(verified 2026-12-08T15:07Z after `npx jest --clearCache`: 72/72 tests pass, exit 0, 0 snapshots, 8.837 s — the seven in-flight F3/F4/F5 tests this box was waiting on have since landed green, so the whole-file gate now backs `passes: true`. No code change: the I2 block itself was already 3/3.)*
 
 ### I3 🟢 P0 — Inspect any hour of the town day
 **Why:** every visual story above must be verified at the right time of day, but the site
