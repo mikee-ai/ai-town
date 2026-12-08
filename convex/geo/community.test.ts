@@ -1514,6 +1514,64 @@ describe('Community Desk Convex handlers', () => {
     ).rejects.toThrow(/approved/i);
   });
 
+  test('approving a new-thread draft keeps the source link and title', async () => {
+    await communityHandlers.seedOutlets(db, { nowMs: NOW });
+    db.insert('communityThreads', {
+      externalId: 'new-thread:weddington:https://example.com/transit',
+      outletSlug: 'city-data-charlotte',
+      outletName: 'City-Data Charlotte forum',
+      hubSlug: 'weddington',
+      coverageHubs: ['weddington'],
+      state: 'NC',
+      title: 'Charlotte transit plan would add bus lanes on Independence Boulevard',
+      summary: 'The plan rebuilds two intersections near the school corridor.',
+      url: 'https://www.city-data.com/forum/newthread.php?do=newthread&f=76',
+      sourceUrl: 'https://example.com/transit',
+      publishedAt: NOW - 1000,
+      topics: ['transit', 'traffic'],
+      status: 'open',
+      threadKind: 'new_thread',
+      fetchedAt: NOW,
+    });
+    const draftId = db.insert('communityDrafts', {
+      draftKey: '326:new-thread:weddington:https://example.com/transit',
+      threadExternalId: 'new-thread:weddington:https://example.com/transit',
+      threadTitle: 'Charlotte transit plan would add bus lanes on Independence Boulevard',
+      threadUrl: 'https://www.city-data.com/forum/newthread.php?do=newthread&f=76',
+      sourceUrl: 'https://example.com/transit',
+      outletSlug: 'city-data-charlotte',
+      outletName: 'City-Data Charlotte forum',
+      participationMode: 'web_form',
+      threadKind: 'new_thread',
+      hubSlug: 'weddington',
+      idx: 0,
+      channelNumber: 326,
+      characterName: 'Maya Whitfield',
+      draftText: GOOD_DRAFT,
+      disclosureText: '— Maya Whitfield, Weddington (AI Town TV resident; drafted with AI assistance)',
+      copyText: `Title: Charlotte transit plan would add bus lanes on Independence Boulevard\n\n${GOOD_DRAFT}`,
+      wordCount: 43,
+      decision: 'approve_draft',
+      passed: true,
+      reasons: [],
+      operatorStatus: 'pending',
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+
+    const result: any = await communityHandlers.approveDraft(db, {
+      draftId,
+      reviewedBy: 'tester',
+      nowMs: NOW,
+    });
+    expect(result.ok).toBe(true);
+    expect(result.send).toBeNull();
+    const updated: any = db.get(draftId);
+    expect(updated.operatorStatus).toBe('approved');
+    expect(updated.sourceUrl).toBe('https://example.com/transit');
+    expect(updated.copyText).toContain('Title: Charlotte transit plan');
+  });
+
   test('reject blocks later approval and records the note', async () => {
     await communityHandlers.seedOutlets(db, { nowMs: NOW });
     const draftId = db.insert('communityDrafts', {

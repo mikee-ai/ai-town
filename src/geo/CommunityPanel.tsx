@@ -568,7 +568,6 @@ export default function CommunityPanel({ token }: { token: string }) {
                               href={draft.sourceUrl}
                               target="_blank"
                               rel="noreferrer"
-                              className="adm-link"
                             >
                               source story
                             </a>
