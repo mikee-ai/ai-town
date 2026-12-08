@@ -21,6 +21,7 @@ import {
   outletCoversHub,
   parseCommunityDraftResponse,
   pickThreadForResident,
+  planNewThreadPrompts,
   selectCommunityCandidates,
   sensitiveTopicLabel,
   synthesizeCommunityDraft,
@@ -454,9 +455,7 @@ describe('Community Desk forum venues + watchlists', () => {
     const facebook = communityForumVenue('beaufort', outlet('facebook-beaufort'));
     expect(facebook.venueName).toContain('Facebook');
     expect(facebook.venueUrl).toBe('https://www.facebook.com/BeaufortSC/');
-    expect(facebook.watchlistUrl).toBe(
-      'https://www.facebook.com/search/top?q=Beaufort%20SC',
-    );
+    expect(facebook.watchlistUrl).toBe('https://www.facebook.com/BeaufortSC/');
     expect(facebook.venueNote).toContain('personal Facebook account');
   });
 
@@ -539,6 +538,39 @@ describe('Community Desk forum venues + watchlists', () => {
     expect(newThread?.coverageHubs).toEqual(['weddington']);
     expect(newThread?.externalId).toContain('new-thread:weddington:');
     expect(newThread?.sourceName).toBe('The Charlotte Ledger');
+  });
+
+  test('the shared planner gives uncovered hubs distinct new-thread prompts', () => {
+    const prompts = planNewThreadPrompts({
+      hubs: [{ slug: 'monroe' }, { slug: 'weddington' }],
+      outlets: COMMUNITY_OUTLETS,
+      forumThreads: [],
+      feedStories: [
+        thread({ externalId: 'https://example.com/a' }),
+        thread({
+          externalId: 'https://example.com/b',
+          url: 'https://example.com/b',
+          title: 'Weddington leaders weigh a new park on the south side',
+          summary: 'The park would add fields and a walking loop near the elementary school.',
+        }),
+      ],
+      nowMs: NOW,
+    });
+    expect(prompts).toHaveLength(2);
+    expect(new Set(prompts.map((p) => p.sourceUrl)).size).toBe(2);
+    expect(prompts.every((p) => p.threadKind === 'new_thread')).toBe(true);
+  });
+
+  test('planner skips a hub whose covering forum fetch failed', () => {
+    const prompts = planNewThreadPrompts({
+      hubs: [{ slug: 'monroe' }],
+      outlets: COMMUNITY_OUTLETS,
+      forumThreads: [],
+      feedStories: [thread()],
+      nowMs: NOW,
+      unavailableForumSlugs: new Set(['city-data-charlotte']),
+    });
+    expect(prompts).toHaveLength(0);
   });
 
   test('summary-only unsafe topics are blocked before a thread is built', () => {

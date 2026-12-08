@@ -23,8 +23,8 @@ import { requireAdminToken, resolveResident } from './admin';
 import { COMMUNITY_OUTLETS, type CommunityOutletSeed } from './communityOutlets';
 import {
   buildCommunityDraftMessages,
-  buildNewThreadFromStory,
   buildThreadFromFeedItem,
+  planNewThreadPrompts,
   communityDraftKey,
   composeCommunityPayload,
   composeDisclosure,
@@ -123,7 +123,10 @@ function threadLike(doc: any): CommunityThreadLike {
     publishedAt: Number(doc.publishedAt ?? 0),
     topics: Array.isArray(doc.topics) ? doc.topics.map(String) : [],
     status: String(doc.status ?? 'open'),
-    ...(doc.threadKind ? { threadKind: String(doc.threadKind) } : {}),
+    ...(doc.threadKind === 'reply' || doc.threadKind === 'new_thread'
+      ? { threadKind: doc.threadKind }
+      : {}),
+    ...(doc.sourceUrl ? { sourceUrl: String(doc.sourceUrl) } : {}),
   };
 }
 
@@ -274,6 +277,7 @@ export const communityHandlers = {
           topics: thread.topics,
           status: thread.status,
           ...(thread.threadKind ? { threadKind: thread.threadKind } : {}),
+          ...(thread.sourceUrl ? { sourceUrl: thread.sourceUrl } : {}),
           fetchedAt: nowMs,
         } as any);
         updated += 1;
@@ -294,6 +298,7 @@ export const communityHandlers = {
           topics: thread.topics,
           status: thread.status,
           ...(thread.threadKind ? { threadKind: thread.threadKind } : {}),
+          ...(thread.sourceUrl ? { sourceUrl: thread.sourceUrl } : {}),
           fetchedAt: nowMs,
         } as any);
         inserted += 1;
@@ -1150,7 +1155,8 @@ export const insertDraft = internalMutation({
     outletName: v.string(),
     sourceName: v.optional(v.string()),
     participationMode: v.string(),
-    threadKind: v.optional(v.string()),
+    threadKind: v.optional(v.union(v.literal('reply'), v.literal('new_thread'))),
+    sourceUrl: v.optional(v.string()),
     venueName: v.optional(v.string()),
     venueUrl: v.optional(v.string()),
     watchlistUrl: v.optional(v.string()),
@@ -1205,6 +1211,7 @@ export const insertDraft = internalMutation({
       ...(args.sourceName ? { sourceName: args.sourceName } : {}),
       participationMode: args.participationMode,
       ...(args.threadKind ? { threadKind: args.threadKind } : {}),
+      ...(args.sourceUrl ? { sourceUrl: args.sourceUrl } : {}),
       ...(args.venueName ? { venueName: args.venueName } : {}),
       ...(args.venueUrl ? { venueUrl: args.venueUrl } : {}),
       ...(args.watchlistUrl ? { watchlistUrl: args.watchlistUrl } : {}),
@@ -1293,6 +1300,7 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
   const outletStatuses: Record<string, { ok: boolean; count: number; error?: string }> = {};
   const threads = new Map<string, CommunityThreadLike>();
   const feedStories: CommunityThreadLike[] = [];
+  const failedForumSlugs = new Set<string>();
   let feeds = 0;
   let forums = 0;
 
@@ -1378,6 +1386,7 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
       }
       outletStatuses[outlet.slug] = { ok: true, count };
     } catch (err) {
+      if (isForum) failedForumSlugs.add(outlet.slug);
       const msg = err instanceof Error ? err.message : String(err);
       outletStatuses[outlet.slug] = { ok: false, count: 0, error: msg.slice(0, 240) };
       errors.push(`${outlet.slug}: ${msg}`.slice(0, 240));
@@ -1386,31 +1395,19 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
 
   // If a reachable forum index has no on-topic thread inside the 14-day window,
   // seed one new-thread prompt from a fresh local story. The operator opens the
-  // real new-thread form and posts the approved copy; no auto-posting.
-  const freshForumHubs = new Set<string>();
-  for (const thread of threads.values()) {
-    if (thread.threadKind === 'new_thread') continue;
-    const source = outletBySlug.get(thread.outletSlug);
-    if (!source?.forumDiscoveryUrl || !isThreadFresh(thread, nowMs)) continue;
-    for (const hub of thread.coverageHubs) freshForumHubs.add(hub);
-  }
-  for (const hub of CAROLINAS_HUB_LOCATIONS.slice(0, 15)) {
-    if (freshForumHubs.has(hub.slug)) continue;
-    const forum = [...outletBySlug.values()].find(
-      (o) =>
-        o.enabled &&
-        o.acceptsComments &&
-        Boolean(o.forumNewThreadUrl) &&
-        outletCoversHub(o, hub.slug),
-    );
-    if (!forum) continue;
-    const story = feedStories.find(
-      (t) => isThreadFresh(t, nowMs) && t.coverageHubs.includes(hub.slug),
-    );
-    if (!story) continue;
-    const newThread = buildNewThreadFromStory({ outlet: forum, hubSlug: hub.slug, story });
-    if (!newThread || threads.has(newThread.externalId)) continue;
-    threads.set(newThread.externalId, newThread);
+  // real new-thread form and posts the approved copy; no auto-posting. A forum
+  // that failed to fetch this run is left alone so a transient outage cannot
+  // manufacture a duplicate prompt for a hub that already has a fresh thread.
+  const newThreadPrompts = planNewThreadPrompts({
+    hubs: CAROLINAS_HUB_LOCATIONS.slice(0, 15),
+    outlets: [...outletBySlug.values()],
+    forumThreads: [...threads.values()],
+    feedStories,
+    nowMs,
+    unavailableForumSlugs: failedForumSlugs,
+  });
+  for (const prompt of newThreadPrompts) {
+    if (!threads.has(prompt.externalId)) threads.set(prompt.externalId, prompt);
   }
 
   const list = [...threads.values()];
@@ -1570,7 +1567,8 @@ async function runCommunityGenerate(
       outletName: outlet.name,
       ...(thread.sourceName ? { sourceName: thread.sourceName } : {}),
       participationMode: outlet.participationMode,
-      ...(thread.threadKind === 'new_thread' ? { threadKind: 'new_thread' } : {}),
+      ...(thread.threadKind === 'new_thread' ? { threadKind: 'new_thread' as const } : {}),
+      ...(thread.sourceUrl ? { sourceUrl: thread.sourceUrl } : {}),
       ...forumVenue,
       hubSlug: resident.hubSlug,
       idx: resident.idx,

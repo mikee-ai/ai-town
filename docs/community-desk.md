@@ -46,11 +46,11 @@ and whether the outlet accepts comments or is discovery-only.
   (`stateeditor@thestate.com`).
 - **Web forms:** Asheville Citizen Times, Charlotte Observer, Greenville News, Island Packet,
   The Herald (Rock Hill).
-- **Manual forums:** seven public City-Data regional indexes (Charlotte, Charleston, Columbia,
-  Greenville-Spartanburg, Western NC, York/Lancaster, South Carolina), Reddit Carolinas town
-  subs, Urban Planet Charlotte, and public Facebook pages for Beaufort, Bluffton, and Fort
-  Mill. Reading is public; posting is a human action from an account. Blocked/login rows keep
-  the reason and a prefilled watchlist link.
+- **Forums and community pages:** seven public City-Data regional indexes (Charlotte,
+  Charleston, Columbia, Greenville-Spartanburg, Western NC, York/Lancaster, South Carolina),
+  Reddit Carolinas town subs, Urban Planet Charlotte, and public Facebook pages for Beaufort,
+  Bluffton, and Fort Mill. Reading is public; posting is a human action from an account.
+  Blocked/login rows keep the reason and a live-checked watchlist link.
 - **Discovery feeds:** Asheville city news, Charlotte Ledger, Lake Norman Publications, WSPA,
   Greenville Journal, Upstate Business Journal, Charleston City Paper, WCBD, Mount Pleasant,
   ABC Columbia, The Post and Courier's own feed, plus town-filtered Google News RSS for
@@ -79,7 +79,8 @@ City-Data watchlist search. The parser uses each thread's real last-post date an
 threads inside the 14-day window. When a forum index has no fresh on-topic thread, sync creates
 one clearly labeled **new thread** prompt from a fresh local story and links that forum's real
 `newthread.php` form; the operator still posts it. Every hub therefore has at least one forum
-action, without inventing freshness or auto-posting.
+action, without inventing freshness or auto-posting. New-thread drafts carry the source
+article link and copy the proposed thread title with the body.
 
 `localFeeds` now points at four verified Carolinas RSS feeds (Mountain Xpress, Charleston
 City Paper, Greenville Journal, WCBD) instead of the retired WUNC/WFAE endpoints.
@@ -173,8 +174,9 @@ queue is full). It never sends mail and never posts.
   search endpoint is disallowed for crawling, so it is offered only as a one-click operator
   watchlist link. Some City-Data forums have no on-topic post inside the 14-day window; those
   hubs get a labeled **new thread** prompt instead of a reply, still copy-ready and never
-  auto-posted. The probe counts both kinds and reports per-hub venue status and routed thread
-  counts, and exits non-zero if a source fails.
+  auto-posted. The probe reports `actualForumThreads` and `newThreadPrompts` separately so a
+  prompt is never mistaken for an existing thread, checks each real `newthread.php` form and
+  Facebook/community venue, and exits non-zero if a source or form fails.
 
 ## Deliberately not automated
 

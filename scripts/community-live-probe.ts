@@ -6,11 +6,11 @@
  * It never posts, emails, deploys, or writes to the database.
  */
 import {
-  buildNewThreadFromStory,
   buildThreadFromFeedItem,
   communityForumVenue,
   isThreadFresh,
   outletCoversHub,
+  planNewThreadPrompts,
   type CommunityThreadLike,
 } from '../convex/geo/communityLogic';
 import { COMMUNITY_OUTLETS, communityOutletSeed } from '../convex/geo/communityOutlets';
@@ -78,6 +78,8 @@ async function fetchText(url: string): Promise<string> {
 async function main() {
   const items = new Map<string, CommunityThreadLike[]>();
   const feedStories: CommunityThreadLike[] = [];
+  const forumStories: CommunityThreadLike[] = [];
+  const failedForumSlugs = new Set<string>();
   const sourceStatus: Record<string, string> = {};
 
   for (const outlet of COMMUNITY_OUTLETS) {
@@ -142,17 +144,32 @@ async function main() {
         if (thread) built.push(thread);
       }
       items.set(outlet.slug, built);
+      forumStories.push(...built);
       sourceStatus[outlet.slug] = `forum 200 · ${built.length} routed`;
     } catch (err) {
       items.set(outlet.slug, []);
+      failedForumSlugs.add(outlet.slug);
       failures += 1;
       sourceStatus[outlet.slug] = `forum ERR ${err instanceof Error ? err.message : String(err)}`;
     }
   }
 
-  for (const hub of CAROLINAS_HUB_LOCATIONS.filter((h) => PRIMARY_HUBS.has(h.slug))) {
+  const primaryHubs = CAROLINAS_HUB_LOCATIONS.filter((h) => PRIMARY_HUBS.has(h.slug));
+  const plannedNewThreads = planNewThreadPrompts({
+    hubs: primaryHubs,
+    outlets: COMMUNITY_OUTLETS,
+    forumThreads: forumStories,
+    feedStories,
+    nowMs,
+    unavailableForumSlugs: failedForumSlugs,
+  });
+
+  for (const hub of primaryHubs) {
     const forumVenues = COMMUNITY_OUTLETS.filter(
-      (o) => o.kind === 'forum' && o.acceptsComments && outletCoversHub(o, hub.slug),
+      (o) =>
+        (o.kind === 'forum' || o.kind === 'community') &&
+        o.acceptsComments &&
+        outletCoversHub(o, hub.slug),
     );
     const feedSources = COMMUNITY_OUTLETS.filter((o) => {
       if (!o.feedUrl) return false;
@@ -173,21 +190,8 @@ async function main() {
         }
       }
     }
-    if (forumIds.size === 0) {
-      const formForum = forumVenues.find((v) => Boolean(v.forumNewThreadUrl));
-      const story = feedStories.find(
-        (t) => isThreadFresh(t, nowMs) && t.coverageHubs.includes(hub.slug),
-      );
-      if (formForum && story) {
-        const newThread = buildNewThreadFromStory({
-          outlet: formForum,
-          hubSlug: hub.slug,
-          story,
-        });
-        if (newThread) forumIds.add(newThread.externalId);
-      }
-    }
-    const forumThreads = forumIds.size;
+    const actualForumThreads = forumIds.size;
+    const newThreadPrompts = plannedNewThreads.filter((t) => t.hubSlug === hub.slug).length;
     const feedThreads = feedIds.size;
 
     const venueLines: string[] = [];
@@ -200,9 +204,17 @@ async function main() {
           : 0;
       const watchUrl = communityForumVenue(hub.slug, venue).watchlistUrl;
       const watchlist = watchUrl ? await httpStatus(watchUrl) : 0;
+      const form = blocked || !venue.forumNewThreadUrl
+        ? 0
+        : await httpStatus(venue.forumNewThreadUrl);
+      if (!blocked && venue.forumNewThreadUrl) {
+        sourceStatus[`newthread:${venue.slug}`] = `form ${form || 'ERR'} · ${venue.forumNewThreadUrl}`;
+        if (form !== 200) failures += 1;
+      }
       const access = venue.accessStatus ?? 'open';
       venueLines.push(
         `${venue.name} [${access}] submit=${blocked ? 'blocked' : submit || 'n/a'} ` +
+          `newthread=${blocked || !venue.forumNewThreadUrl ? 'n/a' : form || 'ERR'} ` +
           `watchlist=${watchlist || 'n/a'}` +
           (venue.blockedReason ? ` (${venue.blockedReason})` : ''),
       );
@@ -215,7 +227,8 @@ async function main() {
     }
 
     console.log(
-      `${hub.slug.padEnd(15)} forumThreads=${String(forumThreads).padStart(2)} ` +
+      `${hub.slug.padEnd(15)} actualForumThreads=${String(actualForumThreads).padStart(2)} ` +
+        `newThreadPrompts=${String(newThreadPrompts).padStart(2)} ` +
         `feedThreads=${String(feedThreads).padStart(2)} venues=${forumVenues.length}`,
     );
     for (const line of venueLines) console.log(`  venue: ${line}`);

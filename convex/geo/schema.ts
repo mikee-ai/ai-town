@@ -1018,11 +1018,12 @@ export const geoTables = {
     title: v.string(),
     summary: v.string(),
     url: v.string(),
+    sourceUrl: v.optional(v.string()),
     author: v.optional(v.string()),
     publishedAt: v.number(),
     topics: v.array(v.string()),
     status: v.string(), // 'open' | 'closed'
-    threadKind: v.optional(v.string()), // 'reply' | 'new_thread'
+    threadKind: v.optional(v.union(v.literal('reply'), v.literal('new_thread'))),
     fetchedAt: v.number(),
   })
     .index('externalId', ['externalId'])
@@ -1044,7 +1045,8 @@ export const geoTables = {
     outletName: v.string(),
     sourceName: v.optional(v.string()),
     participationMode: v.string(),
-    threadKind: v.optional(v.string()),
+    threadKind: v.optional(v.union(v.literal('reply'), v.literal('new_thread'))),
+    sourceUrl: v.optional(v.string()),
     venueName: v.optional(v.string()),
     venueUrl: v.optional(v.string()),
     watchlistUrl: v.optional(v.string()),

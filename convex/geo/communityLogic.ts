@@ -65,6 +65,8 @@ export interface CommunityOutletLike {
   enabled: boolean;
 }
 
+export type CommunityThreadKind = 'reply' | 'new_thread';
+
 export interface CommunityThreadLike {
   externalId: string;
   outletSlug: string;
@@ -77,11 +79,13 @@ export interface CommunityThreadLike {
   title: string;
   summary: string;
   url: string;
+  /** Real article the new-thread prompt is based on (form URL stays in `url`). */
+  sourceUrl?: string;
   author?: string;
   publishedAt: number;
   topics: string[];
   status: string;
-  threadKind?: string; // 'reply' | 'new_thread'
+  threadKind?: CommunityThreadKind; // 'reply' | 'new_thread'
 }
 
 export interface CommunityResidentLike {
@@ -114,6 +118,8 @@ export interface CommunityDraftLike {
   operatorStatus: string;
   createdAt: number;
   draftText: string;
+  threadKind?: CommunityThreadKind;
+  sourceUrl?: string;
 }
 
 export interface CommunityCandidate {
@@ -469,9 +475,9 @@ function blockedForumWatchlist(hubSlug: string, outlet: CommunityOutletLike) {
   if (outlet.accessStatus !== 'blocked' && outlet.accessStatus !== 'login') return null;
   const query = communityForumWatchlist(hubSlug)?.query ?? outlet.watchlistQuery ?? '';
   const encoded = encodeURIComponent(query);
-  const url = outlet.slug.startsWith('facebook-')
-    ? `https://www.facebook.com/search/top?q=${encoded}`
-    : outlet.slug === 'reddit-carolinas'
+  // Facebook's /search endpoints return 404 to unauthenticated clients, so the
+  // public page itself is the only live-checked watchlist for these rows.
+  const url = outlet.slug === 'reddit-carolinas'
       ? `https://www.reddit.com/search/?q=${encoded}`
       : outlet.slug === 'urbanplanet-charlotte'
         ? `https://www.urbanplanet.org/forums/search/?q=${encoded}`
@@ -1087,10 +1093,14 @@ export function composeCommunityPayload(args: {
   const body = disclosure ? `${draft}\n\n${disclosure}` : draft;
   const subjectBase = (args.thread.title ?? '').replace(/[\r\n\u0000]+/g, ' ').trim();
   const emailSubject = `Letter to the editor: ${subjectBase}`.slice(0, 140);
+  const copyText =
+    args.thread.threadKind === 'new_thread'
+      ? `Title: ${subjectBase}\n\n${body}`
+      : body;
   return {
     emailSubject,
     emailBody: body,
-    copyText: body,
+    copyText,
     wordCount: countWords(draft),
   };
 }
@@ -1261,9 +1271,60 @@ export function buildNewThreadFromStory(args: {
     hubSlug,
     coverageHubs: [hubSlug],
     url: formUrl,
-    sourceName: story.outletName,
+    sourceUrl: story.sourceUrl ?? story.url,
+    sourceName: story.sourceName ?? story.outletName,
     threadKind: 'new_thread',
   };
+}
+
+/**
+ * One planner shared by sync and the live probe. It returns at most one new-thread
+ * prompt per hub whose covering forums have no fresh on-topic thread, uses a distinct
+ * fresh story per forum, and skips hubs whose forum fetch failed this run.
+ */
+export function planNewThreadPrompts(args: {
+  hubs: readonly { slug: string }[];
+  outlets: readonly CommunityOutletLike[];
+  forumThreads: readonly CommunityThreadLike[];
+  feedStories: readonly CommunityThreadLike[];
+  nowMs: number;
+  unavailableForumSlugs?: ReadonlySet<string>;
+}): CommunityThreadLike[] {
+  const { hubs, outlets, forumThreads, feedStories, nowMs, unavailableForumSlugs } = args;
+  const freshForumHubs = new Set<string>();
+  for (const thread of forumThreads) {
+    if (thread.threadKind === 'new_thread') continue;
+    const source = outlets.find((o) => o.slug === thread.outletSlug);
+    if (!source?.forumDiscoveryUrl || !isThreadFresh(thread, nowMs)) continue;
+    for (const hubSlug of thread.coverageHubs) freshForumHubs.add(hubSlug);
+  }
+
+  const used = new Set<string>();
+  const prompts: CommunityThreadLike[] = [];
+  for (const hub of hubs) {
+    if (freshForumHubs.has(hub.slug)) continue;
+    const forums = outlets.filter(
+      (o) =>
+        o.enabled &&
+        o.acceptsComments &&
+        Boolean(o.forumNewThreadUrl) &&
+        outletCoversHub(o, hub.slug),
+    );
+    if (!forums.length) continue;
+    if (forums.some((f) => unavailableForumSlugs?.has(f.slug))) continue;
+    const forum = forums[0];
+    const story = feedStories.find(
+      (t) =>
+        isThreadFresh(t, nowMs) &&
+        t.coverageHubs.includes(hub.slug) &&
+        !used.has(`${forum.slug}:${t.externalId}`),
+    );
+    if (!story) continue;
+    used.add(`${forum.slug}:${story.externalId}`);
+    const prompt = buildNewThreadFromStory({ outlet: forum, hubSlug: hub.slug, story });
+    if (prompt) prompts.push(prompt);
+  }
+  return prompts;
 }
 
 export function communityDraftKey(channelNumber: number, threadExternalId: string): string {

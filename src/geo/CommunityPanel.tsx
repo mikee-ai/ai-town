@@ -79,7 +79,8 @@ type CommunityDraft = {
   outletName: string;
   sourceName?: string;
   participationMode: string;
-  threadKind?: string;
+  threadKind?: 'reply' | 'new_thread';
+  sourceUrl?: string;
   venueName?: string;
   venueUrl?: string;
   watchlistUrl?: string;
@@ -562,6 +563,16 @@ export default function CommunityPanel({ token }: { token: string }) {
                             {draft.threadKind === 'new_thread' ? 'Open new-thread form: ' : ''}
                             {truncateText(draft.threadTitle, 110)}
                           </a>{' '}
+                          {draft.threadKind === 'new_thread' && draft.sourceUrl ? (
+                            <a
+                              href={draft.sourceUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="adm-link"
+                            >
+                              source story
+                            </a>
+                          ) : null}{' '}
                           · {communityAge(draft.createdAt)}
                         </div>
                       </div>
