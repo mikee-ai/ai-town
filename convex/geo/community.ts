@@ -23,6 +23,7 @@ import { requireAdminToken, resolveResident } from './admin';
 import { COMMUNITY_OUTLETS, type CommunityOutletSeed } from './communityOutlets';
 import {
   buildCommunityDraftMessages,
+  buildNewThreadFromStory,
   buildThreadFromFeedItem,
   communityDraftKey,
   composeCommunityPayload,
@@ -80,6 +81,7 @@ function outletLike(doc: any): CommunityOutletLike {
     ...(doc.feedQuery ? { feedQuery: String(doc.feedQuery) } : {}),
     ...(doc.commentOutletSlug ? { commentOutletSlug: String(doc.commentOutletSlug) } : {}),
     ...(doc.forumDiscoveryUrl ? { forumDiscoveryUrl: String(doc.forumDiscoveryUrl) } : {}),
+    ...(doc.forumNewThreadUrl ? { forumNewThreadUrl: String(doc.forumNewThreadUrl) } : {}),
     ...(doc.forumQuery ? { forumQuery: String(doc.forumQuery) } : {}),
     ...(typeof doc.forumDiscoveryPages === 'number'
       ? { forumDiscoveryPages: Number(doc.forumDiscoveryPages) }
@@ -121,6 +123,7 @@ function threadLike(doc: any): CommunityThreadLike {
     publishedAt: Number(doc.publishedAt ?? 0),
     topics: Array.isArray(doc.topics) ? doc.topics.map(String) : [],
     status: String(doc.status ?? 'open'),
+    ...(doc.threadKind ? { threadKind: String(doc.threadKind) } : {}),
   };
 }
 
@@ -170,6 +173,7 @@ function seedDoc(seed: CommunityOutletSeed, nowMs: number) {
     ...(seed.feedQuery ? { feedQuery: seed.feedQuery } : {}),
     ...(seed.commentOutletSlug ? { commentOutletSlug: seed.commentOutletSlug } : {}),
     ...(seed.forumDiscoveryUrl ? { forumDiscoveryUrl: seed.forumDiscoveryUrl } : {}),
+    ...(seed.forumNewThreadUrl ? { forumNewThreadUrl: seed.forumNewThreadUrl } : {}),
     ...(seed.forumQuery ? { forumQuery: seed.forumQuery } : {}),
     ...(typeof seed.forumDiscoveryPages === 'number'
       ? { forumDiscoveryPages: seed.forumDiscoveryPages }
@@ -269,6 +273,7 @@ export const communityHandlers = {
           publishedAt: thread.publishedAt,
           topics: thread.topics,
           status: thread.status,
+          ...(thread.threadKind ? { threadKind: thread.threadKind } : {}),
           fetchedAt: nowMs,
         } as any);
         updated += 1;
@@ -288,6 +293,7 @@ export const communityHandlers = {
           publishedAt: thread.publishedAt,
           topics: thread.topics,
           status: thread.status,
+          ...(thread.threadKind ? { threadKind: thread.threadKind } : {}),
           fetchedAt: nowMs,
         } as any);
         inserted += 1;
@@ -1144,6 +1150,7 @@ export const insertDraft = internalMutation({
     outletName: v.string(),
     sourceName: v.optional(v.string()),
     participationMode: v.string(),
+    threadKind: v.optional(v.string()),
     venueName: v.optional(v.string()),
     venueUrl: v.optional(v.string()),
     watchlistUrl: v.optional(v.string()),
@@ -1197,6 +1204,7 @@ export const insertDraft = internalMutation({
       outletName: args.outletName,
       ...(args.sourceName ? { sourceName: args.sourceName } : {}),
       participationMode: args.participationMode,
+      ...(args.threadKind ? { threadKind: args.threadKind } : {}),
       ...(args.venueName ? { venueName: args.venueName } : {}),
       ...(args.venueUrl ? { venueUrl: args.venueUrl } : {}),
       ...(args.watchlistUrl ? { watchlistUrl: args.watchlistUrl } : {}),
@@ -1284,6 +1292,7 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
   const errors: string[] = [];
   const outletStatuses: Record<string, { ok: boolean; count: number; error?: string }> = {};
   const threads = new Map<string, CommunityThreadLike>();
+  const feedStories: CommunityThreadLike[] = [];
   let feeds = 0;
   let forums = 0;
 
@@ -1364,6 +1373,7 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
         });
         if (!thread) continue;
         threads.set(thread.externalId, thread);
+        if (!isForum) feedStories.push(thread);
         count += 1;
       }
       outletStatuses[outlet.slug] = { ok: true, count };
@@ -1372,6 +1382,35 @@ async function runCommunitySync(ctx: any, nowMs: number): Promise<CommunitySyncR
       outletStatuses[outlet.slug] = { ok: false, count: 0, error: msg.slice(0, 240) };
       errors.push(`${outlet.slug}: ${msg}`.slice(0, 240));
     }
+  }
+
+  // If a reachable forum index has no on-topic thread inside the 14-day window,
+  // seed one new-thread prompt from a fresh local story. The operator opens the
+  // real new-thread form and posts the approved copy; no auto-posting.
+  const freshForumHubs = new Set<string>();
+  for (const thread of threads.values()) {
+    if (thread.threadKind === 'new_thread') continue;
+    const source = outletBySlug.get(thread.outletSlug);
+    if (!source?.forumDiscoveryUrl || !isThreadFresh(thread, nowMs)) continue;
+    for (const hub of thread.coverageHubs) freshForumHubs.add(hub);
+  }
+  for (const hub of CAROLINAS_HUB_LOCATIONS.slice(0, 15)) {
+    if (freshForumHubs.has(hub.slug)) continue;
+    const forum = [...outletBySlug.values()].find(
+      (o) =>
+        o.enabled &&
+        o.acceptsComments &&
+        Boolean(o.forumNewThreadUrl) &&
+        outletCoversHub(o, hub.slug),
+    );
+    if (!forum) continue;
+    const story = feedStories.find(
+      (t) => isThreadFresh(t, nowMs) && t.coverageHubs.includes(hub.slug),
+    );
+    if (!story) continue;
+    const newThread = buildNewThreadFromStory({ outlet: forum, hubSlug: hub.slug, story });
+    if (!newThread || threads.has(newThread.externalId)) continue;
+    threads.set(newThread.externalId, newThread);
   }
 
   const list = [...threads.values()];
@@ -1531,6 +1570,7 @@ async function runCommunityGenerate(
       outletName: outlet.name,
       ...(thread.sourceName ? { sourceName: thread.sourceName } : {}),
       participationMode: outlet.participationMode,
+      ...(thread.threadKind === 'new_thread' ? { threadKind: 'new_thread' } : {}),
       ...forumVenue,
       hubSlug: resident.hubSlug,
       idx: resident.idx,

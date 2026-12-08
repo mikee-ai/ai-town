@@ -79,6 +79,7 @@ type CommunityDraft = {
   outletName: string;
   sourceName?: string;
   participationMode: string;
+  threadKind?: string;
   venueName?: string;
   venueUrl?: string;
   watchlistUrl?: string;
@@ -541,6 +542,9 @@ export default function CommunityPanel({ token }: { token: string }) {
                           <span className={`adm-badge ${communityModeClass(draft.participationMode)}`}>
                             {communityModeLabel(draft.participationMode)}
                           </span>{' '}
+                          {draft.threadKind === 'new_thread' ? (
+                            <span className="adm-badge">new thread</span>
+                          ) : null}{' '}
                           <span className={`adm-badge ${communityStatusClass(draft.operatorStatus)}`}>
                             {communityStatusLabel(draft.operatorStatus)}
                           </span>
@@ -555,6 +559,7 @@ export default function CommunityPanel({ token }: { token: string }) {
                           {draft.sourceName ? ` (story via ${draft.sourceName})` : ''} ·{' '}
                           {draft.hubSlug} ·{' '}
                           <a href={draft.threadUrl} target="_blank" rel="noreferrer">
+                            {draft.threadKind === 'new_thread' ? 'Open new-thread form: ' : ''}
                             {truncateText(draft.threadTitle, 110)}
                           </a>{' '}
                           · {communityAge(draft.createdAt)}
@@ -595,7 +600,7 @@ export default function CommunityPanel({ token }: { token: string }) {
                           target="_blank"
                           rel="noreferrer"
                         >
-                          Open venue
+                          {draft.threadKind === 'new_thread' ? 'Open forum' : 'Open venue'}
                         </a>
                         {draft.watchlistUrl ? (
                           <>

@@ -37,7 +37,7 @@ verified outlet feeds ──► communityThreads ──► deterministic match �
 
 ## What is seeded
 
-39 real Carolinas outlets across all 15 hubs (4 email, 23 web form, 12 forum). Every row stores the publisher page that
+39 real Carolinas outlets across all 15 hubs (4 email, 23 web form, 9 forum, 3 community pages). Every row stores the publisher page that
 proves the participation channel (`sourceUrl`), the word limit, the per-character cooldown,
 and whether the outlet accepts comments or is discovery-only.
 
@@ -76,8 +76,10 @@ Twenty live feeds and seven public forum indexes produce grounded stories per sy
 bound to the comment outlet, with the original publisher kept as `sourceName` (shown as
 “story via …”). Forum rows route through the same queue, and every hub has a prefilled
 City-Data watchlist search. The parser uses each thread's real last-post date and only queues
-threads inside the 14-day window, so low-activity forums (Fort Mill, Beaufort/Bluffton, and
-several Charlotte-metro towns) fall back to manual **Add Thread** until a fresh thread appears.
+threads inside the 14-day window. When a forum index has no fresh on-topic thread, sync creates
+one clearly labeled **new thread** prompt from a fresh local story and links that forum's real
+`newthread.php` form; the operator still posts it. Every hub therefore has at least one forum
+action, without inventing freshness or auto-posting.
 
 `localFeeds` now points at four verified Carolinas RSS feeds (Mountain Xpress, Charleston
 City Paper, Greenville Journal, WCBD) instead of the retired WUNC/WFAE endpoints.
@@ -170,9 +172,9 @@ queue is full). It never sends mail and never posts.
   publisher has no public RSS). City-Data search pages are live-checked for each hub; the
   search endpoint is disallowed for crawling, so it is offered only as a one-click operator
   watchlist link. Some City-Data forums have no on-topic post inside the 14-day window; those
-  hubs show 0 auto forum threads and stay usable through **Add Thread** + the watchlist.
-  `bun scripts/community-live-probe.ts` reports per-hub venue status and routed thread counts,
-  and exits non-zero if a source fails.
+  hubs get a labeled **new thread** prompt instead of a reply, still copy-ready and never
+  auto-posted. The probe counts both kinds and reports per-hub venue status and routed thread
+  counts, and exits non-zero if a source fails.
 
 ## Deliberately not automated
 

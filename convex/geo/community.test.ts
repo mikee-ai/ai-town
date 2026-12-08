@@ -7,6 +7,7 @@ import {
 import { parseCityDataForumThreads } from './communityForums';
 import {
   buildCommunityDraftMessages,
+  buildNewThreadFromStory,
   buildThreadFromFeedItem,
   communityForumVenue,
   communityForumWatchlist,
@@ -453,7 +454,9 @@ describe('Community Desk forum venues + watchlists', () => {
     const facebook = communityForumVenue('beaufort', outlet('facebook-beaufort'));
     expect(facebook.venueName).toContain('Facebook');
     expect(facebook.venueUrl).toBe('https://www.facebook.com/BeaufortSC/');
-    expect(facebook.watchlistUrl).toBe('https://www.facebook.com/BeaufortSC/');
+    expect(facebook.watchlistUrl).toBe(
+      'https://www.facebook.com/search/top?q=Beaufort%20SC',
+    );
     expect(facebook.venueNote).toContain('personal Facebook account');
   });
 
@@ -516,6 +519,40 @@ describe('Community Desk forum venues + watchlists', () => {
     expect(built?.coverageHubs).toContain('weddington');
     expect(built?.coverageHubs).toContain('dilworth');
     expect(built?.topics).toContain('growth');
+  });
+
+  test('a new-thread prompt is a real forum form for a fresh local story', () => {
+    const forum = communityOutletSeed('city-data-charlotte')!;
+    const story = thread({
+      title: 'Charlotte transit plan would add bus lanes on Independence Boulevard',
+      summary: 'The plan rebuilds two intersections near the school corridor.',
+      outletName: 'The Charlotte Ledger',
+    });
+    const newThread = buildNewThreadFromStory({
+      outlet: forum,
+      hubSlug: 'weddington',
+      story,
+    });
+    expect(newThread?.threadKind).toBe('new_thread');
+    expect(newThread?.url).toContain('newthread.php?do=newthread&f=76');
+    expect(newThread?.hubSlug).toBe('weddington');
+    expect(newThread?.coverageHubs).toEqual(['weddington']);
+    expect(newThread?.externalId).toContain('new-thread:weddington:');
+    expect(newThread?.sourceName).toBe('The Charlotte Ledger');
+  });
+
+  test('summary-only unsafe topics are blocked before a thread is built', () => {
+    const built = buildThreadFromFeedItem({
+      outlet: outlet('charlotte-observer'),
+      item: {
+        externalId: 'https://example.com/neighbor',
+        title: 'Longtime neighbor remembered by friends',
+        summary: 'Obituary: body found and coroner investigation',
+        url: 'https://example.com/neighbor',
+        publishedAt: NOW,
+      },
+    });
+    expect(built).toBeNull();
   });
 
   test('obituary and body-found stories never build a feed thread', () => {

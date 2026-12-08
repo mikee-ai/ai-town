@@ -6,8 +6,10 @@
  * It never posts, emails, deploys, or writes to the database.
  */
 import {
+  buildNewThreadFromStory,
   buildThreadFromFeedItem,
   communityForumVenue,
+  isThreadFresh,
   outletCoversHub,
   type CommunityThreadLike,
 } from '../convex/geo/communityLogic';
@@ -75,6 +77,7 @@ async function fetchText(url: string): Promise<string> {
 
 async function main() {
   const items = new Map<string, CommunityThreadLike[]>();
+  const feedStories: CommunityThreadLike[] = [];
   const sourceStatus: Record<string, string> = {};
 
   for (const outlet of COMMUNITY_OUTLETS) {
@@ -100,6 +103,7 @@ async function main() {
         });
         if (thread) built.push(thread);
       }
+      feedStories.push(...built);
       items.set(outlet.slug, built);
       sourceStatus[outlet.slug] = `feed 200 · ${built.length} routed`;
     } catch (err) {
@@ -164,7 +168,23 @@ async function main() {
     const feedIds = new Set<string>();
     for (const source of feedSources) {
       for (const thread of items.get(source.slug) ?? []) {
-        if (thread.coverageHubs.includes(hub.slug)) feedIds.add(thread.externalId);
+        if (isThreadFresh(thread, nowMs) && thread.coverageHubs.includes(hub.slug)) {
+          feedIds.add(thread.externalId);
+        }
+      }
+    }
+    if (forumIds.size === 0) {
+      const formForum = forumVenues.find((v) => Boolean(v.forumNewThreadUrl));
+      const story = feedStories.find(
+        (t) => isThreadFresh(t, nowMs) && t.coverageHubs.includes(hub.slug),
+      );
+      if (formForum && story) {
+        const newThread = buildNewThreadFromStory({
+          outlet: formForum,
+          hubSlug: hub.slug,
+          story,
+        });
+        if (newThread) forumIds.add(newThread.externalId);
       }
     }
     const forumThreads = forumIds.size;

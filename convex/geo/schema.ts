@@ -974,6 +974,7 @@ export const geoTables = {
     feedQuery: v.optional(v.string()),
     commentOutletSlug: v.optional(v.string()),
     forumDiscoveryUrl: v.optional(v.string()),
+    forumNewThreadUrl: v.optional(v.string()),
     forumQuery: v.optional(v.string()),
     forumDiscoveryPages: v.optional(v.number()),
     forumRequireMatch: v.optional(v.boolean()),
@@ -1021,6 +1022,7 @@ export const geoTables = {
     publishedAt: v.number(),
     topics: v.array(v.string()),
     status: v.string(), // 'open' | 'closed'
+    threadKind: v.optional(v.string()), // 'reply' | 'new_thread'
     fetchedAt: v.number(),
   })
     .index('externalId', ['externalId'])
@@ -1042,6 +1044,7 @@ export const geoTables = {
     outletName: v.string(),
     sourceName: v.optional(v.string()),
     participationMode: v.string(),
+    threadKind: v.optional(v.string()),
     venueName: v.optional(v.string()),
     venueUrl: v.optional(v.string()),
     watchlistUrl: v.optional(v.string()),
