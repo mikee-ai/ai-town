@@ -1,12 +1,17 @@
 # DL-R06 — Denise Glover (`last_of_it`), two jobs and a ledger
 
-**Status:** open · **Blocked by:** DL-S1, DL-S4 · **Order:** 4
+**Status:** open · **Blocked by:** DL-S1, DL-S4
+**Order:** 4 (first resident brief)
 **Owns:** `convex/geo/dayPlan.ts` — `NIGHT_DUTIES[6]` and the `last_of_it` key of
 `SLEEP_AFTER_DUTY`; `convex/geo/seed.ts` (`roleFor` role/kind pools);
 `convex/geo/living.test.ts`
 **Reads first:** `stories/cast/life-shapes.md` §7 (`last_of_it`),
 `convex/geo/dayPlan.ts` (`NIGHT_DUTIES`, `activityFor`),
 `convex/geo/seed.ts` (`roleFor`, the `pools` table)
+
+> **Sequence:** Stage 0 (the `roleFor` fix and re-seed) lands before `DL-R02`,
+> `DL-R03`, and `DL-R04` take their baselines. Stage 1 (the night windows) waits for
+> `DL-S1` and `DL-S4`.
 
 ## Who she is
 
@@ -75,22 +80,52 @@ Audit pair: **00:00 → 05:40**, `awake→asleep`, contiguous, justified by slot
 
 ## The change
 
+### Stage 0 — seed fix first (before R02/R03/R04)
+
 **Deterministic (engine owns):**
 
-- Fix `roleFor`'s pool in `convex/geo/seed.ts` so role and kind agree:
+- Fix `roleFor` in `convex/geo/seed.ts` so the role fits the chosen kind, **without
+  changing the number or order of pool rows**. Splitting the combined row into three
+  rows changes `usable.length` and every later `pick(usable, ...)`, which re-rolls
+  every non-office resident and invalidates the other three briefs. Keep the row and
+  key the role list to the kind that was already chosen:
 
 ```ts
-{ kinds: ['market', 'grocery'], roles: ['produce manager', 'shopkeeper'] },
-{ kinds: ['shop'], roles: ['shopkeeper', 'salon manager'] },
-{ kinds: ['bookstore'], roles: ['bookseller'] },
+const ROLES_BY_KIND: Record<string, string[]> = {
+  market: ['produce manager', 'shopkeeper'],
+  grocery: ['produce manager', 'shopkeeper'],
+  shop: ['shopkeeper'],
+  bookstore: ['bookseller'],
+};
+
+// pool row stays exactly as it is today:
+{ kinds: ['market', 'grocery', 'shop', 'bookstore'], roles: ['shopkeeper', 'produce manager', 'bookseller'] },
+
+const pool = pick(usable, i * 2.3 + 1);
+const kind = pick(pool.kinds.filter((k) => byKind(k).length), i * 4.1 + 2);
+const place = pick(byKind(kind), i * 5.9 + 4);
+const role = pick(ROLES_BY_KIND[kind] ?? pool.roles, i * 6.1 + 5);
 ```
 
-  Then re-seed Asheville. idx 6 should become either a produce manager at French Broad
-  Food Co-op or a shopkeeper/salon manager at Lola; both are valid, but the role and
+  The `pick` count, the pool list, and every seed stay the same. A resident whose
+  workplace kind is not market/grocery/shop/bookstore keeps the exact role and
+  workplace it has now. Only the role vocabulary for those four kinds changes.
+
+- Take the three other residents' baselines **before** this edit, re-seed, and diff
+  them after removing `agentId`. The raw diff is not empty: a re-seed gives every
+  resident a new `agentId`. Stage 0 acceptance below gives the exact commands. A
+  non-empty **stripped** diff is a stop: narrow the role change; do not rewrite
+  R02/R03/R04 around a moved baseline.
+
+- Then re-seed Asheville. idx 6 should become either a produce manager at French Broad
+  Food Co-op or a shopkeeper at Lola; both are valid, but the role and
   the place kind must match. Add a seed-level test or a `residentDay` assertion that
   `produce manager` only appears with a grocery/market workplace. (The `roleFor`
   function is not exported; the test can assert over the seeded rows via
   `residentDay` for idx 6 and via a direct `buildDayPlan` kind check.)
+
+### Stage 1 — night windows (after DL-S1/DL-S4)
+
 - Replace the single home window with three contiguous home windows:
   - `{ from: 0, to: 110, activity: 'awake in the chair, boots still on, next shift in three hours' }`
   - `{ from: 110, to: 170, activity: 'boots by the door, lunch packed, the second job starts at six' }`
@@ -111,11 +146,71 @@ Audit pair: **00:00 → 05:40**, `awake→asleep`, contiguous, justified by slot
 
 ## Acceptance
 
+Run **Stage 0 first**, before any other resident brief takes a baseline. Save the
+pre-edit rows, then run the Stage 1 checks after DL-S1 and DL-S4 are `DONE`.
+
+### Stage 0 — seed fix + baseline lock
+
 ```bash
 cd /Users/mikee/ai-town
 export PATH=/tmp/node22/bin:$PATH
 
+# 1. before editing seed.ts, save the three other residents' persisted days
+for i in 2 3 4; do
+  node_modules/.bin/convex run geo/verify:residentDay \
+    "{\"hubSlug\":\"asheville\",\"idx\":$i,\"atMinute\":51900}" \
+    | jq 'del(.agentId)' > "/tmp/dl-r06-idx$i-before.json"
+done
+
+# 2. edit roleFor, then re-seed
 node_modules/.bin/convex run geo/seed:seedTownsfolk '{"slug":"asheville"}'
+
+# 3. the re-seed must not move the other three briefs.
+#    The raw diff is not empty: agentId changes for every resident.
+#    Strip it before diffing; this step is required, not cosmetic.
+for i in 2 3 4; do
+  node_modules/.bin/convex run geo/verify:residentDay \
+    "{\"hubSlug\":\"asheville\",\"idx\":$i,\"atMinute\":51900}" \
+    | jq 'del(.agentId)' > "/tmp/dl-r06-idx$i-after.json"
+  diff "/tmp/dl-r06-idx$i-before.json" "/tmp/dl-r06-idx$i-after.json"
+done
+
+node_modules/.bin/convex run geo/verify:planAudit '{"hubSlug":"asheville","atMinute":51900}'
+node_modules/.bin/convex run geo/verify:residentDay '{"hubSlug":"asheville","idx":6,"atMinute":51900}'
+node_modules/.bin/tsc -p convex/tsconfig.json --noEmit
+```
+
+Verified 2026-12-09 on the current code, without the `roleFor` edit: two real
+re-seeds returned `108`. The raw `residentDay` diff for idx 2, 3 and 4 is **not**
+empty; it shows one changed line per resident, the `agentId`. The
+`jq 'del(.agentId)'` step is required, not cosmetic; after it, the diff is empty for
+all three. `planAudit` reports all five counts at `0`: `weekdayMismatch`,
+`weekendMismatch`, `unexplainedHomePairs`, `adjacentHomeGaps`,
+`adjacentHomeOverlaps`. The re-seeds changed the live resident row IDs. This run did
+not include the `roleFor` edit, so it proves the re-seed noise floor only; run the
+gate again with the edit in place.
+
+Required (Stage 0):
+
+- Append `DONE | DL-R06-stage0 | <agent> | <ISO> | role/kind fix; stripped diff empty`
+  to `CLAIMS.md`. That row, not the final brief row, unblocks R02/R03/R04.
+- Seed returns `108`; `planAudit` reports all five counts at `0`: `weekdayMismatch`,
+  `weekendMismatch`, `unexplainedHomePairs`, `adjacentHomeGaps`,
+  `adjacentHomeOverlaps`.
+- All three **stripped** `diff` commands exit 0. The raw diff is not empty: a re-seed
+  deletes and re-inserts every townsfolk row, so `agentId` changes once per resident.
+  The `jq 'del(.agentId)'` step is required; without it the gate always fails. Every
+  schedule field is still compared. If a stripped diff is non-empty, stop and narrow
+  the fix; the R02/R03/R04 baselines are locked and must not be edited to match a moved
+  row.
+- idx 6's role and workplace kind agree: `produce manager` only with
+  `French Broad Food Co-op`; otherwise the role is `shopkeeper` at
+  `Lola Salon & Gallery`.
+- `tsc`: exit 0.
+
+### Stage 1 — night change
+
+```bash
 node_modules/.bin/convex run geo/verify:planAudit '{"hubSlug":"asheville","atMinute":51900}'
 node_modules/.bin/convex run geo/verify:residentDay '{"hubSlug":"asheville","idx":6,"atMinute":51900}'
 node_modules/.bin/convex run geo/verify:nightRoster '{"hubSlug":"asheville","atMinute":51900,"minute":180}'
@@ -126,9 +221,8 @@ TMPDIR=/tmp NODE_OPTIONS=--experimental-vm-modules node_modules/.bin/jest \
 node_modules/.bin/tsc -p convex/tsconfig.json --noEmit
 ```
 
-Required:
+Required (Stage 1):
 
-- Seed returns `108`; `planAudit.weekdayMismatch` and `weekendMismatch` are `0`.
 - `planAudit` idx 6: three adjacent home pairs, all `justified: true`, `minutes: 0`;
   final `secondActivity` is the `last_of_it` sleep line; `unexplainedHomePairs: 0`.
 - `residentDay` idx 6:

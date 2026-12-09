@@ -1,6 +1,6 @@
 # DL-R04 — Sawyer Zimmerman (`mismatched_gift`), awake with the good version
 
-**Status:** open · **Blocked by:** DL-S1, DL-S4 · **Order:** 4
+**Status:** open · **Blocked by:** DL-S1, DL-S4; `DL-R06-stage0` `DONE` · **Order:** 5
 **Owns:** `convex/geo/dayPlan.ts` — `NIGHT_DUTIES[4]`, the `mismatched_gift` key of
 `SLEEP_AFTER_DUTY`, and a new `WORK_ALTERNATES` entry for `mismatched_gift`;
 `convex/geo/living.test.ts`

@@ -1,6 +1,6 @@
 # DL-S2 — The night cause must reach the following morning
 
-**Status:** open · **Blocked by:** DL-S4; recommended after DL-S1 · **Order:** 5
+**Status:** open · **Blocked by:** DL-S4; recommended after DL-S1 · **Order:** 6
 **Owns:** `convex/geo/geometry.ts` (`baselineVitals`), `convex/geo/living.test.ts`
 **Reads first:** `convex/geo/geometry.ts` (`computeHomePhase`, `baselineVitals`,
 `effectiveVitals`), `convex/geo/life.ts` (`applyPulseBatch`),

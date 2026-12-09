@@ -1,6 +1,6 @@
 # DL-R02 — Ivy Curry (`lifer`), the closer who does not go in
 
-**Status:** open · **Blocked by:** DL-S1, DL-S4 · **Order:** 4
+**Status:** open · **Blocked by:** DL-S1, DL-S4; `DL-R06-stage0` `DONE` · **Order:** 5
 **Owns:** `convex/geo/dayPlan.ts` — `NIGHT_DUTIES[2]` and the `lifer` key of
 `SLEEP_AFTER_DUTY`; `convex/geo/living.test.ts`
 **Reads first:** `stories/cast/life-shapes.md` §3 (`lifer`),
@@ -79,8 +79,8 @@ Audit pair: **01:40 → 03:20**, `awake→asleep`, contiguous, justified by slot
 
 **Deterministic (engine owns):**
 
-- Change `NIGHT_DUTIES[2].cause` to `closed up and has not gone home yet`. It is true
-  for a café and still true for the bar variants in other hubs.
+- Change `NIGHT_DUTIES[2].cause` to `closed up and has not gone home yet`. It names
+  the café close without naming a room she does not have.
 - Split the home window into two contiguous home windows:
   - `{ from: 100, to: 150, where: 'home', activity: 'in the car outside the house, radio on, not going in' }`
   - `{ from: 150, to: 200, where: 'home', activity: 'at the kitchen table with her coat on, listening to the fridge' }`

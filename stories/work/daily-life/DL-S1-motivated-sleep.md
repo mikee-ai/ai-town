@@ -105,6 +105,7 @@ Do not wire `tinyLlm.chooseUser`/`voiceUser` here. That is backlog ticket T1.
 cd /Users/mikee/ai-town
 export PATH=/tmp/node22/bin:$PATH
 
+node_modules/.bin/convex run geo/seed:seedTownsfolk '{"slug":"asheville"}'
 node_modules/.bin/convex run geo/verify:planAudit '{"hubSlug":"asheville","atMinute":51900}'
 TMPDIR=/tmp NODE_OPTIONS=--experimental-vm-modules node_modules/.bin/jest \
   convex/geo/living.test.ts src/geo/__tests__/characterStoriesAndDayLife.test.ts \
@@ -112,8 +113,23 @@ TMPDIR=/tmp NODE_OPTIONS=--experimental-vm-modules node_modules/.bin/jest \
 node_modules/.bin/tsc -p convex/tsconfig.json --noEmit
 ```
 
+Verified 2026-12-09 on the current code, with the sleep-text change **not** applied:
+the re-seed returned `108`. A raw `residentDay` diff for idx 2, 3 and 4 is **not**
+empty; it shows one changed line per resident, the `agentId`. The
+`jq 'del(.agentId)'` step is required, not cosmetic; after it, the diff is empty for
+all three. `planAudit` reports all five counts at `0`: `weekdayMismatch`,
+`weekendMismatch`, `unexplainedHomePairs`, `adjacentHomeGaps`,
+`adjacentHomeOverlaps`. The re-seed changed the live resident row IDs. Rerun this
+check after the `buildDayPlan` edit.
+
 Required:
 
+- Seed returns `108`; a re-seed **is** required. `buildDayPlan` output is persisted in
+  the `day`/`weekendDay` rows, so without the re-seed the live audit still shows
+  `asleep again, badly`. After the re-seed, all five `planAudit` counts above must stay
+  `0`.
+- A re-seed changes every resident's `agentId`. Strip it before comparing rows; it is
+  row identity, not a schedule field.
 - `planAudit.homePairs`: zero entries with `secondActivity === 'asleep again, badly'`;
   `unexplainedHomePairs: 0`; `adjacentHomeGaps: 0`; `adjacentHomeOverlaps: 0`.
 - New Jest test: seven distinct, non-generic sleep strings for `idx 0..6`.

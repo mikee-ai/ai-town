@@ -43,15 +43,19 @@ Do not start a brief until everything in its **Blocked by** column says `DONE` i
 | 1 | [DL-S3](DL-S3-home-block-integrity.md) | Home-block integrity guard | `convex/geo/living.test.ts`; `convex/geo/dayPlan.ts` only if the guard goes red | — |
 | 2 | [DL-S4](DL-S4-midnight-predawn-seam.md) | Midnight wrap + pre-dawn fallback | `convex/geo/geometry.ts` (`statusAt`, `dayScheduleFor`), `convex/geo/living.test.ts` | DL-S3 |
 | 3 | [DL-S1](DL-S1-motivated-sleep.md) | Motivated awake→asleep | `convex/geo/dayPlan.ts` (`buildDayPlan` home block, new sleep-text helper), `convex/geo/living.test.ts` | DL-S3, DL-S4 |
-| 4 | [DL-R02](DL-R02-ivy-curry.md) | Ivy Curry, slot 2, `lifer` | `NIGHT_DUTIES[2]`, `SLEEP_AFTER_DUTY.lifer` in `convex/geo/dayPlan.ts`; `living.test.ts` | DL-S1, DL-S4 |
-| 4 | [DL-R03](DL-R03-etta-leigh.md) | Etta Leigh, slot 3, `carrying_a_number` | `NIGHT_DUTIES[3]`, `SLEEP_AFTER_DUTY.carrying_a_number`, `nightWindowOffset` in `dayPlan.ts`/`geometry.ts`; `living.test.ts` | DL-S1, DL-S4; **decision:** office place label |
-| 4 | [DL-R04](DL-R04-sawyer-zimmerman.md) | Sawyer Zimmerman, slot 4, `mismatched_gift` | `NIGHT_DUTIES[4]`, `SLEEP_AFTER_DUTY.mismatched_gift`, new `WORK_ALTERNATES` key; `living.test.ts` | DL-S1, DL-S4 |
-| 4 | [DL-R06](DL-R06-denise-glover.md) | Denise Glover, slot 6, `last_of_it` | `NIGHT_DUTIES[6]`, `SLEEP_AFTER_DUTY.last_of_it`, role/kind pools in `convex/geo/seed.ts`; `living.test.ts` | DL-S1, DL-S4 |
-| 5 | [DL-S2](DL-S2-morning-consequences.md) | Night cause → next-morning vitals | `convex/geo/geometry.ts` (`baselineVitals`), `convex/geo/living.test.ts` | DL-S4; recommended after DL-S1 |
+| 4 | [DL-R06](DL-R06-denise-glover.md) | Denise Glover, slot 6, `last_of_it`; Stage 0 seed fix runs first | `NIGHT_DUTIES[6]`, `SLEEP_AFTER_DUTY.last_of_it`, role/kind pools in `convex/geo/seed.ts`; `living.test.ts` | DL-S1, DL-S4 |
+| 5 | [DL-R02](DL-R02-ivy-curry.md) | Ivy Curry, slot 2, `lifer` | `NIGHT_DUTIES[2]`, `SLEEP_AFTER_DUTY.lifer` in `convex/geo/dayPlan.ts`; `living.test.ts` | DL-S1, DL-S4; `DL-R06-stage0` `DONE` |
+| 5 | [DL-R03](DL-R03-etta-leigh.md) | Etta Leigh, slot 3, `carrying_a_number` | `NIGHT_DUTIES[3]`, `SLEEP_AFTER_DUTY.carrying_a_number`, `nightWindowOffset` in `dayPlan.ts`/`geometry.ts`; `living.test.ts` | DL-S1, DL-S4; `DL-R06-stage0` `DONE`; **decision:** office place label |
+| 5 | [DL-R04](DL-R04-sawyer-zimmerman.md) | Sawyer Zimmerman, slot 4, `mismatched_gift` | `NIGHT_DUTIES[4]`, `SLEEP_AFTER_DUTY.mismatched_gift`, new `WORK_ALTERNATES` key; `living.test.ts` | DL-S1, DL-S4; `DL-R06-stage0` `DONE` |
+| 6 | [DL-S2](DL-S2-morning-consequences.md) | Night cause → next-morning vitals | `convex/geo/geometry.ts` (`baselineVitals`), `convex/geo/living.test.ts` | DL-S4; recommended after DL-S1 |
 
 `DL-R02`–`DL-R06` may run concurrently **only** under the file-lock rule below.
-Default order is R02 → R03 → R04 → R06 so two agents never edit `NIGHT_DUTIES`
-at once.
+Default order is R06 → R02 → R03 → R04 so two agents never edit `NIGHT_DUTIES`
+at once. R06 goes first because its Stage 0 re-seed can re-roll role and venue
+assignments. Its before/after diff of idx 2, 3 and 4 must be empty **after
+`agentId` is removed**; the raw diff is not empty, and the `jq` step is required.
+Its `DL-R06-stage0` row must be in `CLAIMS.md` before those three briefs take their
+days as canon.
 
 ## How to claim a brief
 
@@ -69,7 +73,10 @@ at once.
    Never edit another resident's slot or shape entry, even in the same file.
 6. Run the brief's acceptance commands. Do not mark it done on a partial run.
 7. Append `DONE | <BRIEF-ID> | <agent> | <ISO> | <one-line result>` to `CLAIMS.md`,
-   then add a row to `stories/work/ledger.md` (same format as existing rows).
+   then add a row to `stories/work/ledger.md` (same format as existing rows). A
+   staged brief closes its gate separately: `DL-R06` appends
+   `DONE | DL-R06-stage0 | ...` when Stage 0 passes; that row unblocks R02/R03/R04,
+   and the final `DL-R06` row covers Stage 1.
 8. If blocked, append `BLOCKED | <BRIEF-ID> | <agent> | <ISO> | <missing capability>`.
    Do not leave a half-applied edit: revert your files to the last green state first.
 

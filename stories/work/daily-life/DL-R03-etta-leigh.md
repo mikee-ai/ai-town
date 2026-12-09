@@ -1,7 +1,7 @@
 # DL-R03 — Etta Leigh (`carrying_a_number`), the 3 a.m. arithmetic
 
-**Status:** open · **Blocked by:** DL-S1, DL-S4 · **Decision needed first** (office
-place label, below) · **Order:** 4
+**Status:** open · **Blocked by:** DL-S1, DL-S4; `DL-R06-stage0` `DONE` · **Decision
+needed first** (office place label, below) · **Order:** 5
 **Owns:** `convex/geo/dayPlan.ts` — `NIGHT_DUTIES[3]`, the `carrying_a_number` key of
 `SLEEP_AFTER_DUTY`, and the new `nightWindowOffset` helper;
 `convex/geo/geometry.ts` (`dayScheduleFor` only, for the offset);
