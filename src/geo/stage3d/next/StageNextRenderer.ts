@@ -686,6 +686,19 @@ function findRigBone(root: THREE.Object3D, candidates: readonly string[]): BoneR
   };
 }
 
+/** One record per constructed stage, so the R1 QA hooks can find the live one at call time. */
+type QaStageOwner = { stage: StageNextRenderer; lastFrameAt: number };
+const QA_STAGE_OWNERS: QaStageOwner[] = [];
+let qaHooksInstalled = false;
+
+function liveQaStage(): StageNextRenderer | null {
+  let best: QaStageOwner | null = null;
+  for (const owner of QA_STAGE_OWNERS) {
+    if (!best || owner.lastFrameAt > best.lastFrameAt) best = owner;
+  }
+  return best && best.lastFrameAt > 0 ? best.stage : null;
+}
+
 export class StageNextRenderer {
   private renderer: THREE.WebGLRenderer;
   private composer: EffectComposer;
@@ -781,28 +794,12 @@ export class StageNextRenderer {
   private perfChip: HTMLDivElement | null = null;
   private perfChipAt = -1;
   private disposed = false;
+  private qaOwner: QaStageOwner | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
-    // R1 QA hook (dormant by default): `__ragdoll('faint', 110)` in the console starts
-    // one scripted ragdoll on that channel. Nothing on the stream triggers one by itself.
-    if (typeof window !== 'undefined') {
-      (window as unknown as Record<string, unknown>).__ragdoll = (
-        kind: RagdollKind,
-        channelNumber: number,
-      ) => {
-        const id = channelNumber > 0 ? channelNumber : 1;
-        return this.physics.startRagdoll(id, kind, (Date.now() & 0xffff) + id) !== null;
-      };
-      const w = window as unknown as Record<string, unknown>;
-      w.__ragdollSource = 'next';
-      w.__ragdollState = (channelNumber: number) => {
-        const rig = this.physics.ragdollFor(channelNumber);
-        return rig ? { t: rig.t, blend: rig.blend, tilt: ragdollBodyTilt(rig.up, rig.yaw) } : null;
-      };
-      w.__ragdollDebug = (channelNumber: number) => this.physics.ragdollFor(channelNumber) ?? null;
-      // TEMP-DEBUG (goal session): inspect the sleeper path. Remove before commit.
-      w.__stageNext = this;
-    }
+    this.qaOwner = { stage: this, lastFrameAt: 0 };
+    QA_STAGE_OWNERS.push(this.qaOwner);
+    this.installQaHooks();
     const search = typeof window !== 'undefined' ? window.location.search : '';
     this.tierOverride = search ? new URLSearchParams(search).get('perf') : null;
     const initTier = createInitialTierState(this.tierOverride);
@@ -2604,10 +2601,37 @@ export class StageNextRenderer {
     return null;
   }
 
+  /**
+   * R1 QA hooks (dormant by default): `__ragdoll('faint', 110)` in the console starts one
+   * scripted ragdoll on that channel. The TV screen can hold more than one renderer (a
+   * dormant preview gets constructed after the live stage), so each hook resolves the live
+   * stage at call time — the instance that drew a frame most recently — instead of closing
+   * over whichever instance happened to install it.
+   */
+  private installQaHooks(): void {
+    if (typeof window === 'undefined' || qaHooksInstalled) return;
+    qaHooksInstalled = true;
+    const w = window as unknown as Record<string, unknown>;
+    w.__ragdoll = (kind: RagdollKind, channelNumber: number) => {
+      const stage = liveQaStage();
+      if (!stage) return false;
+      const id = channelNumber > 0 ? channelNumber : 1;
+      return stage.physics.startRagdoll(id, kind, (Date.now() & 0xffff) + id) !== null;
+    };
+    w.__ragdollSource = 'next';
+    w.__ragdollState = (channelNumber: number) => {
+      const rig = liveQaStage()?.physics.ragdollFor(channelNumber);
+      return rig ? { t: rig.t, blend: rig.blend, tilt: ragdollBodyTilt(rig.up, rig.yaw) } : null;
+    };
+    w.__ragdollDebug = (channelNumber: number) =>
+      liveQaStage()?.physics.ragdollFor(channelNumber) ?? null;
+  }
+
   renderFrame(input: StageFrameInput): ProjectedOverlayItem[] {
     if (this.disposed) return [];
     const frameT0 = performance.now();
     this.frameNo++;
+    if (this.qaOwner) this.qaOwner.lastFrameAt = frameT0;
     this.renderer.info.reset();
 
     const isOutdoor = input.kind === 'street' || input.kind === 'park' || input.kind === 'attraction';
@@ -3340,6 +3364,11 @@ export class StageNextRenderer {
 
   dispose(): void {
     this.disposed = true;
+    if (this.qaOwner) {
+      const at = QA_STAGE_OWNERS.indexOf(this.qaOwner);
+      if (at >= 0) QA_STAGE_OWNERS.splice(at, 1);
+      this.qaOwner = null;
+    }
     if (this.perfChip) {
       this.perfChip.remove();
       this.perfChip = null;

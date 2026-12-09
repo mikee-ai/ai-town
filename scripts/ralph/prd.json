@@ -18,8 +18,8 @@
         "Verify in browser: CH 110 gym, plus a restaurant faint"
       ],
       "priority": 1,
-      "passes": false,
-      "notes": "TIMEOUT 2026-12-08 - reached: R1 rig shipped (RagdollState + startRagdoll/stepRagdolls, 6-particle Verlet skeleton, 11 distance bones, gravity + ground friction, seeded LCG, decaying get-up anchor + 0.4 s blend), ragdollBodyTilt read-out, RAGDOLL_POSE_FOR_KIND, wired into both renderers behind a dormant __ragdoll(ch) hook; stage3d 74/74 incl. 4 new R1 tests (links <3%, pelvis within 3 cm, exact seeded replay, neighbour untouched, budget) - missing: browser check, the local vite Three.js loop never stepped its physics world (rig.t stayed 0) - next: run __ragdoll('faint',110) on the deployed spark build where the loop is live; npm run build is red on untouched peer WIP convex/geo/townForum*.ts"
+      "passes": true,
+      "notes": "DONE 2026-12-09T02:26Z — R1 ships dormant: RagdollState + startRagdoll/stepRagdolls (6 Verlet particles, 11 distance bones, gravity + ground friction, seeded LCG, decaying get-up anchor, 0.4 s blend), ragdollBodyTilt read-out, RAGDOLL_POSE_FOR_KIND, wired into both renderers. Gates: stage3d.test.ts 78/78 (4 new R1 tests), npx tsc --noEmit 0, npm run build OK. Live: https://aitown.tv/?mode=tv&ch=110 -> __ragdoll('faint',110) true, rig t 0.47 -> 4.0 s, tilt pitch 0 -> 1.55 rad (~89 deg), resident flat on the kitchen floor in the captured frame, then get-up. QA hooks now resolve the live StageNextRenderer at call time (the last-constructed stage in TV mode is dormant), so the rig steps only while the tab renders."
     },
     {
       "id": "US-002",

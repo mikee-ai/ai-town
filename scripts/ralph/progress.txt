@@ -52,3 +52,23 @@ Previous run archived to archive/2026-12-08-aitown-autonomy-wave2/.
   `convex/` can turn repo-wide tsc/build red mid-iteration: check `git status` before blaming your
   change, and never edit their files to go green.
 ---
+
+## 2026-12-09T02:26Z - PHYSICS_STORIES R1 (US-001) live verification
+- Root cause of the unstepped rig: in TV mode the `__ragdoll` hook closed over whichever
+  `StageNextRenderer` was constructed last, and that instance was dormant (`frameNo` 0,
+  `physics.frameCounter` 0), so the rig lived in a world nobody stepped (`rig.t` stayed 0).
+  `StageNextRenderer` now keeps a registry of instances and the hooks resolve the live stage at
+  call time (most recent frame; disposed instances removed).
+- Live: https://aitown.tv/?mode=tv&ch=110 (CH 0110, Odell Latta, kitchen, night) ->
+  `__ragdoll('faint',110)` true, `__ragdollState(110)` t 0.47 -> 4.0 s, pitch 0 -> 1.55 rad,
+  roll -1.4 rad, resident flat on the floor in the captured frame, then get-up.
+- Gates: `npx tsc --noEmit` 0; `npm test -- src/geo/stage3d/stage3d.test.ts` 78/78;
+  `npm run build` OK.
+- Not verified: a restaurant faint; the `?engine=legacy` path.
+- **Learnings for future iterations:** the public origin is **mikee-eq** (`~/ai-town`,
+  `aitown-web.service`, PORT 8808, `aitown-tunnel.service`), NOT spark. Spark's `src/geo` is ~11
+  days stale and its build goes red on peer WIP, so `rsync dist/` to mikee-eq + restart is the
+  working frontend deploy; verify with `curl -s https://aitown.tv/ | grep -o 'assets/index-[a-z0-9]*.js'`.
+  Chrome pauses `requestAnimationFrame` in a background tab: a hook that "does nothing" may just
+  need `Page.bringToFront` (and one rendered frame) before it will step.
+---

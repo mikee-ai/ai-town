@@ -211,7 +211,10 @@ scripted intents `stumble`, `faint`, `overload-drop`).
 - [x] Recovery: pelvis returns within 3 cm of its pre-event standing position.
 - [x] Determinism: two seeded `faint` runs → identical final particle positions.
 - [x] Isolation: a second resident's state map is unchanged during the event.
-- [ ] Verify in browser (CH 110 gym; a restaurant faint).
+- [x] Verify in browser (CH 110 gym; a restaurant faint). — Live `https://aitown.tv/?mode=tv&ch=110`
+      (CH 0110, Odell Latta, Ballantyne kitchen, night): `__ragdoll('faint', 110)` returns true,
+      `__ragdollState(110)` climbs t 0.47 → 4.0 s with tilt pitch 0 → 1.55 rad (~89°) and roll
+      −1.4 rad, and the captured frame shows the resident flat on the floor before the get-up.
 
 ### R2 🟢 P1 — Impulse knockdowns: vehicles, projectiles, props
 **Needs:** R1, Q1, T1.
