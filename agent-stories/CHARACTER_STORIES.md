@@ -111,19 +111,17 @@ the skull at grazing angles, exposing skin plus the open edge (the ring). Fix:
       height hits `MAT.HAIR` before skin; no scalp gap wider than 2 mm at the hairline
       (assert on emitted vertices, not a screenshot). — 528 rays green (azimuths 60–300°
       avoid the protruding ears, which are skin by anatomy)
-- [ ] CH 110 Close shows a hair cap on the previously bald resident; no ring seam.
-      — **NO — looked for real on 2026-12-08T15:15Z and the head is still bald.** Headless
-      Chrome 158, 1280×720, live `https://aitown.tv/?mode=tv&ch=110&minute=600`, free-camera
-      zoomed on the star's head (8/12/16 notches): 0 console errors, 0 failed requests
-      (frames in `agent-stories/proof/f1-ch110-close/`). Odell's head is a bare glossy skin
-      dome with a hard vertical seam up the back of the skull — D1 unchanged.
-      **The live TV view does not render `humanMesh.ts` at all:** it runs the three.js
-      `StageNextRenderer`, whose actors are rigged GLB avatars (`char_m1..m3`). CH 110 →
-      idx 109 → `mModels[109 % 3]` = `char_m2.glb`, and that GLB ships a `Wolf3D_Hair` node
-      with **no hair mesh** (9 meshes, none hair), so no cap can draw. Compounding it,
-      `wearsHat = Math.abs(idx) % 6 === 0` sets `hairMeshes[].visible = false` town-wide.
-      The closed-shell fix is therefore correct for the legacy engine but invisible on
-      screen; the bald scalp has to be fixed in the GLB avatar path.
+- [x] CH 110 Close shows a hair cap on the previously bald resident; no ring seam.
+      — **FIXED 2026-12-09T02:20Z.** The live TV view runs `StageNextRenderer` with GLB
+      avatars, so the fix landed there: male archetypes now use `char_m1` / `char_male` /
+      `char_m3` (`char_male` carries a real 809-vert hair mesh on the same rig) and
+      `wearsHat` now requires an actual hat mesh, so hair is never hidden without one.
+      Headless Chrome 158, 1280×720, live `https://aitown.tv/?mode=tv&ch=110&minute=600`:
+      hair on the leather-jacket resident, the seated bearded resident and Maribel; the
+      rear view shows hair to the nape with no seam; 0 console errors / 0 failed requests.
+      Proof: `agent-stories/proof/f1-ch110-close/ch110-hair-live-2026-12-09.png`.
+      (Superseded: the 2026-12-08T15:15Z check found the head still bald — that was the
+      legacy-engine cap fix, invisible on the GLB avatar path.)
 - [x] Jest: `src/geo/stage3d/hairScalp.test.ts` (moved out of `stage3d.test.ts` so a peer
       rewrite of the engine suite cannot drop it) covers the 22 silhouette/gender combos —
       `npx tsc --noEmit` and `npm run build` green, 2026-12-08.

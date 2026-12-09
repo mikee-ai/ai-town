@@ -120,7 +120,7 @@ physics state).
 
 ## Epic Q — Vehicles
 
-### Q1 🟡 P0 — Delivery vans that actually drive
+### Q1 🟢 DONE — Delivery vans that actually drive
 **Needs:** P1.
 **Why:** hub street scenes show buildings with real street names (`realworld.ts`) but the
 roads are empty. A town with driving, braking, parking delivery vans reads as a living
@@ -144,14 +144,29 @@ polylines derived from the `realworld.ts` street data; loading docks), `renderer
    flagged dock 20–40 s, despawn. Nothing allocated between spawns.
 **Budget:** ≤ 0.03 ms/frame with 3 vans live.
 **Accept:**
-- [ ] Pure-pursuit: van on a fixed lane polyline converges to ≤ 0.2 m cross-track error
-      within 3 s.
-- [ ] Bicycle model: steering radius ≈ `wheelBase / tan(steerAngle)` within 5%; yaw
-      increases monotonically for a held left steer.
-- [ ] Stop test: van halts fully behind an actor crossing its lane and resumes after the
-      lane clears.
-- [ ] Determinism over 10 simulated seconds.
-- [ ] Verify in browser (any hub street scene, Cinema camera).
+- [x] Pure-pursuit: van on a fixed lane polyline converges to ≤ 0.2 m cross-track error
+      within 3 s. — `vehicles.test.ts` starts 1.5 m off the centre-line and reaches ≤ 0.2 m
+      in 180 frames (3 s).
+- [x] Bicycle model: steering radius ≈ `wheelBase / tan(steerAngle)` within 5%; yaw
+      increases monotonically for a held left steer. — `vehicles.test.ts` holds 0.35 rad
+      for 300 frames: radius matches within 5 %, yaw strictly increases every frame.
+- [x] Stop test: van halts fully behind an actor crossing its lane and resumes after the
+      lane clears. — `vehicles.test.ts`: bumper stops ≥ 0.1 m short of the walker, speed
+      < 0.05 m/s, then > 1 m/s within 2 s of the lane clearing.
+- [x] Determinism over 10 simulated seconds. — `vehicles.test.ts` replays 600 frames with a
+      walker obstacle and compares the full body JSON; the fleet test replays 10 s too.
+- [x] Verify in browser (any hub street scene, Cinema camera). — headless Chrome on CH 0541
+      (Dilworth, walking → street scene): `builtScene.kind = street`, lane
+      `street_dilworth_east` z = 2.85 with docks `[-15, 6.5, 27.5]`, fleet 2 runs; van drove
+      (speed 2.08 m/s, wheelSpin 2.62) then dwelled at dock x = −17.57 (dock −15 minus
+      half-length), speed 0, pool mesh visible at world x = −4.62, z = 4.02; 1.7–3.1 ms/frame.
+
+**Landed:** `vehicles.ts` (lane sampling, bicycle model, pure pursuit, clearance braking,
+impulse exchange, `DeliveryFleet`), `scenes.ts` (authored lane + 1–3 flagged docks per hub,
+painted bays and loading platforms), `renderer.ts` (`appendCar3D` van) and
+`StageNextRenderer.ts` (procedural van with spinning wheels and brake/tail emissive quads).
+`npm test -- src/geo/stage3d/stage3d.test.ts` = 78/78, `vehicles.test.ts` = 6/6,
+`npx tsc --noEmit` = 0, `npm run build` = OK.
 
 ### Q2 🟢 P1 — Street life: yielding, curb waits, near-miss events
 **Needs:** Q1, P1.
