@@ -132,36 +132,50 @@ suppress a type error to go green. A typecheck alone is not verification of a be
 
 ## 7. Deploy and verify live
 
-Frontend-only stories: rsync `src/geo/` → spark, build, restart `aitown-web.service`.
+Frontend-only stories: build locally, rsync `dist/` to mikee-eq, restart `aitown-web.service`.
 Backend stories: the full runbook below. Then verify on the live site at the channel,
 camera mode and hour the story names, with 0 console errors and 0 failed requests. If the
 box is past 00:50 when you get here, land the single live check and record — do not widen
 verification into a tour of other channels.
 
+The public origin is **mikee-eq**, not spark. Build on this Mac, push `dist/` to mikee-eq, and
+restart the web service there:
+
 ```bash
 cd /Users/mikee/ai-town
 npx tsc --noEmit && npm test -- src/geo/stage3d/stage3d.test.ts && npm run build
-rsync -av src/geo/ spark:~/ai-town/src/geo/
-ssh spark "export PATH=\$HOME/.nvm/versions/node/v22.23.3/bin:\$PATH; cd ~/ai-town && \
-  npm run build && systemctl --user restart aitown-web.service && \
-  systemctl --user is-active aitown-web.service aitown-tunnel.service"
-curl -sI https://aitown.tv/ | head -3
+# keep a rollback of the live build
+ssh mikee-eq 'cd ~/ai-town && rm -rf dist.bak-last && cp -a dist dist.bak-last'
+rsync -az --delete dist/ mikee-eq:~/ai-town/dist/
+ssh mikee-eq 'systemctl --user restart aitown-web.service && \
+  systemctl --user is-active aitown-web.service aitown-tunnel.service'
+# the served bundle hash must match the local build
+grep -o 'assets/index-[a-z0-9]*\.js' dist/index.html
+curl -s https://aitown.tv/ | grep -o 'assets/index-[a-z0-9]*\.js'
 ```
+
+Do **not** deploy to spark. Spark's `~/ai-town/src/geo` is stale and its build fails on peer
+work, so a spark deploy burns the iteration for nothing.
+
+If the page answers but every channel hangs on "Tuning into CH nnnn", the frontend is fine —
+check the backend first: `ssh mikee-eq 'docker ps | grep convex-backend'` and
+`ssh mikee-eq 'docker events --since 10m --filter container=aitown-convex-backend'`. An `oom`
+plus `die exit=137` means the 3.4 GB database does not fit the container's memory limit; that is
+an infrastructure fault, not a story bug — say so in `notes` and do not touch physics code.
 
 Story that also touches `convex/geo/`:
 
 ```bash
-rsync -av convex/geo/  spark:~/ai-town/convex/geo/
-rsync -av src/geo/     spark:~/ai-town/src/geo/
-ssh spark "export PATH=\$HOME/.nvm/versions/node/v22.23.3/bin:\$PATH; cd ~/ai-town && \
+rsync -av convex/geo/  mikee-eq:~/ai-town/convex/geo/
+ssh mikee-eq "export PATH=\$HOME/.nvm/versions/node/v22.23.3/bin:\$PATH; cd ~/ai-town && \
   script -qec 'npx convex deploy --env-file ~/.aitown-selfhost.env -y' /dev/null && \
   npx convex run --env-file ~/.aitown-selfhost.env geo/life:migrateAll '{}' && \
   npm run build && systemctl --user restart aitown-web.service && \
   systemctl --user is-active aitown-web.service aitown-tunnel.service"
 ```
 
-Remote logs: `ssh spark "journalctl --user -u aitown-web -n 20 --no-pager"` and
-`docker logs aitown-convex-backend --tail 25`.
+Remote logs: `ssh mikee-eq "journalctl --user -u aitown-web -n 20 --no-pager"` and
+`ssh mikee-eq 'docker logs aitown-convex-backend --tail 25'`.
 
 ## 8. Record, commit, and end the iteration
 
