@@ -1,0 +1,49 @@
+{
+  "url": "http://127.0.0.1:5173/?mode=tv&ch=541&minute=1273&day=0",
+  "capturedAt": "2026-12-11T14:30:46.699Z",
+  "van": {
+    "id": "van_-172139244_1",
+    "phase": "dwell",
+    "speed": 0,
+    "laneS": 51.93,
+    "dockS": 54.5,
+    "mesh": {
+      "x": 16.88,
+      "y": 0.01,
+      "z": 2.85
+    },
+    "screen": {
+      "x": 823,
+      "y": 383,
+      "inFront": true
+    },
+    "camera": {
+      "az": -1.16,
+      "el": 0.1,
+      "dist": 9.6,
+      "panX": 0
+    },
+    "collider": {
+      "centerX": 16.88,
+      "centerZ": 2.85,
+      "minX": 14.38,
+      "maxX": 19.38,
+      "minZ": 1.9,
+      "maxZ": 3.8
+    }
+  },
+  "aligned": true,
+  "perf": {
+    "engine": "three-gta-pbr-glb",
+    "tier": "T0",
+    "dpr": 1,
+    "frameMs": 13.1,
+    "frameP95": 12.4,
+    "drawCalls": 1069,
+    "triangles": 1757602,
+    "verts": 5272806,
+    "actors": 1,
+    "loadedGlbs": 20
+  },
+  "errors": []
+}

@@ -155,11 +155,12 @@ polylines derived from the `realworld.ts` street data; loading docks), `renderer
       < 0.05 m/s, then > 1 m/s within 2 s of the lane clearing.
 - [x] Determinism over 10 simulated seconds. — `vehicles.test.ts` replays 600 frames with a
       walker obstacle and compares the full body JSON; the fleet test replays 10 s too.
-- [x] Verify in browser (any hub street scene, Cinema camera). — headless Chrome on CH 0541
-      (Dilworth, walking → street scene): `builtScene.kind = street`, lane
-      `street_dilworth_east` z = 2.85 with docks `[-15, 6.5, 27.5]`, fleet 2 runs; van drove
-      (speed 2.08 m/s, wheelSpin 2.62) then dwelled at dock x = −17.57 (dock −15 minus
-      half-length), speed 0, pool mesh visible at world x = −4.62, z = 4.02; 1.7–3.1 ms/frame.
+- [x] Verify in browser (any hub street scene, Cinema camera). — headless Chrome 158 on CH 0541
+      (Dilworth, `?minute=1273&day=0`, walking → street scene, Cinema): `builtScene.kind =
+      street`, lane `street_dilworth_east` z = 2.85 with docks `[-15, 6.5, 27.5]`, fleet 2 runs;
+      the second run dwelled at dock 6.5 (arc 54.5) at speed 0. The drawn mesh and its collider
+      both sit at world x = 16.88, z = 2.85, so the van is parked on its own collider. Proof:
+      `agent-stories/proof/q1/q1-van-dwell-cinema-2026-12-11.png` (+ `.json`); 0 console errors.
 
 **Landed:** `vehicles.ts` (lane sampling, bicycle model, pure pursuit, clearance braking,
 impulse exchange, `DeliveryFleet`), `scenes.ts` (authored lane + 1–3 flagged docks per hub,

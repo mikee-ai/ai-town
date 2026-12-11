@@ -37,7 +37,7 @@ import { resolveSceneActors } from '../behavior';
 import { BUDGET, createInitialTierState, parseQualityTierOverride } from '../budgets';
 import { RAGDOLL_POSE_FOR_KIND, appendBedReader3D, appendSleeper3D } from '../characters';
 import { ragdollBodyTilt } from '../humanMesh';
-import type { RagdollKind } from '../physics';
+import type { BoxCollider2D, RagdollKind } from '../physics';
 import { resolveCharacterDna } from '../faceDna';
 import { MAT, MeshBuilder, VERTEX_STRIDE, type BuiltMesh } from '../geometry';
 import { clamp, hashFloat } from '../math';
@@ -50,6 +50,7 @@ import {
   buildStreetLane,
   dockArcLength,
   hashSeed,
+  vehicleCollider,
   type VehicleActor,
   type VehicleBody,
 } from '../vehicles';
@@ -760,6 +761,9 @@ export class StageNextRenderer {
   private deliveryFleetKey = '';
   private deliveryVans: VehicleBody[] = [];
   private deliveryActorsScratch: VehicleActor[] = [];
+  private deliveryColliders: BoxCollider2D[] = [];
+  private deliveryColliderPool: BoxCollider2D[] = [];
+  private stepCollidersScratch: BoxCollider2D[] = [];
 
   private builtScene: BuiltScene3D | null = null;
   private lastSceneKey = '';
@@ -2480,6 +2484,30 @@ export class StageNextRenderer {
     return inst;
   }
 
+  /** Q1: mirror each drawn van into a world-space collider for the next actor step. */
+  private syncDeliveryColliders(anchorX: number): void {
+    this.deliveryColliders.length = this.deliveryVans.length;
+    for (let i = 0; i < this.deliveryVans.length; i++) {
+      const box = vehicleCollider(this.deliveryVans[i]);
+      const col = this.deliveryColliderPool[i] ?? {
+        minX: 0,
+        maxX: 0,
+        minZ: 0,
+        maxZ: 0,
+        tag: 'car_van',
+        layer: box.layer,
+      };
+      col.minX = box.minX + anchorX;
+      col.maxX = box.maxX + anchorX;
+      col.minZ = box.minZ;
+      col.maxZ = box.maxZ;
+      col.tag = box.tag;
+      col.layer = box.layer;
+      this.deliveryColliderPool[i] = col;
+      this.deliveryColliders[i] = col;
+    }
+  }
+
   private initRainSystem(): void {
     const count = 750;
     const pos = new Float32Array(count * 3);
@@ -2625,6 +2653,49 @@ export class StageNextRenderer {
     };
     w.__ragdollDebug = (channelNumber: number) =>
       liveQaStage()?.physics.ragdollFor(channelNumber) ?? null;
+    w.__q1Vans = () => {
+      const stage = liveQaStage();
+      if (!stage) return null;
+      return stage.deliveryVans.map((v, i) => {
+        const mesh = stage.vanPool.get(v.id)?.root.position;
+        const col = stage.deliveryColliders[i];
+        const ndc = mesh ? mesh.clone().project(stage.camera) : null;
+        return {
+          id: v.id,
+          phase: v.phase,
+          speed: Number(v.speed.toFixed(2)),
+          laneS: Number(v.laneS.toFixed(2)),
+          dockS: v.dockS == null ? null : Number(v.dockS.toFixed(2)),
+          mesh: mesh
+            ? { x: Number(mesh.x.toFixed(2)), y: Number(mesh.y.toFixed(2)), z: Number(mesh.z.toFixed(2)) }
+            : null,
+          screen: ndc
+            ? {
+                x: Math.round((ndc.x * 0.5 + 0.5) * stage.cssW),
+                y: Math.round((-ndc.y * 0.5 + 0.5) * stage.cssH),
+                inFront: ndc.z < 1,
+              }
+            : null,
+          camera: {
+            az: Number(stage.az.toFixed(2)),
+            el: Number(stage.el.toFixed(2)),
+            dist: Number(stage.dist.toFixed(2)),
+            panX: Number(stage.panOffsetX.toFixed(2)),
+          },
+          collider: col
+            ? {
+                centerX: Number(((col.minX + col.maxX) / 2).toFixed(2)),
+                centerZ: Number(((col.minZ + col.maxZ) / 2).toFixed(2)),
+                minX: Number(col.minX.toFixed(2)),
+                maxX: Number(col.maxX.toFixed(2)),
+                minZ: Number(col.minZ.toFixed(2)),
+                maxZ: Number(col.maxZ.toFixed(2)),
+              }
+            : null,
+        };
+      });
+    };
+    w.__q1VansSource = 'next';
   }
 
   renderFrame(input: StageFrameInput): ProjectedOverlayItem[] {
@@ -2710,6 +2781,7 @@ export class StageNextRenderer {
         this.deliveryFleet = null;
         this.deliveryFleetKey = '';
         this.deliveryVans.length = 0;
+        this.deliveryColliders.length = 0;
         this.camInitialized = false;
         this.userOrbited = false;
         this.panOffsetX = 0;
@@ -2887,6 +2959,17 @@ export class StageNextRenderer {
     const physActorId = (ch: { channelNumber: number; idx: number }) =>
       ch.channelNumber > 0 ? ch.channelNumber : 20000 + ch.idx;
 
+    // Q1: vans collide where they are drawn. The world pose is one frame old, so
+    // stepActors sees the same lane z the renderer used on the previous frame.
+    let actorColliders = sc.colliders;
+    if (sc.kind === 'street' && this.deliveryColliders.length > 0) {
+      const merged = this.stepCollidersScratch;
+      merged.length = 0;
+      for (let i = 0; i < sc.colliders.length; i++) merged.push(sc.colliders[i]);
+      for (let i = 0; i < this.deliveryColliders.length; i++) merged.push(this.deliveryColliders[i]);
+      actorColliders = merged;
+    }
+
     const physMap = this.physics.stepActors(
       actors.map((a) => ({
         id: physActorId(a.input),
@@ -2900,7 +2983,7 @@ export class StageNextRenderer {
         energyPace: a.energyPace,
         isMain: a.input.isMain,
       })),
-      sc.colliders,
+      actorColliders,
       sc.roomBounds,
       input.dt,
       input.windMph,
@@ -3183,6 +3266,7 @@ export class StageNextRenderer {
       }
       // Q1: delivery fleet on the authored lane (kept block-local, shifted to the camera anchor).
       this.deliveryVans.length = 0;
+      this.deliveryColliders.length = 0;
       const anchorX = goalTargetX;
       if (sc.street && sc.street.lanes.length > 0) {
         const spec = sc.street.lanes[0];
@@ -3217,12 +3301,14 @@ export class StageNextRenderer {
         const van = this.deliveryVans[vi];
         const inst = this.getOrCreateVan(van.id);
         inst.root.visible = true;
-        inst.root.position.set(van.x + anchorX, 0.01, 4.02);
+        // Q1: draw on the authored lane (van.z), the same plane the collider uses.
+        inst.root.position.set(van.x + anchorX, 0.01, van.z);
         inst.root.rotation.set(0, van.heading, 0);
         inst.head.emissiveIntensity = nightLamps > 0.15 || input.isRaining ? 2.4 : 0.12;
         inst.tail.emissiveIntensity = van.braking ? 3.0 : 1.1;
         for (const w of inst.wheels) w.rotation.x = van.wheelSpin;
       }
+      this.syncDeliveryColliders(anchorX);
       for (const [, v] of this.vanPool) {
         if (v.lastFrameUsed !== this.frameNo) v.root.visible = false;
       }
