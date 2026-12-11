@@ -937,6 +937,65 @@ type SimParticle = {
 };
 
 // ============================================================================
+// T1 — Projectile core: gravity, quadratic drag, bounce.
+//
+// One pooled integrator for everything that flies: thrown balls (T3), firework shells
+// (T2) and the hits that knock someone down (R2). Explicit Euler at the fixed
+// timestep, at most three ground bounces, then rest and despawn into a small particle
+// splash. Dormant by default: only an explicit `spawnProjectile` call puts a body in
+// the air, so the stream is unchanged until a consumer story turns it on.
+// ============================================================================
+
+export const MAX_PROJECTILES = 128;
+export const PROJECTILE_MAX_BOUNCES = 3;
+/** Tangential velocity kept after a ground bounce (asphalt / grass grip). */
+export const PROJECTILE_GROUND_FRICTION = 0.78;
+/** Actor capsule used by sphere-vs-capsule tests (metres). */
+export const PROJECTILE_ACTOR_RADIUS = 0.28;
+export const PROJECTILE_ACTOR_HEIGHT = 1.7;
+
+export type ProjectilePayload = 'ball' | 'shell' | 'debris';
+export type ProjectileHit = 'none' | 'ground' | 'wall' | 'prop' | 'actor';
+
+export type Projectile = {
+  id: number;
+  active: boolean;
+  payload: ProjectilePayload;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  /** Sphere radius (metres). */
+  radius: number;
+  mass: number;
+  /** Quadratic drag coefficient: `a = -dragK·|v|·v`. 0 = vacuum. */
+  dragK: number;
+  restitution: number;
+  /** Seconds until despawn; a resting body also ages out. */
+  life: number;
+  age: number;
+  /** Ground contacts so far; at `PROJECTILE_MAX_BOUNCES` the body despawns. */
+  bounces: number;
+  groundY: number;
+  lastHit: ProjectileHit;
+  /** Actor id from the last capsule contact (-1 when none) — R2 consumes this. */
+  hitActorId: number;
+};
+
+export type ProjectileInit = {
+  origin: Vec3;
+  velocity: Vec3;
+  radius?: number;
+  mass?: number;
+  dragK?: number;
+  restitution?: number;
+  life?: number;
+  payload?: ProjectilePayload;
+};
+
+// ============================================================================
 // R1 — Scripted ragdoll: stumbles, faints and getting back up.
 //
 // One rig per event, never per resident: the pool stays asleep until a scene asks for
@@ -1114,6 +1173,7 @@ export class StagePhysicsWorld {
   private readonly tieBreaker = new CrowdTieBreaker();
   readonly broadphase = new Broadphase(1.5);
   readonly props: PropBody[] = [];
+  readonly projectiles: Projectile[] = [];
   private readonly ragdolls: RagdollState[] = [];
 
   private readonly broadphaseHits: BoxCollider2D[] = [];
@@ -1125,6 +1185,7 @@ export class StagePhysicsWorld {
 
   private particleCursor = 0;
   private nextPropId = 1;
+  private nextProjectileId = 1;
   private snowSpawnAccum = 0;
   private frameCounter = 0;
   private accum = 0;
@@ -1185,6 +1246,29 @@ export class StagePhysicsWorld {
     for (let i = 0; i < RAGDOLL_MAX_ACTIVE; i++) {
       this.ragdolls.push(createRagdollRig());
     }
+    for (let i = 0; i < MAX_PROJECTILES; i++) {
+      this.projectiles.push({
+        id: i + 1,
+        active: false,
+        payload: 'ball',
+        x: 0,
+        y: 0,
+        z: 0,
+        vx: 0,
+        vy: 0,
+        vz: 0,
+        radius: 0.09,
+        mass: 0.45,
+        dragK: 0,
+        restitution: 0.45,
+        life: 12,
+        age: 0,
+        bounces: 0,
+        groundY: 0,
+        lastHit: 'none',
+        hitActorId: -1,
+      });
+    }
     for (let i = 0; i < MAX_PROP_BODIES; i++) {
       this.props.push({
         id: i + 1,
@@ -1211,6 +1295,20 @@ export class StagePhysicsWorld {
     return this.rngState / 4294967296;
   }
 
+  /** Rebuild the shared 1.5 m collider index only when the collider layout changed. */
+  private ensureBroadphase(colliders: readonly BoxCollider2D[]): void {
+    let sig = colliders.length * 31;
+    for (let i = 0; i < colliders.length; i++) {
+      const b = colliders[i];
+      sig += (b.minX + b.maxX * 1.7 + b.minZ * 2.3 + b.maxZ * 3.1) * (i + 1);
+    }
+    if (colliders.length !== this.lastBroadphaseLen || sig !== this.lastBroadphaseSig) {
+      this.broadphase.build(colliders);
+      this.lastBroadphaseLen = colliders.length;
+      this.lastBroadphaseSig = sig;
+    }
+  }
+
   resetScene(): void {
     this.actors.clear();
     this.fastActors.fill(undefined);
@@ -1229,6 +1327,11 @@ export class StagePhysicsWorld {
     this.lastBroadphaseLen = -1;
     this.lastBroadphaseSig = NaN;
     this.clearProps();
+    for (let i = 0; i < this.projectiles.length; i++) {
+      this.projectiles[i].active = false;
+      this.projectiles[i].age = 0;
+      this.projectiles[i].bounces = 0;
+    }
     for (let i = 0; i < this.ragdolls.length; i++) {
       this.ragdolls[i].active = false;
       this.ragdolls[i].blend = 1;
@@ -1562,6 +1665,254 @@ export class StagePhysicsWorld {
     return this.props;
   }
 
+  /**
+   * T1: allocate one pooled projectile. This is the only entry point — ambient code
+   * paths never spawn, so the system stays dormant until a consumer story calls it.
+   */
+  spawnProjectile(init: ProjectileInit): Projectile {
+    let slot: Projectile | undefined;
+    for (let i = 0; i < this.projectiles.length; i++) {
+      if (!this.projectiles[i].active) {
+        slot = this.projectiles[i];
+        break;
+      }
+    }
+    if (!slot) slot = this.projectiles[0]; // pool full: recycle the oldest slot
+
+    slot.id = this.nextProjectileId++;
+    slot.active = true;
+    slot.payload = init.payload ?? 'ball';
+    slot.x = init.origin[0];
+    slot.y = init.origin[1];
+    slot.z = init.origin[2];
+    slot.vx = init.velocity[0];
+    slot.vy = init.velocity[1];
+    slot.vz = init.velocity[2];
+    slot.radius = clamp(init.radius ?? 0.09, 0.01, 1.2);
+    slot.mass = Math.max(0.02, init.mass ?? 0.45);
+    slot.dragK = Math.max(0, init.dragK ?? 0);
+    slot.restitution = clamp(init.restitution ?? 0.45, 0, 0.95);
+    slot.life = Math.max(0.05, init.life ?? 12);
+    slot.age = 0;
+    slot.bounces = 0;
+    slot.groundY = 0;
+    slot.lastHit = 'none';
+    slot.hitActorId = -1;
+    return slot;
+  }
+
+  /**
+   * T1: step live projectiles one fixed tick — gravity, quadratic drag, ground bounce
+   * with restitution + tangential friction, walls via the P1 broadphase, props by mass
+   * ratio and actor capsules as an impulse only (R2 owns the reaction). Dormant cost is
+   * one pool scan, and nothing allocates per frame.
+   */
+  stepProjectiles(
+    dtIn: number,
+    colliders: readonly BoxCollider2D[] = [],
+    groundYAt?: (x: number, z: number) => number,
+  ): void {
+    const dt = clamp(dtIn, 0.001, 0.05);
+    let live = false;
+    for (let i = 0; i < this.projectiles.length; i++) {
+      if (this.projectiles[i].active) {
+        live = true;
+        break;
+      }
+    }
+    if (!live) return;
+
+    if (colliders.length > 0) this.ensureBroadphase(colliders);
+    const wallMask = CollisionLayer.WALL | CollisionLayer.FURNITURE | CollisionLayer.VEHICLE;
+
+    for (let i = 0; i < this.projectiles.length; i++) {
+      const p = this.projectiles[i];
+      if (!p.active) continue;
+      p.age += dt;
+      if (p.age >= p.life) {
+        p.active = false;
+        continue;
+      }
+
+      // 1. Gravity + quadratic drag, explicit Euler at the fixed timestep.
+      const speed = Math.hypot(p.vx, p.vy, p.vz);
+      const drag = p.dragK > 0 ? p.dragK * speed : 0;
+      p.vx -= p.vx * drag * dt;
+      p.vy -= (9.81 + p.vy * drag) * dt;
+      p.vz -= p.vz * drag * dt;
+      p.x += p.vx * dt;
+      p.y += p.vy * dt;
+      p.z += p.vz * dt;
+
+      // 2. Ground: restitution on the normal, friction on the tangent, max 3 hits.
+      const gy = groundYAt ? groundYAt(p.x, p.z) : p.groundY;
+      p.groundY = gy;
+      const floor = gy + p.radius;
+      if (p.y <= floor) {
+        p.y = floor;
+        if (p.vy < 0) {
+          p.vy = -p.vy * p.restitution;
+          p.vx *= PROJECTILE_GROUND_FRICTION;
+          p.vz *= PROJECTILE_GROUND_FRICTION;
+          p.bounces++;
+          p.lastHit = 'ground';
+          if (p.bounces >= PROJECTILE_MAX_BOUNCES) {
+            this.despawnProjectile(p);
+            continue;
+          }
+        } else {
+          p.vy = 0;
+        }
+      }
+
+      // 3. Walls, furniture and parked vehicles: exact reflection about the contact
+      // normal. P1 boxes have no height, so every one of them is a full-height wall.
+      if (colliders.length > 0) {
+        const hits = this.broadphase.queryCircle(p.x, p.z, p.radius, wallMask, this.broadphaseHits);
+        for (let c = 0; c < hits.length; c++) {
+          const res = resolveCircleAABB2DWithNormal(
+            p.x,
+            p.z,
+            p.radius,
+            hits[c],
+            CollisionLayer.DEBRIS,
+            wallMask,
+          );
+          if (!res.hit) continue;
+          p.x = res.x;
+          p.z = res.z;
+          const vn = p.vx * res.nx + p.vz * res.nz;
+          if (vn < 0) {
+            p.vx -= (1 + p.restitution) * vn * res.nx;
+            p.vz -= (1 + p.restitution) * vn * res.nz;
+            p.lastHit = 'wall';
+          }
+        }
+      }
+
+      // 4. Dynamic props: sphere vs the prop's grounded sphere, impulse by mass ratio.
+      for (let j = 0; j < this.props.length; j++) {
+        const q = this.props[j];
+        if (!q.active) continue;
+        const dx = p.x - q.x;
+        const dy = p.y - (q.groundY + q.radius);
+        const dz = p.z - q.z;
+        const minSep = p.radius + q.radius;
+        const d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 >= minSep * minSep) continue;
+        const d = Math.sqrt(d2) || 1e-5;
+        const nx = dx / d;
+        const ny = dy / d;
+        const nz = dz / d;
+        p.x += nx * (minSep - d);
+        p.y += ny * (minSep - d);
+        p.z += nz * (minSep - d);
+        const vn = p.vx * nx + p.vy * ny + p.vz * nz;
+        if (vn < 0) {
+          const e = Math.min(p.restitution, q.restitution);
+          const jImp = (-(1 + e) * vn) / (1 / p.mass + 1 / q.mass);
+          p.vx += (jImp / p.mass) * nx;
+          p.vy += (jImp / p.mass) * ny;
+          p.vz += (jImp / p.mass) * nz;
+          q.vx -= (jImp / q.mass) * nx;
+          q.vz -= (jImp / q.mass) * nz;
+          q.sleepFrames = 0;
+          q.state = Math.hypot(q.vx, q.vz) > 0.45 ? 'sliding' : 'nudged';
+          p.lastHit = 'prop';
+        }
+      }
+
+      // 5. Actor capsules: the body reacts, the actor does not — R2 reads `hitActorId`.
+      if (this.actors.size > 0) {
+        for (const st of this.actors.values()) {
+          const lo = st.y + p.radius;
+          const hi = st.y + PROJECTILE_ACTOR_HEIGHT - p.radius;
+          const cy = p.y < lo ? lo : p.y > hi ? hi : p.y;
+          const dx = p.x - st.x;
+          const dy = p.y - cy;
+          const dz = p.z - st.z;
+          const minSep = p.radius + PROJECTILE_ACTOR_RADIUS;
+          const d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 >= minSep * minSep) continue;
+          const d = Math.sqrt(d2) || 1e-5;
+          const nx = dx / d;
+          const ny = dy / d;
+          const nz = dz / d;
+          p.x += nx * (minSep - d);
+          p.y += ny * (minSep - d);
+          p.z += nz * (minSep - d);
+          const vn = p.vx * nx + p.vy * ny + p.vz * nz;
+          if (vn < 0) {
+            p.vx -= (1 + p.restitution) * vn * nx;
+            p.vy -= (1 + p.restitution) * vn * ny;
+            p.vz -= (1 + p.restitution) * vn * nz;
+          }
+          p.lastHit = 'actor';
+          p.hitActorId = st.id;
+        }
+      }
+    }
+  }
+
+  /** T1: pack live projectiles into the shared 9-float point-sprite layout, at `offset`. */
+  packProjectilePoints(out: Float32Array, maxOut: number, offset = 0): number {
+    let count = 0;
+    for (let i = 0; i < this.projectiles.length && count < maxOut; i++) {
+      const p = this.projectiles[i];
+      if (!p.active) continue;
+      const o = (offset + count) * 9;
+      if (o + 8 >= out.length) break;
+      const fade = p.age < p.life ? 1 - p.age / p.life : 0;
+      out[o] = p.x;
+      out[o + 1] = p.y;
+      out[o + 2] = p.z;
+      out[o + 3] = p.payload === 'shell' ? 15 : p.payload === 'debris' ? 8 : 11;
+      if (p.payload === 'shell') {
+        out[o + 4] = 1.0;
+        out[o + 5] = 0.78;
+        out[o + 6] = 0.34;
+      } else if (p.payload === 'debris') {
+        out[o + 4] = 0.74;
+        out[o + 5] = 0.68;
+        out[o + 6] = 0.6;
+      } else {
+        out[o + 4] = 0.97;
+        out[o + 5] = 0.95;
+        out[o + 6] = 0.86;
+      }
+      out[o + 7] = 0.9 * Math.max(0, fade);
+      out[o + 8] = 0; // soft round sprite (dust / firefly kind)
+      count++;
+    }
+    return count;
+  }
+
+  /** T1: end one projectile into a three-particle impact splash. */
+  private despawnProjectile(p: Projectile): void {
+    this.ensureParticles();
+    for (let i = 0; i < 3; i++) {
+      const ang = (i / 3) * Math.PI * 2 + this.rand() * 0.6;
+      const spd = 0.35 + this.rand() * 0.5;
+      this.spawnParticle({
+        x: p.x,
+        y: p.groundY + p.radius * 0.5,
+        z: p.z,
+        vx: Math.cos(ang) * spd,
+        vy: 0.45 + this.rand() * 0.4,
+        vz: Math.sin(ang) * spd,
+        life: 0.28 + this.rand() * 0.16,
+        size: 5.5,
+        r: 0.86,
+        g: 0.82,
+        b: 0.72,
+        a: 0.5,
+        kind: 0.0,
+        isSplash: true,
+      });
+    }
+    p.active = false;
+  }
+
   /** Step stateful actor steering, furniture AABB collisions, zero-slide gait, and secondary spring motion. */
   stepActors(
     targets: ActorPhysicsTarget[],
@@ -1655,18 +2006,7 @@ export class StagePhysicsWorld {
 
     // Index colliders into the 1.5 m uniform broadphase grid only when count > 6 and layout changed
     const useBroadphase = colliders.length > 6;
-    if (useBroadphase) {
-      let sig = colliders.length * 31;
-      for (let i = 0; i < colliders.length; i++) {
-        const b = colliders[i];
-        sig += (b.minX + b.maxX * 1.7 + b.minZ * 2.3 + b.maxZ * 3.1) * (i + 1);
-      }
-      if (colliders.length !== this.lastBroadphaseLen || sig !== this.lastBroadphaseSig) {
-        this.broadphase.build(colliders);
-        this.lastBroadphaseLen = colliders.length;
-        this.lastBroadphaseSig = sig;
-      }
-    }
+    if (useBroadphase) this.ensureBroadphase(colliders);
 
     // 2. Fixed-timestep integration (substepped cleanly at 1/60s)
     const FIXED_DT = 1 / 60;

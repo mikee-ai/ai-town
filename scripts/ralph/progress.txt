@@ -95,3 +95,26 @@ Previous run archived to archive/2026-12-08-aitown-autonomy-wave2/.
   Chrome pauses `requestAnimationFrame` in a background tab: a hook that "does nothing" may just
   need `Page.bringToFront` (and one rendered frame) before it will step.
 ---
+
+## 2026-12-11T16:04Z - PHYSICS_STORIES T1 (US-003)
+- Implemented the projectile core in `src/geo/stage3d/physics.ts`: `Projectile` (3D pos/vel,
+  radius, mass, `dragK`, restitution, life, bounces, payload), 128-slot pool,
+  `spawnProjectile` (the only entry point) and `stepProjectiles` (explicit Euler, quadratic
+  drag, ground restitution + tangential friction, 3-bounce despawn into a 3-particle splash,
+  sphere-vs-AABB reflection via the P1 broadphase, prop impulses by mass ratio, actor-capsule
+  impulse with `hitActorId` for R2). `packProjectilePoints` writes live bodies into the shared
+  9-float point-sprite buffer; `renderer.ts` steps after `stepActors` and draws them.
+- Refactor: `stepActors` now shares `ensureBroadphase(colliders)` with the projectile step, so
+  the 1.5 m index rebuilds only when the layout changes instead of twice per frame.
+- Gates: `npx tsc --noEmit` 0; `npm test -- src/geo/stage3d/stage3d.test.ts` 83/83 (5 new T1
+  tests); `npm run build` OK.
+- Not verified: no browser check and no deploy. T1 has no browser accept box, the system is
+  dormant (no ambient spawner), and the legacy `renderer.ts` is the only engine that draws it.
+- **Learnings for future iterations:** quadratic drag has no closed-form range, so T1's test
+  states the first-order correction (λ = dragK·v0 linear damping, R ≈ R0·(1 − λT0/2)); at
+  `dragK` 0.003 the 60 Hz explicit Euler lands within 2% of it. Use the same formula for T3's
+  wind test if it needs a reference. `stepProjectiles` must run after `stepActors` (actors are
+  this frame's poses) and share `ensureBroadphase`, or a venue with 400+ colliders pays a
+  second index build every frame. The live engine is `StageNextRenderer`; it has no projectile
+  draw yet, so T2/T3 must add a THREE.Points layer there before anything is visible on air.
+---

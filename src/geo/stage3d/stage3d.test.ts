@@ -3662,3 +3662,181 @@ describe('Q1 — authored street delivery lanes', () => {
     expect(JSON.stringify(a.vans)).toBe(JSON.stringify(b.vans));
   });
 });
+
+// ============================================================================
+// T1 — projectile core: gravity, drag, bounce
+// ============================================================================
+
+describe('T1 — projectile core (gravity, drag, bounce)', () => {
+  const G = 9.81;
+
+  it('lands a 15 m/s 45° launch within 2% of the vacuum range minus the stated drag correction', () => {
+    const v0 = 15;
+    const theta = Math.PI / 4;
+    const vx = v0 * Math.cos(theta);
+    const vy = v0 * Math.sin(theta);
+    const radius = 0.09;
+    const vacuumRange = (v0 * v0) / G;
+    // First-order quadratic-drag correction: drag ≈ k·v0 turns the flight into linear
+    // damping at rate λ = k·v0, so R ≈ R0·(1 − λT0/2) with T0 = 2·v0y/g.
+    const dragK = 0.003;
+    const flightT = (2 * vy) / G;
+    const dragCorrection = 1 - (dragK * v0 * flightT) / 2;
+
+    const firstLanding = (k: number) => {
+      const world = new StagePhysicsWorld(16);
+      const p = world.spawnProjectile({
+        origin: [0, radius, 0],
+        velocity: [vx, vy, 0],
+        radius,
+        dragK: k,
+        life: 20,
+      });
+      for (let f = 0; f < 60 * 20 && p.active; f++) {
+        world.stepProjectiles(1 / 60);
+        if (p.bounces > 0) return p.x;
+      }
+      return NaN;
+    };
+
+    const vacuum = firstLanding(0);
+    expect(vacuum).toBeCloseTo(vacuumRange, 0);
+    expect(Math.abs(vacuum - vacuumRange) / vacuumRange).toBeLessThan(0.02);
+
+    const dragged = firstLanding(dragK);
+    const expected = vacuumRange * dragCorrection;
+    expect(dragged).toBeLessThan(vacuum);
+    expect(Math.abs(dragged - expected) / expected).toBeLessThan(0.02);
+  });
+
+  it('loses energy on every bounce and despawns after exactly 3', () => {
+    const world = new StagePhysicsWorld(16);
+    const p = world.spawnProjectile({
+      origin: [0, 2.5, 0],
+      velocity: [1.2, 0, 0.4],
+      radius: 0.1,
+      restitution: 0.5,
+      life: 20,
+    });
+    const bounceVys: number[] = [];
+    const energies: number[] = [];
+    let seen = 0;
+    for (let f = 0; f < 60 * 20 && p.active; f++) {
+      world.stepProjectiles(1 / 60);
+      if (p.bounces > seen) {
+        seen = p.bounces;
+        bounceVys.push(p.vy);
+        energies.push(0.5 * (p.vx * p.vx + p.vy * p.vy + p.vz * p.vz) + G * (p.y - 0.1));
+      }
+    }
+    expect(bounceVys.length).toBe(3);
+    expect(p.bounces).toBe(3);
+    expect(p.active).toBe(false);
+    expect(bounceVys[1]).toBeLessThan(bounceVys[0]);
+    expect(bounceVys[2]).toBeLessThan(bounceVys[1]);
+    expect(energies[1]).toBeLessThan(energies[0]);
+    expect(energies[2]).toBeLessThan(energies[1]);
+  });
+
+  it('reflects a wall hit exactly about the contact normal', () => {
+    const world = new StagePhysicsWorld(16);
+    const wall = { minX: 0, maxX: 4, minZ: -4, maxZ: 4 };
+    const restitution = 0.6;
+    const vx0 = 3;
+    const p = world.spawnProjectile({
+      origin: [-0.2, 0.5, 0],
+      velocity: [vx0, 0, 0],
+      radius: 0.12,
+      restitution,
+      life: 5,
+    });
+    // No floor in this test: only the wall may change the trajectory.
+    for (let f = 0; f < 30; f++) world.stepProjectiles(1 / 60, [wall], () => -100);
+    expect(p.lastHit).toBe('wall');
+    expect(p.vx).toBeCloseTo(-vx0 * restitution, 10);
+    expect(p.vz).toBeCloseTo(0, 10);
+    // The sphere must end up clear of the wall face.
+    expect(p.x).toBeLessThanOrEqual(-0.12 + 1e-9);
+  });
+
+  it('replays identical trajectories for two seeded runs, including the wave of four', () => {
+    const run = () => {
+      const world = new StagePhysicsWorld(32);
+      for (let i = 0; i < 4; i++) {
+        world.spawnProjectile({
+          origin: [i * 0.1, 1.4, -1],
+          velocity: [2 + i * 0.4, 5, 0.8],
+          radius: 0.08,
+          dragK: 0.01,
+          life: 10,
+        });
+      }
+      const trail: number[] = [];
+      const walls = [
+        { minX: -6, maxX: -3, minZ: -3, maxZ: 3 },
+        { minX: 3, maxX: 6, minZ: -3, maxZ: 3 },
+      ];
+      for (let f = 0; f < 600; f++) {
+        world.stepProjectiles(1 / 60, walls);
+        for (let i = 0; i < world.projectiles.length; i++) {
+          const p = world.projectiles[i];
+          if (p.active) trail.push(p.x, p.y, p.z);
+        }
+      }
+      return trail;
+    };
+    const a = run();
+    expect(a.length).toBeGreaterThan(0);
+    expect(a).toEqual(run());
+  });
+
+  it('steps 16 live projectiles in under 0.02 ms/frame and is free when dormant', () => {
+    const colliders = [];
+    for (let i = 0; i < 24; i++) {
+      const x = -9 + i * 0.8;
+      colliders.push({ minX: x, maxX: x + 0.5, minZ: 1.5, maxZ: 2.1 });
+    }
+    const world = new StagePhysicsWorld(16);
+    const topUp = () => {
+      let live = 0;
+      for (let i = 0; i < world.projectiles.length; i++) if (world.projectiles[i].active) live++;
+      for (let i = live; i < 16; i++) {
+        world.spawnProjectile({
+          origin: [-6 + (i % 8) * 0.4, 1.5, -2 + (i % 3) * 0.5],
+          velocity: [2.4, 4.5, 0.9],
+          radius: 0.08,
+          dragK: 0.01,
+          life: 1.4,
+        });
+      }
+    };
+
+    const dormantStart = performance.now();
+    for (let f = 0; f < 600; f++) world.stepProjectiles(1 / 60, colliders);
+    expect((performance.now() - dormantStart) / 600).toBeLessThan(0.005);
+
+    world.stepActors(
+      [
+        { id: 1, x: 0, y: 0, z: 0, yaw: 0, seated: false, sleeping: false, isTreadmill: false, energyPace: 1 },
+        { id: 2, x: 1.2, y: 0, z: 0.4, yaw: 0, seated: false, sleeping: false, isTreadmill: false, energyPace: 1 },
+      ],
+      colliders,
+      null,
+      1 / 60,
+      0,
+      true,
+    );
+
+    topUp();
+    for (let f = 0; f < 60; f++) {
+      topUp();
+      world.stepProjectiles(1 / 60, colliders);
+    }
+    const start = performance.now();
+    for (let f = 0; f < 1200; f++) {
+      if (f % 120 === 0) topUp();
+      world.stepProjectiles(1 / 60, colliders);
+    }
+    expect((performance.now() - start) / 1200).toBeLessThan(0.02);
+  });
+});

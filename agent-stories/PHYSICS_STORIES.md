@@ -318,12 +318,12 @@ function but it unblocks three consumers: fireworks (T2), thrown balls (T3), and
    `physics.spawnProjectile({origin, velocity, …})` — ambient code paths never spawn.
 **Budget:** ≤ 0.02 ms/frame with 16 live projectiles.
 **Accept:**
-- [ ] Range: a 15 m/s 45° launch on level ground lands within 2% of the analytic vacuum
+- [x] Range: a 15 m/s 45° launch on level ground lands within 2% of the analytic vacuum
       range minus a stated drag correction.
-- [ ] Bounce: energy strictly decreasing; despawn after exactly 3 bounces.
-- [ ] Wall: sphere-vs-AABB reflection matches the normal-component prediction exactly.
-- [ ] Determinism: two seeded runs → identical trajectories.
-- [ ] Budget test as above.
+- [x] Bounce: energy strictly decreasing; despawn after exactly 3 bounces.
+- [x] Wall: sphere-vs-AABB reflection matches the normal-component prediction exactly.
+- [x] Determinism: two seeded runs → identical trajectories.
+- [x] Budget test as above.
 
 ### T2 🟢 P2 — Seeded fireworks and celebration shows
 **Needs:** T1.

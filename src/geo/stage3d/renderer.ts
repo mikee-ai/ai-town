@@ -2169,6 +2169,8 @@ export class Stage3DRenderer {
       sc.isOutdoor,
       sc.groundAt, // G1: stand/walk actors follow rugs, beds, counters and the curb
     );
+    // T1: step projectiles after the actors so a body in the air uses this frame's poses.
+    this.physics.stepProjectiles(input.dt, activeColliders, sc.groundAt);
 
     const baseTarget = sc.defaultCam.target;
     let desiredTarget: Vec3 = [baseTarget[0], baseTarget[1], baseTarget[2]];
@@ -3246,7 +3248,10 @@ export class Stage3DRenderer {
       dynamicSteams,
       dynamicDrips,
     });
-    if (pCount > 0) {
+    // T1: projectiles ride the same additive point-sprite batch, after the weather points.
+    const pointCount =
+      pCount + this.physics.packProjectilePoints(this.partData, Math.max(0, 420 - pCount), pCount);
+    if (pointCount > 0) {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
       gl.depthMask(false);
@@ -3255,10 +3260,10 @@ export class Stage3DRenderer {
       gl.uniform1f(this.uLoc(this.partProg, 'u_dpr'), this.dpr);
       gl.bindVertexArray(this.partVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.partVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, this.partData.subarray(0, pCount * 9), gl.DYNAMIC_DRAW);
-      gl.drawArrays(gl.POINTS, 0, pCount);
+      gl.bufferData(gl.ARRAY_BUFFER, this.partData.subarray(0, pointCount * 9), gl.DYNAMIC_DRAW);
+      gl.drawArrays(gl.POINTS, 0, pointCount);
       drawCalls++;
-      verts += pCount;
+      verts += pointCount;
     }
 
     gl.disable(gl.BLEND);
