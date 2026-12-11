@@ -34,6 +34,12 @@ import {
   liftGarmentHex,
 } from '../../wardrobe';
 import { resolveSceneActors } from '../behavior';
+import {
+  AVATAR_MODEL_URLS,
+  FEMALE_AVATAR_MODELS,
+  MALE_AVATAR_MODELS,
+  type AvatarModelKey,
+} from './avatarModels';
 import { BUDGET, createInitialTierState, parseQualityTierOverride } from '../budgets';
 import { RAGDOLL_POSE_FOR_KIND, appendBedReader3D, appendSleeper3D } from '../characters';
 import { ragdollBodyTilt } from '../humanMesh';
@@ -153,15 +159,7 @@ type ModelKey =
   | 'desk';
 
 const MODEL_URLS: Record<ModelKey, string> = {
-  char_f1: '/world/models/char_f1.glb',
-  char_f2: '/world/models/char_f2.glb',
-  char_f3: '/world/models/char_f3.glb',
-  char_m1: '/world/models/char_m1.glb',
-  char_m2: '/world/models/char_m2.glb',
-  char_m3: '/world/models/char_m3.glb',
-  char_male: '/world/models/char_male.glb',
-  char_female: '/world/models/char_female.glb',
-  char_michelle: '/world/models/char_michelle.glb',
+  ...AVATAR_MODEL_URLS,
   car_gt: '/world/models/car_gt.glb',
   car_sedan: '/world/models/car_sedan.glb',
   car_suv: '/world/models/car_suv.glb',
@@ -1424,12 +1422,8 @@ export class StageNextRenderer {
     };
 
     const coreKeys: ModelKey[] = [
-      'char_f1',
-      'char_f2',
-      'char_f3',
-      'char_m1',
-      'char_male',
-      'char_m3',
+      ...FEMALE_AVATAR_MODELS,
+      ...MALE_AVATAR_MODELS,
       'car_sedan',
       'car_suv',
       'car_gt',
@@ -1621,11 +1615,14 @@ export class StageNextRenderer {
   ): RiggedActorEntry | null {
     const existing = this.riggedActors.get(actorKey);
     const wantFemale = dna.gender === 'f';
-    const fModels: readonly ModelKey[] = ['char_f1', 'char_f2', 'char_f3'];
+    const fModels: readonly AvatarModelKey[] = FEMALE_AVATAR_MODELS;
     // char_m2 only has a bald scalp shell under its Wolf3D_Hair node (408 verts,
     // tight to the skull), so it renders as a bald head. char_male carries a real
     // 809-vert hair mesh on the same rig, so the male rotation stays hair-covered.
-    const mModels: readonly ModelKey[] = ['char_m1', 'char_male', 'char_m3'];
+    // Note: char_male is currently a byte-identical copy of char_m1, so it weights
+    // the third slot rather than adding a new look. Hair colour and cut still vary
+    // per resident through FaceDNA.
+    const mModels: readonly AvatarModelKey[] = MALE_AVATAR_MODELS;
     const modelKey: ModelKey = wantFemale
       ? fModels[Math.abs(idx) % fModels.length]
       : mModels[Math.abs(idx) % mModels.length];
