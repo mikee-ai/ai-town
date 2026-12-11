@@ -13,12 +13,17 @@ import { MeshBuilder, VERTEX_STRIDE } from './geometry';
 import { mat3NormalFromMat4, mat4TRS, transformDirMat3, transformPointMat4 } from './math';
 import {
   GAIT_BUCKETS,
+  MAX_BLEND_MS,
+  MIN_BLEND_MS,
   RebuildBudget,
   T_BUCKET_S,
   characterCacheKey,
   gaitMatters,
+  hashIndices,
   hScaleFor,
+  keyBlendWeight,
   localBuildSpec,
+  nextBlendWindowMs,
   plumbobAnchor,
   quantizePhase,
   quantizeT,
@@ -113,6 +118,28 @@ describe('I1: character mesh cache', () => {
     expect(seen.size).toBe(GAIT_BUCKETS);
   });
 
+  it('cross-fades only keyframes with the same triangle structure', () => {
+    const hashOf = (spec: CharacterDrawSpec): number => {
+      const mb = new MeshBuilder(16384, 49152);
+      appendCharacter3D(mb, localBuildSpec(spec));
+      return hashIndices(mb.build().indices);
+    };
+    const base = baseSpec();
+    // Animation buckets move an already-identical mesh: the fade guard must pass.
+    expect(hashOf(baseSpec({ t: 12.0 + T_BUCKET_S * 3 }))).toBe(hashOf(base));
+    expect(hashOf(baseSpec({ pose: 'walk', gaitPhase: 0.3 }))).toBe(
+      hashOf(baseSpec({ pose: 'walk', gaitPhase: 2.9 })),
+    );
+    // An in-flight pose blend is animation too — it must not force a hard cut.
+    expect(hashOf(baseSpec({ pose: 'coffee', poseBlend: { from: 'idle', w: 0.3 } }))).toBe(
+      hashOf(baseSpec({ pose: 'coffee', poseBlend: { from: 'idle', w: 0.7 } })),
+    );
+    // A wardrobe change emits different geometry, so it must not be blended.
+    expect(hashOf(baseSpec({ isApron: false }))).not.toBe(hashOf(base));
+    // The full key still turns over on the animated buckets (that is what drives rebuilds).
+    expect(characterCacheKey(baseSpec({ t: 12.0 + T_BUCKET_S * 3 }))).not.toBe(characterCacheKey(base));
+  });
+
   it('builds the cached mesh centred at the origin without a baked plumbob', () => {
     const local = localBuildSpec(baseSpec({ plumbob: '#5bc0eb' }));
     expect(local.x).toBe(0);
@@ -123,9 +150,8 @@ describe('I1: character mesh cache', () => {
     expect(local.t).toBe(quantizeT(baseSpec().t));
   });
 
-  it('reproduces the uncached world-space mesh through the per-actor model matrix', () => {
-    const spec = baseSpec({ pose: 'cook', yaw: -0.73, x: -2.15, z: 1.4, t: 12.0 });
-
+  /** Strict check: local build + model matrix must reproduce the world build vertex-for-vertex. */
+  const expectStrictParity = (spec: CharacterDrawSpec): void => {
     const worldMb = new MeshBuilder(16384, 49152);
     const worldResult = appendCharacter3D(worldMb, spec);
     const world = worldMb.build();
@@ -138,7 +164,6 @@ describe('I1: character mesh cache', () => {
     expect(local.indexCount).toBe(world.indexCount);
 
     const model = mat4TRS(spec.x, spec.y, spec.z, 0, spec.yaw, 0);
-    const nMat = mat3NormalFromMat4(model);
     let maxPosDelta = 0;
     let exact = 0;
     for (let i = 0; i < world.vertexCount; i++) {
@@ -146,20 +171,30 @@ describe('I1: character mesh cache', () => {
       const p = transformPointMat4(model, [local.vertices[o], local.vertices[o + 1], local.vertices[o + 2]]);
       let d = 0;
       for (let k = 0; k < 3; k++) d = Math.max(d, Math.abs(p[k] - world.vertices[o + k]));
-      if (d < 1e-4) exact++;
+      if (d < 1e-6) exact++;
       maxPosDelta = Math.max(maxPosDelta, d);
     }
-    // The body itself (skin, clothing hull, hair, shoes) is exact: only the apron ties and
-    // held props, which characters.ts positions from `yaw` in raw trig instead of through
-    // toWorld(), land up to ~41 mm off (worst case measured on the cook pose).
-    // Tracked for the H1/F3 geometry pass.
-    expect(maxPosDelta).toBeLessThan(0.05);
-    expect(exact / world.vertexCount).toBeGreaterThan(0.85);
+    // Strict: props anchor through toWorld() and every symmetric primitive (mug body, glass,
+    // limb tubes) is emitted at the actor's yaw, so nothing is merely a permuted ring.
+    expect(maxPosDelta).toBeLessThan(1e-5);
+    expect(exact).toBe(world.vertexCount);
 
     // Head anchor used for overlays and the plumbob is the same point in world space.
     const head = transformPointMat4(model, localResult.headPos);
     for (let k = 0; k < 3; k++) expect(head[k]).toBeCloseTo(worldResult.headPos[k], 4);
     expect(head[1]).toBeGreaterThan(spec.y + 1.2);
+  };
+
+  it('reproduces the uncached world-space mesh through the per-actor model matrix', () => {
+    expectStrictParity(baseSpec({ pose: 'cook', yaw: -0.73, x: -2.15, z: 1.4, t: 12.0 }));
+  });
+
+  it('keeps held props and apron ties welded to a turned body (strict parity)', () => {
+    // These are the poses that used to drift: a mug/glass/bottle in a turned hand and the
+    // apron + garment ties anchored to the waist behind the body.
+    for (const pose of ['coffee', 'eat', 'sit_eat', 'phone_scroll', 'wipe_counter', 'idle'] as const) {
+      expectStrictParity(baseSpec({ pose, yaw: -0.73, x: -2.15, z: 1.4, t: 12.0 }));
+    }
   });
 
   it('places the plumbob above the crown for any cached actor', () => {
@@ -224,5 +259,81 @@ describe('I1: rebuild budget keeps CPU build cost bounded', () => {
     expect(budget.count(40)).toBe(4);
     expect(budget.tryClaim(1200)).toBe(true);
     expect(budget.count(1200)).toBe(1);
+  });
+});
+
+describe('I1: keyframe cross-fade removes the 2 Hz micro-motion step', () => {
+  it('eases 0 -> 1 across the window and clamps outside it', () => {
+    expect(keyBlendWeight(0, 400)).toBe(0);
+    expect(keyBlendWeight(400, 400)).toBe(1);
+    expect(keyBlendWeight(900, 400)).toBe(1);
+    expect(keyBlendWeight(-5, 400)).toBe(0);
+    // A spent/absent window means "settled", never a jump.
+    expect(keyBlendWeight(10, 0)).toBe(1);
+    let prev = -1;
+    for (let ms = 0; ms <= 400; ms += 5) {
+      const w = keyBlendWeight(ms, 400);
+      expect(w).toBeGreaterThanOrEqual(prev);
+      prev = w;
+    }
+  });
+
+  it('sizes the window from the observed keyframe interval', () => {
+    const idle = nextBlendWindowMs(0, T_BUCKET_S * 1000);
+    expect(idle.window).toBeLessThanOrEqual(T_BUCKET_S * 1000);
+    expect(idle.window).toBeGreaterThanOrEqual(MIN_BLEND_MS);
+    // A walker's gait bucket lands ~24x/s: the window follows it down so every fade
+    // finishes before the next keyframe, which is what keeps the pose continuous.
+    let ema = idle.ema;
+    for (let i = 0; i < 20; i++) {
+      const n = nextBlendWindowMs(ema, 41);
+      ema = n.ema;
+      expect(n.window).toBeLessThanOrEqual(41);
+    }
+    expect(nextBlendWindowMs(1e6, 1e6).window).toBe(MAX_BLEND_MS);
+    expect(nextBlendWindowMs(1, 1).window).toBe(MIN_BLEND_MS);
+  });
+
+  it('glides a baked bucket change instead of stepping on it', () => {
+    // Two adjacent t-buckets of an idle resident: exactly what used to swap on one frame.
+    const mbA = new MeshBuilder(16384, 49152);
+    appendCharacter3D(mbA, localBuildSpec(baseSpec({ t: 12.0 })));
+    const a = mbA.build();
+    const mbB = new MeshBuilder(16384, 49152);
+    appendCharacter3D(mbB, localBuildSpec(baseSpec({ t: 12.0 + T_BUCKET_S })));
+    const b = mbB.build();
+    // A blendable pair: same topology, so positions can be mixed per vertex.
+    expect(b.vertexCount).toBe(a.vertexCount);
+
+    const n = a.vertexCount;
+    const posA = new Float32Array(n * 3);
+    const posB = new Float32Array(n * 3);
+    for (let i = 0; i < n; i++) {
+      const o = i * VERTEX_STRIDE;
+      for (let k = 0; k < 3; k++) {
+        posA[i * 3 + k] = a.vertices[o + k];
+        posB[i * 3 + k] = b.vertices[o + k];
+      }
+    }
+    let hardStep = 0;
+    for (let i = 0; i < n * 3; i++) hardStep = Math.max(hardStep, Math.abs(posB[i] - posA[i]));
+
+    // Cross-fade the same pair at 60 fps over one bucket and measure the worst frame move.
+    const windowMs = T_BUCKET_S * 1000;
+    const frames = Math.round(windowMs / (1000 / 60));
+    const prev = new Float32Array(n * 3);
+    const cur = new Float32Array(n * 3);
+    prev.set(posA);
+    let glideStep = 0;
+    for (let f = 1; f <= frames; f++) {
+      const w = keyBlendWeight((f * 1000) / 60, windowMs);
+      for (let i = 0; i < n * 3; i++) cur[i] = posA[i] + (posB[i] - posA[i]) * w;
+      for (let i = 0; i < n * 3; i++) glideStep = Math.max(glideStep, Math.abs(cur[i] - prev[i]));
+      prev.set(cur);
+    }
+    // The bucket does move geometry (a hard swap is a visible step)...
+    expect(hardStep).toBeGreaterThan(0.001);
+    // ...and fading it over the bucket turns that into a per-frame glide.
+    expect(glideStep).toBeLessThan(hardStep / 8);
   });
 });

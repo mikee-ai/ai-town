@@ -12,11 +12,11 @@
  *    orbital cavities — eliminating flat floating billboard face quads from every angle.
  */
 
-import { CANONICAL_FACE_UV, type FaceDNA } from './faceDna';
+import { ANTHRO_PROPORTIONS, CANONICAL_FACE_UV, type FaceDNA } from './faceDna';
 import { MAT, type MatSpec, MeshBuilder } from './geometry';
 import { clamp, hexToRgb, shiftHue, type Vec3, v3Add, v3Cross, v3Len, v3Norm, v3Scale, v3Sub } from './math';
 
-// ---------- F3: articulated hands (grip enum, pure layout, prop anchors) ----------
+// ---------- F3 + F8: articulated hands (grip enum, 0.108*H anthropometry, prop anchors) ----------
 
 /** How a hand holds or rests. Selected from the actor pose, never per-frame state. */
 export type HandGrip = 'relaxed' | 'grip' | 'point' | 'type' | 'pinch';
@@ -49,10 +49,13 @@ interface HandLayout {
   pinchPoint: Vec3 | null;
 }
 
-const FINGER_SPREAD_R = [0.02625, 0.00875, -0.00875, -0.02625]; // index → pinky, palm-right offsets (uniform 17.5 mm pitch keeps wrap planes clear)
-const FINGER_RADII = [0.0082, 0.008, 0.0076, 0.007];
-const FINGER_P1 = [0.031, 0.033, 0.031, 0.027];
-const FINGER_P2 = [0.024, 0.026, 0.024, 0.021];
+// F8: Canonical 1.70 m hand length = 1.70 * HAND_TO_HEIGHT (0.108) = 0.1836 m (wrist -> middle tip):
+// 0.086 m carpal/metacarpal palm + 0.054 m proximal/mid phalanx + 0.0385 m distal + 0.0051 m pad = 0.1836 m.
+const PALM_KNUCKLE_Z = 0.086;
+const FINGER_SPREAD_R = [0.030, 0.010, -0.010, -0.030]; // index → pinky, palm-right offsets (20 mm pitch keeps wrap planes clear)
+const FINGER_RADII = [0.0090, 0.0092, 0.0086, 0.0078];
+const FINGER_P1 = [0.050, 0.054, 0.051, 0.042];
+const FINGER_P2 = [0.035, 0.0385, 0.036, 0.029];
 
 /** Rotate (fx, rx) components around the hand's up axis by θ (radians). */
 function rot2(fx: number, rx: number, th: number): [number, number] {
@@ -110,24 +113,24 @@ export function computeHandLayout(grip: HandGrip, hScale: number, anchor: CurlAn
   let curlRadius = 0;
   let pinchPoint: Vec3 | null = null;
 
-  const knuckle = (i: number): Vec3 => [FINGER_SPREAD_R[i] * s, 0, 0.062 * s];
+  const knuckle = (i: number): Vec3 => [FINGER_SPREAD_R[i] * s, 0, PALM_KNUCKLE_Z * s];
 
   if (grip === 'grip') {
     // Fingers stack along the prop axis (each digit's knuckle spread becomes an axial
     // offset) and wrap over the same arc around it, so no two digits share a wrap plane
     // and the curl stays concentric with the prop axis (mug handle ring for 'handle').
     const cr = anchor === 'handle' ? 0.048 * s : 0;
-    curlCenter = [cr, 0, 0.033 * s];
-    curlRadius = anchor === 'handle' ? 0.03 * s : 0.034 * s;
+    curlCenter = [cr, 0, 0.046 * s];
+    curlRadius = anchor === 'handle' ? 0.032 * s : 0.036 * s;
     for (let i = 0; i < 4; i++) {
       // Pre-stack the knuckle row along the prop axis so the proximal segments keep
       // clear of each other on their way to the wrap circle.
       const base = knuckle(i);
-      const k: Vec3 = [base[0], FINGER_SPREAD_R[i] * 0.4 * s, base[2]];
+      const k: Vec3 = [base[0], FINGER_SPREAD_R[i] * 0.45 * s, base[2]];
       const v: Vec3 = v3Sub(k, curlCenter!);
       const a = Math.atan2(v[2], v[0]);
       const yAx = FINGER_SPREAD_R[i] * s;
-      const p1 = wrapOnAxis(curlCenter!, yAx * 0.75, a, curlRadius * 1.45);
+      const p1 = wrapOnAxis(curlCenter!, yAx * 0.78, a, curlRadius * 1.45);
       const p2 = wrapOnAxis(curlCenter!, yAx, a + 1.15, curlRadius * 0.9);
       fingers.push({
         points: [k, p1, p2],
@@ -138,14 +141,14 @@ export function computeHandLayout(grip: HandGrip, hScale: number, anchor: CurlAn
     }
   } else if (grip === 'pinch') {
     // Index curls down to meet the thumb tip at the phone edge; the rest fold relaxed.
-    pinchPoint = [0.006 * s, -0.012 * s, 0.054 * s];
+    pinchPoint = [0.008 * s, -0.014 * s, 0.074 * s];
     for (let i = 0; i < 4; i++) {
       const k = knuckle(i);
       if (i === 0) {
         const toTip: Vec3 = v3Sub(pinchPoint, k);
-        // Bow the index outward between knuckle and pinch so the chain keeps > 11 mm
+        // Bow the index outward between knuckle and pinch so the chain keeps > 13 mm
         // clearance from the middle finger's knuckle at every point.
-        const mid = v3Add(v3Add(k, v3Scale(toTip, 0.5)), [0.012 * s, 0, -0.002 * s]);
+        const mid = v3Add(v3Add(k, v3Scale(toTip, 0.5)), [0.015 * s, 0, -0.002 * s]);
         fingers.push({
           points: [k, mid, pinchPoint],
           radii: [FINGER_RADII[0] * s, FINGER_RADII[0] * 0.85 * s, FINGER_RADII[0] * 0.6 * s],
@@ -160,8 +163,8 @@ export function computeHandLayout(grip: HandGrip, hScale: number, anchor: CurlAn
     for (let i = 0; i < 4; i++) {
       const k = knuckle(i);
       if (i === 0) {
-        const mid: Vec3 = [FINGER_SPREAD_R[0] * s, 0, 0.095 * s];
-        const tip: Vec3 = [FINGER_SPREAD_R[0] * s, 0.002 * s, 0.128 * s];
+        const mid: Vec3 = [FINGER_SPREAD_R[0] * s, 0, (PALM_KNUCKLE_Z + FINGER_P1[0]) * s];
+        const tip: Vec3 = [FINGER_SPREAD_R[0] * s, 0.002 * s, (PALM_KNUCKLE_Z + FINGER_P1[0] + FINGER_P2[0]) * s];
         fingers.push({ points: [k, mid, tip], radii: [FINGER_RADII[0] * s, FINGER_RADII[0] * 0.85 * s, FINGER_RADII[0] * 0.55 * s] });
         nailPlates.push({ c: v3Add(tip, [0, 0.004 * s, -0.004 * s]), normal: [0, 1, 0] });
       } else {
@@ -180,24 +183,24 @@ export function computeHandLayout(grip: HandGrip, hScale: number, anchor: CurlAn
 
   // Opposable 2-segment thumb from the inner heel of the palm.
   let thumb: HandChain;
-  const thBase: Vec3 = [-0.021 * s, -0.002 * s, 0.018 * s];
+  const thBase: Vec3 = [-0.025 * s, -0.002 * s, 0.024 * s];
   if (grip === 'grip') {
     // Thumb opposes from the far side of the prop axis, just outside the finger stack.
     const v = v3Sub(thBase, curlCenter!);
     const aTh = Math.atan2(v[2], v[0]);
-    const t1 = wrapOnAxis(curlCenter!, 0.02 * s, aTh - 0.55, curlRadius * 1.15);
-    const t2 = wrapOnAxis(curlCenter!, 0.04 * s, aTh - 1.15, curlRadius * 0.85);
-    thumb = { points: [thBase, t1, t2], radii: [0.0105 * s, 0.009 * s, 0.0072 * s] };
+    const t1 = wrapOnAxis(curlCenter!, 0.022 * s, aTh - 0.55, curlRadius * 1.15);
+    const t2 = wrapOnAxis(curlCenter!, 0.044 * s, aTh - 1.15, curlRadius * 0.85);
+    thumb = { points: [thBase, t1, t2], radii: [0.011 * s, 0.0094 * s, 0.0076 * s] };
     const nv = v3Norm([t2[0] - curlCenter![0], 0, t2[2] - curlCenter![2]]);
     nailPlates.push({ c: v3Add(t2, v3Scale(nv, 0.005 * s)), normal: nv });
   } else if (grip === 'pinch') {
     thumb = {
-      points: [thBase, [0.004 * s, -0.004 * s, 0.034 * s], pinchPoint!],
-      radii: [0.0105 * s, 0.009 * s, 0.007 * s],
+      points: [thBase, [0.004 * s, -0.005 * s, 0.048 * s], pinchPoint!],
+      radii: [0.011 * s, 0.0094 * s, 0.0075 * s],
     };
     nailPlates.push({ c: v3Add(pinchPoint!, [0, 0.005 * s, 0]), normal: [0, 1, 0] });
   } else {
-    thumb = bendChain(thBase, v3Norm([0.45, 0, 0.89]), [1, 0, 0], grip === 'type' ? 0.15 : 0.3, [0.026 * s, 0.022 * s], 0.0105 * s);
+    thumb = bendChain(thBase, v3Norm([0.45, 0, 0.89]), [1, 0, 0], grip === 'type' ? 0.15 : 0.3, [0.036 * s, 0.030 * s], 0.011 * s);
     nailPlates.push({ c: v3Add(thumb.points[2], [0.002 * s, 0.004 * s, 0]), normal: [0, 1, 0] });
   }
 
@@ -232,7 +235,42 @@ function mirrorLayout(l: HandLayout): HandLayout {
   };
 }
 
-// ---------- Face LOD (story F2): camera-aware minimum screen-space feature size ----------
+// ---------- Face LOD (story F2) & Actor LOD (RS-106 / N1) ----------
+
+/** Discrete actor mesh LOD tier: 0 = full hero detail, 1 = mid (~45% fewer verts), 2 = far silhouette. */
+/**
+ * R1: pose read-out for a ragdolled actor. `up` is the rig's world-space pelvis→head
+ * axis; the result is the body-local pitch/roll (radians) that turns an upright mesh
+ * into the fallen silhouette, with yaw left to the caller's model matrix.
+ */
+export function ragdollBodyTilt(
+  up: readonly [number, number, number],
+  yaw: number,
+): { pitch: number; roll: number } {
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
+  const forward = up[0] * sy + up[2] * cy;
+  const right = up[0] * cy - up[2] * sy;
+  const vertical = up[1] < 0.02 ? 0.02 : up[1];
+  return {
+    pitch: Math.atan2(forward, vertical),
+    roll: -Math.atan2(right, vertical),
+  };
+}
+
+export type ActorLod = 0 | 1 | 2;
+
+/** Camera distance thresholds for discrete actor LOD selection. */
+export const ACTOR_LOD_MID_M = 6.5;
+export const ACTOR_LOD_FAR_M = 15.0;
+
+/** Select actor mesh LOD tier from camera distance (star stays crisp longer). */
+export function actorLodForDistance(camDistM: number, isMain = false): ActorLod {
+  if (isMain) return camDistM > 18.0 ? 1 : 0;
+  if (camDistM <= ACTOR_LOD_MID_M) return 0;
+  if (camDistM <= ACTOR_LOD_FAR_M) return 1;
+  return 2;
+}
 
 /** Camera distance at or below which the full 3D facial detail renders. */
 export const FACE_LOD_NEAR_M = 4.0;
@@ -399,11 +437,17 @@ export type HeadRenderOptions = {
   gazePitch: number; // -0.22 .. +0.22 rad local eye pitch
   speechOpen: number; // 0 .. 1 live syllable jaw/lip opening
   smile: number; // -0.3 .. +1.0 mood smile curve
-  /** Camera-aware face LOD (story F2). Defaults to 'near' (full detail). */
-  lod?: FaceLod;
+  /** Camera-aware face LOD (story F2) or discrete actor LOD tier (RS-106 / N1). Defaults to 'near' (0). */
+  lod?: FaceLod | ActorLod;
   hoodMat?: MatSpec; // Rain hood if active
   hairSway?: [number, number]; // [swayX, swayZ] secondary inertia + wind sway
+  hairChainOffsets?: [Vec3, Vec3]; // G4: 3-node Verlet [node1, node2] [dx, dy, dz] displacements
+  hairChain?: [[number, number], [number, number], [number, number]]; // US-019 (G4) 3-node Verlet chain offsets
   hairWet?: boolean; // G6: rain darkens hair ×0.82 and glosses it down
+  /** EW4: optional warm-weather skin exertion roughness override (0.34 above 88°F outdoors). */
+  skinRoughness?: number;
+  /** Optional contextual eyewear when FaceDNA has no built-in glasses (scholarly reading specs or sunny outdoor sunglasses). */
+  eyewearOverride?: 'reading' | 'horn_rim' | 'sunglasses' | 'wayfarer_sun';
 };
 
 /**
@@ -416,13 +460,19 @@ export type HeadRenderOptions = {
  */
 export function appendBiometricHead3D(mb: MeshBuilder, opts: HeadRenderOptions): { crownTopY: number } {
   const { dna, headCenter, yaw, pitch, scale, faceLayer, blink, gazeYaw, gazePitch, speechOpen, smile } = opts;
-  const lod = opts.lod ?? 'near';
+  const actorLod: ActorLod = opts.lod === 1 ? 1 : opts.lod === 2 ? 2 : 0;
+  const isFarFace = opts.lod === 'far' || actorLod === 1;
   const roll = opts.roll ?? 0;
 
-  // True adult head dimensions (~22.8cm tall, ~15.4cm wide, ~19.0cm deep at height 1.70m)
-  const hScale = (dna.heightM / 1.70) * scale;
+  // F8: True 1:7.5 adult head dimensions derived from ANTHRO_PROPORTIONS.HEAD_TO_HEIGHT
+  const hScale = (dna.heightM / ANTHRO_PROPORTIONS.CANON_HEIGHT_M) * scale;
   const baseRx = 0.077 * (1 + dna.jawWidth * 0.065) * hScale;
-  const baseRy = 0.114 * (1 + dna.faceAspect * 0.055) * hScale;
+  const baseRy =
+    ANTHRO_PROPORTIONS.CANON_HEIGHT_M *
+    ANTHRO_PROPORTIONS.HEAD_TO_HEIGHT *
+    0.50294 *
+    (1 + dna.faceAspect * 0.025) *
+    hScale;
   const baseRz = 0.095 * hScale;
 
   // Rotation basis: Pitch (X) -> Roll (Z) -> Yaw (Y)
@@ -446,19 +496,22 @@ export function appendBiometricHead3D(mb: MeshBuilder, opts: HeadRenderOptions):
   };
 
   const hasUvFace = faceLayer >= 0;
+  const baseSkinRough = opts.skinRoughness ?? 0.47;
   const headSkinSpec: MatSpec = {
     color: dna.skinHex,
     mat: hasUvFace ? MAT.SKIN_FACE : MAT.CHARACTER,
-    roughness: 0.46 + dna.ageLines * 0.07,
+    roughness: Math.max(0.28, baseSkinRough - 0.01) + dna.ageLines * 0.07,
     metallic: dna.melanin, // Passed cleanly to shader for chromophore SSS calibration!
     anim: hasUvFace ? faceLayer : -1,
   };
   const bodySkinSpec: MatSpec = {
     color: dna.skinHex,
     mat: MAT.CHARACTER,
-    roughness: 0.47,
+    roughness: baseSkinRough,
     metallic: dna.melanin,
   };
+  // Clamp extreme photo-glare highlights on dark hair so crown crests read as natural tonal sheen, never skin-colored patches
+  const safeHighlightHex = mixHex(dna.hairHex, dna.hairHighlightHex, 0.34);
   const hairSpec: MatSpec = {
     // G6: wet hair darkens (×0.82) in rain.
     color: opts.hairWet ? shadeHex(dna.hairHex, 0.82) : dna.hairHex,
@@ -466,20 +519,54 @@ export function appendBiometricHead3D(mb: MeshBuilder, opts: HeadRenderOptions):
     roughness: opts.hairWet ? 0.26 : 0.34,
   };
   const hairHiSpec: MatSpec = {
-    color: opts.hairWet ? shadeHex(dna.hairHighlightHex, 0.82) : dna.hairHighlightHex,
+    color: opts.hairWet ? shadeHex(safeHighlightHex, 0.82) : safeHighlightHex,
     mat: MAT.HAIR,
     roughness: opts.hairWet ? 0.24 : 0.31,
   };
+
+  // RS-106 / N1 (lod === 2): ultra-lean cranial silhouette + simple hair cap (<= 280 total actor verts).
+  if (actorLod === 2) {
+    mb.addEllipsoid(
+      headCenter[0],
+      headCenter[1],
+      headCenter[2],
+      baseRx,
+      baseRy,
+      baseRz,
+      8,
+      5,
+      bodySkinSpec,
+      [pitch, yaw, roll],
+    );
+    if (opts.hoodMat) {
+      const hp = headToWorld(0, 0.012 * hScale, -0.012 * hScale);
+      mb.addEllipsoid(hp[0], hp[1], hp[2], baseRx * 1.24, baseRy * 1.18, baseRz * 1.22, 8, 5, opts.hoodMat, [pitch, yaw, 0], 0, Math.PI * 0.68);
+    } else {
+      appendHairShell3D(
+        mb,
+        headToWorld,
+        baseRx,
+        baseRy,
+        baseRz,
+        hairSpec,
+        hairSpec,
+        1.068,
+        { frontV: CANONICAL_FACE_UV.hairlineV, sideV: 0.56, backV: 0.14, recess: dna.hairSilhouette === 'receding_crop' },
+        2,
+      );
+    }
+    return { crownTopY: headCenter[1] + baseRy * 1.18 };
+  }
 
   const eyeUOffset = 0.145 * (1 + dna.eyeSpacing * 0.12);
   const eyeUL = 0.5 - eyeUOffset; // ~0.355
   const eyeUR = 0.5 + eyeUOffset; // ~0.645
   const eyeV = CANONICAL_FACE_UV.eyeV; // 0.585
 
-  // 1. Continuous 3D Parametric Craniofacial Mesh (32 azimuth x 22 vertical rings)
+  // 1. Continuous 3D Parametric Craniofacial Mesh (32x22 at lod=0, 20x14 at lod=1)
   mb.addParametricPatch(
-    32,
-    22,
+    actorLod === 1 ? 20 : 32,
+    actorLod === 1 ? 14 : 22,
     (uGrid, vGrid) => {
       // theta = 0 is +Z (nose front); theta = -PI/2 is -X (viewer left); theta = +PI/2 is +X (viewer right)
       const theta = (uGrid - 0.5) * Math.PI * 2;
@@ -595,7 +682,7 @@ export function appendBiometricHead3D(mb: MeshBuilder, opts: HeadRenderOptions):
   );
 
   // Subtle inner upper teeth glint when speaking openly
-  if (speechOpen > 0.22) {
+  if (speechOpen > 0.22 && actorLod === 0) {
     const teethPos = headToWorld(0, -0.048 * hScale, baseRz * 0.90);
     mb.addBox(
       teethPos[0],
@@ -628,17 +715,21 @@ export function appendBiometricHead3D(mb: MeshBuilder, opts: HeadRenderOptions):
 
   for (const side of [-1, 1] as const) {
     const eCenter = headToWorld(side * eyeLocalX, eyeLocalY, eyeLocalZ);
-    if (!hasUvFace) {
-      // Procedural refractive 3D eyeball when UV face texture hasn't loaded yet
+    if (!hasUvFace || isFarFace) {
+      // Procedural refractive 3D eyeball (and far-LOD readable iris dome >= 10 mm)
+      const eSegU = actorLod === 1 ? 8 : 14;
+      const eSegV = actorLod === 1 ? 6 : 10;
+      const eZ = isFarFace && hasUvFace ? eyeLocalZ + 0.003 * hScale : eyeLocalZ;
+      const ePos = isFarFace && hasUvFace ? headToWorld(side * eyeLocalX, eyeLocalY, eZ) : eCenter;
       mb.addEllipsoid(
-        eCenter[0],
-        eCenter[1],
-        eCenter[2],
+        ePos[0],
+        ePos[1],
+        ePos[2],
         eyeRadius,
         eyeRadius * 0.96,
         eyeRadius,
-        14,
-        10,
+        eSegU,
+        eSegV,
         corneaSpec,
         [pitch + gazePitch, yaw + gazeYaw - Math.PI * 0.5, 0],
       );
@@ -646,7 +737,7 @@ export function appendBiometricHead3D(mb: MeshBuilder, opts: HeadRenderOptions):
 
     // Animated 3D upper skin eyelid sweep during active blink!
     const lidClose = clamp(blink, 0, 1);
-    if (!hasUvFace || lidClose > 0.06) {
+    if ((!hasUvFace && actorLod === 0) || lidClose > 0.06) {
       const upperSpan = Math.PI * (0.30 + lidClose * 0.30);
       mb.addEllipsoid(
         eCenter[0],
@@ -655,14 +746,79 @@ export function appendBiometricHead3D(mb: MeshBuilder, opts: HeadRenderOptions):
         eyeRadius * 1.18,
         eyeRadius * 1.06,
         eyeRadius * 1.16,
-        12,
-        7,
+        actorLod === 1 ? 8 : 12,
+        actorLod === 1 ? 5 : 7,
         bodySkinSpec,
         [pitch + 0.16 - lidClose * 0.24, yaw, side * dna.eyeTilt * 0.08],
         0,
         upperSpan,
       );
     }
+  }
+
+  // US-009 / F2: bold high-contrast far-LOD facial features (> 4 m TV distance / lod 1).
+  // Derived strictly from the resident's own FaceDNA; enforces >= 10 mm iris, >= 5 mm brow bar,
+  // >= 14 mm mouth width, and >= 3:1 luminance contrast against skin without touching lod=0 counts.
+  if (isFarFace) {
+    const fDims = faceFeatureDims(dna, hScale);
+    const fCols = faceFeatureColors(dna);
+    const browV = CANONICAL_FACE_UV.browV + dna.browHeight * 0.015;
+    const browLocalY = baseRy * (browV * 1.56 - 0.84);
+    const browLocalZ = baseRz * Math.cos(eyeThetaOff) * 0.94 + 0.006 * hScale;
+    const browWidth = Math.max(0.026 * hScale, fDims.irisDiameterM * 2.1);
+    const browMat: MatSpec = { color: fCols.brow, mat: MAT.HAIR, roughness: 0.52 };
+    const lashMat: MatSpec = { color: fCols.lash, mat: MAT.MATTE, roughness: 0.65 };
+    for (const side of [-1, 1] as const) {
+      const bPos = headToWorld(side * eyeLocalX, browLocalY, browLocalZ);
+      mb.addBox(
+        bPos[0],
+        bPos[1],
+        bPos[2],
+        browWidth,
+        fDims.browBarThicknessM,
+        0.007 * hScale,
+        browMat,
+        [pitch, yaw - side * 0.18, side * dna.browTilt * 0.12],
+      );
+      const lPos = headToWorld(side * eyeLocalX, eyeLocalY + eyeRadius * 0.78, eyeLocalZ + eyeRadius * 0.78);
+      mb.addBox(
+        lPos[0],
+        lPos[1],
+        lPos[2],
+        browWidth * 0.84,
+        Math.max(0.003 * hScale, 0.0028),
+        0.005 * hScale,
+        lashMat,
+        [pitch, yaw - side * 0.16, side * dna.eyeTilt * 0.08],
+      );
+    }
+    const nTipV = CANONICAL_FACE_UV.noseTipV - dna.noseLength * 0.016;
+    const nShadowCphi = (nTipV - 0.036) * 1.56 - 0.84;
+    const nShadowSphi = Math.sqrt(Math.max(0, 1 - nShadowCphi * nShadowCphi));
+    const nShadowPos = headToWorld(0, baseRy * nShadowCphi, baseRz * nShadowSphi + 0.010 * hScale);
+    mb.addBox(
+      nShadowPos[0],
+      nShadowPos[1],
+      nShadowPos[2],
+      Math.max(0.012 * (1 + dna.noseWidth * 0.2) * hScale, 0.010),
+      Math.max(0.0038 * hScale, 0.0035),
+      0.006 * hScale,
+      { color: fCols.noseShadow, mat: MAT.MATTE, roughness: 0.78 },
+      [pitch, yaw, roll],
+    );
+    const mouthCphi = 0.268 * 1.56 - 0.84;
+    const mouthSphi = Math.sqrt(Math.max(0, 1 - mouthCphi * mouthCphi));
+    const mouthPos = headToWorld(0, baseRy * mouthCphi - speechOpen * 0.005 * hScale, baseRz * mouthSphi + 0.008 * hScale);
+    mb.addBox(
+      mouthPos[0],
+      mouthPos[1],
+      mouthPos[2],
+      fDims.mouthWidthM,
+      Math.max(0.0055 * hScale, 0.005 + speechOpen * 0.010 * hScale),
+      0.008 * hScale,
+      { color: fCols.lip, mat: MAT.MATTE, roughness: 0.56 },
+      [pitch, yaw, roll],
+    );
   }
 
   // 3. Anatomical Helical 3D Ears + Optional Gold/Silver Stud/Hoop Earrings
@@ -675,12 +831,12 @@ export function appendBiometricHead3D(mb: MeshBuilder, opts: HeadRenderOptions):
       0.011 * hScale,
       0.026 * hScale,
       0.016 * hScale,
-      8,
-      6,
+      actorLod === 1 ? 6 : 8,
+      actorLod === 1 ? 4 : 6,
       bodySkinSpec,
       [pitch, yaw - side * 0.22, side * 0.08],
     );
-    if (dna.earrings) {
+    if (dna.earrings && actorLod === 0) {
       const drop = headToWorld(side * baseRx * 1.02, -0.032 * hScale, -0.006 * hScale);
       mb.addTorus(
         drop[0],
@@ -707,12 +863,12 @@ export function appendBiometricHead3D(mb: MeshBuilder, opts: HeadRenderOptions):
       const stL = headToWorld(-0.020 * hScale, -0.036 * hScale, baseRz * 0.96);
       const stM = headToWorld(0, -0.032 * hScale, baseRz * 1.01);
       const stR = headToWorld(0.020 * hScale, -0.036 * hScale, baseRz * 0.96);
-      mb.addLimb(stL, stM, 0.0052 * hScale, 0.0065 * hScale, 6, beardMat, true);
-      mb.addLimb(stM, stR, 0.0065 * hScale, 0.0052 * hScale, 6, beardMat, true);
+      mb.addLimb(stL, stM, 0.0052 * hScale, 0.0065 * hScale, actorLod === 1 ? 4 : 6, beardMat, true);
+      mb.addLimb(stM, stR, 0.0065 * hScale, 0.0052 * hScale, actorLod === 1 ? 4 : 6, beardMat, true);
     }
     if (dna.facialHair === 'goatee') {
       const chP = headToWorld(0, -0.072 * hScale, baseRz * 0.80);
-      mb.addEllipsoid(chP[0], chP[1], chP[2], 0.020 * hScale, 0.018 * hScale, 0.016 * hScale, 8, 6, beardMat, [pitch, yaw, 0]);
+      mb.addEllipsoid(chP[0], chP[1], chP[2], 0.020 * hScale, 0.018 * hScale, 0.016 * hScale, actorLod === 1 ? 6 : 8, actorLod === 1 ? 4 : 6, beardMat, [pitch, yaw, 0]);
     } else if (dna.facialHair === 'stubble' || dna.facialHair === 'boxed_beard' || dna.facialHair === 'full_beard') {
       const full = dna.facialHair === 'full_beard';
       const stub = dna.facialHair === 'stubble';
@@ -724,46 +880,93 @@ export function appendBiometricHead3D(mb: MeshBuilder, opts: HeadRenderOptions):
         baseRx * (full ? 0.88 : 0.80),
         (full ? 0.052 : stub ? 0.036 : 0.042) * hScale,
         baseRz * (full ? 0.72 : 0.64),
-        14,
-        8,
+        actorLod === 1 ? 8 : 9,
+        actorLod === 1 ? 5 : 6,
         beardMat,
         [pitch + 0.14, yaw, 0],
       );
     }
   }
 
-  // 5. Accurate Eyewear Frames (only when detected/assigned in `dna.glasses`)
-  if (dna.glasses !== 'none') {
-    const isHorn = dna.glasses === 'horn_rim' || dna.glasses === 'rectangular';
+  // 5. Accurate Eyewear Frames (FaceDNA glasses or contextual reading specs / horn-rims / outdoor sunglasses)
+  const effGlasses =
+    dna.glasses !== 'none'
+      ? dna.glasses
+      : opts.eyewearOverride === 'sunglasses'
+        ? 'aviator'
+        : opts.eyewearOverride === 'wayfarer_sun'
+          ? 'rectangular'
+          : opts.eyewearOverride === 'horn_rim'
+            ? 'horn_rim'
+            : opts.eyewearOverride === 'reading'
+              ? 'wire_round'
+              : 'none';
+  const isSunglasses =
+    (opts.eyewearOverride === 'sunglasses' || opts.eyewearOverride === 'wayfarer_sun') &&
+    dna.glasses === 'none';
+  if (effGlasses !== 'none') {
+    const isHorn = effGlasses === 'horn_rim' || effGlasses === 'rectangular';
     const frameMat: MatSpec = isHorn
-      ? { color: '#241c18', mat: MAT.CERAMIC, roughness: 0.22 }
-      : { color: dna.glasses === 'aviator' ? '#cfa84e' : '#2f353d', mat: MAT.METAL, roughness: 0.18, metallic: 0.9 };
-    const rimR = (dna.glasses === 'aviator' ? 0.021 : 0.0185) * hScale;
+      ? { color: '#34251e', mat: MAT.CERAMIC, roughness: 0.24 }
+      : { color: effGlasses === 'aviator' ? '#cfa84e' : '#58616c', mat: MAT.METAL, roughness: 0.18, metallic: 0.9 };
+    const rimR = (effGlasses === 'aviator' ? 0.021 : 0.0185) * hScale;
     const tubeR = (isHorn ? 0.0028 : 0.0018) * hScale;
     const gz = eyeLocalZ + eyeRadius + 0.004 * hScale;
 
     for (const side of [-1, 1] as const) {
       const gp = headToWorld(side * eyeLocalX, eyeLocalY, gz);
-      if (dna.glasses === 'rectangular') {
+      if (effGlasses === 'rectangular') {
         mb.addBeveledBox(gp[0], gp[1], gp[2], rimR * 2.1, rimR * 1.45, tubeR * 2, 0.003 * hScale, frameMat, [pitch, yaw, 0]);
       } else {
-        mb.addTorus(gp[0], gp[1], gp[2], rimR, tubeR, 14, 6, frameMat, [Math.PI * 0.5 + pitch, yaw, 0]);
+        mb.addTorus(gp[0], gp[1], gp[2], rimR, tubeR, actorLod === 1 ? 8 : 10, actorLod === 1 ? 4 : 4, frameMat, [Math.PI * 0.5 + pitch, yaw, 0]);
       }
-      const temple0 = headToWorld(side * (eyeLocalX + rimR), eyeLocalY + 0.003 * hScale, gz - 0.004 * hScale);
-      const temple1 = headToWorld(side * baseRx * 0.98, eyeLocalY + 0.004 * hScale, -0.008 * hScale);
-      mb.addLimb(temple0, temple1, tubeR * 0.85, tubeR * 0.75, 5, frameMat, false);
+      if (isSunglasses) {
+        mb.addEllipsoid(
+          gp[0],
+          gp[1],
+          gp[2],
+          rimR * 0.9,
+          rimR * (effGlasses === 'rectangular' ? 0.68 : 0.86),
+          0.0016 * hScale,
+          actorLod === 1 ? 8 : 8,
+          actorLod === 1 ? 4 : 4,
+          { color: '#222b36', mat: MAT.CERAMIC, roughness: 0.1 },
+          [pitch, yaw, 0],
+        );
+      }
+      if (actorLod === 0) {
+        const temple0 = headToWorld(side * (eyeLocalX + rimR), eyeLocalY + 0.003 * hScale, gz - 0.004 * hScale);
+        const temple1 = headToWorld(side * baseRx * 0.98, eyeLocalY + 0.004 * hScale, -0.008 * hScale);
+        mb.addLimb(temple0, temple1, tubeR * 0.85, tubeR * 0.75, 5, frameMat, false);
+      }
     }
     const br0 = headToWorld(-(eyeLocalX - rimR), eyeLocalY + 0.004 * hScale, gz + 0.002 * hScale);
     const br1 = headToWorld(eyeLocalX - rimR, eyeLocalY + 0.004 * hScale, gz + 0.002 * hScale);
-    mb.addLimb(br0, br1, tubeR * 0.9, tubeR * 0.9, 5, frameMat, false);
+    mb.addLimb(br0, br1, tubeR * 0.9, tubeR * 0.9, actorLod === 1 ? 4 : 5, frameMat, false);
   }
 
   // 6. Rain Hood OR 11 Volumetric Ribbon-Lofted 3D Hairstyles!
   if (opts.hoodMat) {
     const hp = headToWorld(0, 0.012 * hScale, -0.012 * hScale);
-    mb.addEllipsoid(hp[0], hp[1], hp[2], baseRx * 1.24, baseRy * 1.18, baseRz * 1.22, 16, 12, opts.hoodMat, [pitch, yaw, 0], 0, Math.PI * 0.68);
+    mb.addEllipsoid(hp[0], hp[1], hp[2], baseRx * 1.24, baseRy * 1.18, baseRz * 1.22, actorLod === 1 ? 10 : 16, actorLod === 1 ? 7 : 12, opts.hoodMat, [pitch, yaw, 0], 0, Math.PI * 0.68);
   } else {
-    appendVolumetricHair3D(mb, dna, headToWorld, baseRx, baseRy, baseRz, hScale, pitch, yaw, hairSpec, hairHiSpec, opts.hairSway);
+    appendVolumetricHair3D(
+      mb,
+      dna,
+      headToWorld,
+      baseRx,
+      baseRy,
+      baseRz,
+      hScale,
+      pitch,
+      yaw,
+      hairSpec,
+      hairHiSpec,
+      opts.hairSway,
+      actorLod,
+      opts.hairChain,
+      opts.hairChainOffsets,
+    );
   }
 
   return { crownTopY: headCenter[1] + baseRy * 1.18 };
@@ -776,6 +979,279 @@ type HairRimProfile = {
   recess?: boolean; // M-shaped temple recession (receding_crop)
 };
 
+type HairColorPalette = {
+  rootRgb: Vec3;
+  baseRgb: Vec3;
+  hiRgb: Vec3;
+  skinShadowRgb: Vec3;
+  roughness: number;
+  fadeMode: 'buzz' | 'crop' | 'standard';
+  strandSeed: number;
+};
+
+function mixRgb(a: Vec3, b: Vec3, t: number): Vec3 {
+  const k = clamp(t, 0, 1);
+  return [a[0] + (b[0] - a[0]) * k, a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k];
+}
+
+function specToRgb(spec: MatSpec): Vec3 {
+  return typeof spec.color === 'string' ? hexToRgb(spec.color) : spec.color;
+}
+
+/**
+ * F7: Parametric hair surface patch with exact finite-difference Jacobian normals and
+ * per-vertex sRGB colours (root-to-crown highlights + barber temple/nape fade).
+ */
+function addColoredHairPatch(
+  mb: MeshBuilder,
+  uSegs: number,
+  vSegs: number,
+  evalFn: (u: number, v: number) => { pos: Vec3; rgb: Vec3; rough?: number; uv?: [number, number] },
+  defaultRough: number,
+  closedU = true,
+  flipNormal = false,
+): void {
+  const posGrid: Vec3[][] = [];
+  const rgbGrid: Vec3[][] = [];
+  const roughGrid: number[][] = [];
+  const uvGrid: [number, number][][] = [];
+
+  for (let iv = 0; iv <= vSegs; iv++) {
+    const v = iv / vSegs;
+    const pRow: Vec3[] = [];
+    const cRow: Vec3[] = [];
+    const rRow: number[] = [];
+    const uRow: [number, number][] = [];
+    for (let iu = 0; iu <= uSegs; iu++) {
+      const u = iu / uSegs;
+      const res = evalFn(closedU && iu === uSegs ? 0 : u, v);
+      pRow.push(res.pos);
+      cRow.push(res.rgb);
+      rRow.push(res.rough ?? defaultRough);
+      uRow.push(res.uv ?? [u, v]);
+    }
+    posGrid.push(pRow);
+    rgbGrid.push(cRow);
+    roughGrid.push(rRow);
+    uvGrid.push(uRow);
+  }
+
+  const base = mb.vertexCount;
+  const sign = flipNormal ? -1 : 1;
+  for (let iv = 0; iv <= vSegs; iv++) {
+    const vPrev = Math.max(0, iv - 1);
+    const vNext = Math.min(vSegs, iv + 1);
+    for (let iu = 0; iu <= uSegs; iu++) {
+      const uWrap = closedU ? iu % uSegs : iu;
+      const uPrev = closedU ? (uWrap - 1 + uSegs) % uSegs : Math.max(0, iu - 1);
+      const uNext = closedU ? (uWrap + 1) % uSegs : Math.min(uSegs, iu + 1);
+
+      const dU = v3Sub(posGrid[iv][uNext], posGrid[iv][uPrev]);
+      const dV = v3Sub(posGrid[vNext][uWrap], posGrid[vPrev][uWrap]);
+      let n = v3Cross(dU, dV);
+      const nl = v3Len(n);
+      n = nl > 1e-6 ? v3Scale(n, sign / nl) : [0, sign, 0];
+
+      const p = posGrid[iv][iu];
+      const rgb = rgbGrid[iv][iu];
+      const uv = uvGrid[iv][iu];
+      mb.pushVertex(
+        p[0], p[1], p[2],
+        n[0], n[1], n[2],
+        uv[0], uv[1],
+        rgb[0], rgb[1], rgb[2],
+        MAT.HAIR,
+        roughGrid[iv][iu],
+        0.0,
+        0.0,
+        0.0,
+      );
+    }
+  }
+
+  const row = uSegs + 1;
+  for (let iv = 0; iv < vSegs; iv++) {
+    for (let iu = 0; iu < uSegs; iu++) {
+      const a = base + iv * row + iu;
+      const b = a + 1;
+      const c = a + row;
+      const d = c + 1;
+      if (flipNormal) mb.pushQuad(a, c, d, b);
+      else mb.pushQuad(a, b, d, c);
+    }
+  }
+}
+
+/**
+ * F7: Sculpted hair spline loft with longitudinal strand-ridge fluting and per-vertex
+ * root-to-tip + outer-crest colour variation (`MAT.HAIR`).
+ */
+function addColoredHairLoft(
+  mb: MeshBuilder,
+  slices: {
+    c: Vec3;
+    rx: number;
+    rz: number;
+    exp?: number;
+    yaw?: number;
+    rgb: Vec3;
+    crestRgb?: Vec3;
+    grooveAmp?: number;
+    grooveFreq?: number;
+    groovePhase?: number;
+  }[],
+  radialSegs: number,
+  defaultRough: number,
+  alignToSpine = true,
+  capBottom = true,
+  capTop = true,
+): void {
+  if (slices.length < 2 || radialSegs < 4) return;
+  const nSlices = slices.length;
+  const superPow = (val: number, e: number): number => (val < 0 ? -1 : 1) * Math.pow(Math.abs(val), e);
+
+  const frames: { right: Vec3; fwd: Vec3; axis: Vec3 }[] = [];
+  let prevRight: Vec3 = [1, 0, 0];
+  for (let k = 0; k < nSlices; k++) {
+    if (alignToSpine) {
+      const prev = slices[Math.max(0, k - 1)].c;
+      const next = slices[Math.min(nSlices - 1, k + 1)].c;
+      let axis = v3Sub(next, prev);
+      const len = v3Len(axis);
+      axis = len > 1e-5 ? v3Scale(axis, 1 / len) : [0, 1, 0];
+      const yaw = slices[k].yaw ?? 0;
+      let right: Vec3;
+      if (k === 0) {
+        const cand: Vec3 = [Math.cos(yaw), 0, -Math.sin(yaw)];
+        const d = cand[0] * axis[0] + cand[1] * axis[1] + cand[2] * axis[2];
+        right = v3Sub(cand, v3Scale(axis, d));
+        if (v3Len(right) < 1e-4) {
+          const alt: Vec3 = [0, 0, 1];
+          const d2 = alt[0] * axis[0] + alt[1] * axis[1] + alt[2] * axis[2];
+          right = v3Sub(alt, v3Scale(axis, d2));
+        }
+        right = v3Len(right) > 1e-4 ? v3Norm(right) : [1, 0, 0];
+      } else {
+        const d = prevRight[0] * axis[0] + prevRight[1] * axis[1] + prevRight[2] * axis[2];
+        right = v3Sub(prevRight, v3Scale(axis, d));
+        right = v3Len(right) > 1e-4 ? v3Norm(right) : prevRight;
+      }
+      prevRight = right;
+      const fwd = v3Norm(v3Cross(right, axis));
+      frames.push({ right, fwd, axis });
+    } else {
+      const yaw = slices[k].yaw ?? 0;
+      const cy = Math.cos(yaw);
+      const sy = Math.sin(yaw);
+      frames.push({ right: [cy, 0, -sy], fwd: [sy, 0, cy], axis: [0, 1, 0] });
+    }
+  }
+
+  const grid: Vec3[][] = [];
+  const colGrid: Vec3[][] = [];
+  for (let k = 0; k < nSlices; k++) {
+    const sl = slices[k];
+    const fr = frames[k];
+    const e = sl.exp ?? 1.0;
+    const gAmp = sl.grooveAmp ?? 0;
+    const gFreq = sl.grooveFreq ?? 7;
+    const gPhase = sl.groovePhase ?? 0;
+    const crest = sl.crestRgb ?? sl.rgb;
+    const row: Vec3[] = [];
+    const cRow: Vec3[] = [];
+    for (let i = 0; i <= radialSegs; i++) {
+      const iWrap = i % radialSegs;
+      const a = (iWrap / radialSegs) * Math.PI * 2;
+      const flute = gAmp > 0 ? 1 + gAmp * Math.sin(a * gFreq + gPhase) : 1;
+      const lx = sl.rx * flute * superPow(Math.cos(a), e);
+      const lz = sl.rz * flute * superPow(Math.sin(a), e);
+      row.push([
+        sl.c[0] + fr.right[0] * lx + fr.fwd[0] * lz,
+        sl.c[1] + fr.right[1] * lx + fr.fwd[1] * lz,
+        sl.c[2] + fr.right[2] * lx + fr.fwd[2] * lz,
+      ]);
+      const crestW = (0.45 + 0.55 * (0.5 + 0.5 * Math.sin(a * gFreq + gPhase))) * clamp(0.35 + 0.65 * Math.abs(Math.sin(a)), 0, 1);
+      cRow.push(mixRgb(sl.rgb, crest, crestW));
+    }
+    grid.push(row);
+    colGrid.push(cRow);
+  }
+
+  const base = mb.vertexCount;
+  for (let k = 0; k < nSlices; k++) {
+    const vCoord = k / (nSlices - 1);
+    const kPrev = Math.max(0, k - 1);
+    const kNext = Math.min(nSlices - 1, k + 1);
+    for (let i = 0; i <= radialSegs; i++) {
+      const iWrap = i % radialSegs;
+      const iPrev = (iWrap - 1 + radialSegs) % radialSegs;
+      const iNext = (iWrap + 1) % radialSegs;
+      const dPhi = v3Sub(grid[k][iNext], grid[k][iPrev]);
+      const dV = v3Sub(grid[kNext][iWrap], grid[kPrev][iWrap]);
+      let n = v3Cross(dV, dPhi);
+      const nl = v3Len(n);
+      if (nl > 1e-6) {
+        n = v3Scale(n, 1 / nl);
+      } else {
+        const rad = v3Sub(grid[k][iWrap], slices[k].c);
+        n = v3Len(rad) > 1e-5 ? v3Norm(rad) : [0, 1, 0];
+      }
+      const p = grid[k][i];
+      const rgb = colGrid[k][i];
+      mb.pushVertex(
+        p[0], p[1], p[2],
+        n[0], n[1], n[2],
+        i / radialSegs, vCoord,
+        rgb[0], rgb[1], rgb[2],
+        MAT.HAIR,
+        defaultRough,
+        0.0,
+        0.0,
+        0.0,
+      );
+    }
+  }
+
+  const rowStride = radialSegs + 1;
+  for (let k = 0; k < nSlices - 1; k++) {
+    for (let i = 0; i < radialSegs; i++) {
+      const a = base + k * rowStride + i;
+      const b = a + 1;
+      const c = a + rowStride;
+      const d = c + 1;
+      mb.pushQuad(a, c, d, b);
+    }
+  }
+
+  if (capBottom && slices[0].rx > 1e-4 && slices[0].rz > 1e-4) {
+    const nB = v3Scale(frames[0].axis, -1);
+    const c0 = slices[0].c;
+    const rgb0 = slices[0].rgb;
+    const cIdx = mb.pushVertex(c0[0], c0[1], c0[2], nB[0], nB[1], nB[2], 0.5, 0.5, rgb0[0], rgb0[1], rgb0[2], MAT.HAIR, defaultRough, 0, 0, 0);
+    const rStart = mb.vertexCount;
+    for (let i = 0; i <= radialSegs; i++) {
+      const p = grid[0][i];
+      const rgb = colGrid[0][i];
+      mb.pushVertex(p[0], p[1], p[2], nB[0], nB[1], nB[2], i / radialSegs, 0, rgb[0], rgb[1], rgb[2], MAT.HAIR, defaultRough, 0, 0, 0);
+    }
+    for (let i = 0; i < radialSegs; i++) mb.pushTri(cIdx, rStart + i, rStart + i + 1);
+  }
+
+  if (capTop && slices[nSlices - 1].rx > 1e-4 && slices[nSlices - 1].rz > 1e-4) {
+    const nT = frames[nSlices - 1].axis;
+    const cT = slices[nSlices - 1].c;
+    const rgbT = slices[nSlices - 1].crestRgb ?? slices[nSlices - 1].rgb;
+    const cIdx = mb.pushVertex(cT[0], cT[1], cT[2], nT[0], nT[1], nT[2], 0.5, 0.5, rgbT[0], rgbT[1], rgbT[2], MAT.HAIR, defaultRough, 0, 0, 0);
+    const rStart = mb.vertexCount;
+    for (let i = 0; i <= radialSegs; i++) {
+      const p = grid[nSlices - 1][i];
+      const rgb = colGrid[nSlices - 1][i];
+      mb.pushVertex(p[0], p[1], p[2], nT[0], nT[1], nT[2], i / radialSegs, 1, rgb[0], rgb[1], rgb[2], MAT.HAIR, defaultRough, 0, 0, 0);
+    }
+    for (let i = 0; i < radialSegs; i++) mb.pushTri(cIdx, rStart + i + 1, rStart + i);
+  }
+}
+
 function shadeHex(hex: string, f: number): string {
   const m = /^#?([0-9a-f]{6})$/i.exec(hex.trim());
   if (!m) return hex;
@@ -787,7 +1263,7 @@ function shadeHex(hex: string, f: number): string {
 }
 
 /**
- * Skull-conformal hair shell (defect D1).
+ * Skull-conformal hair shell (defect D1 + story F7 multi-tonal & barber-fade gradients).
  *
  * Emits a closed-loop cap that follows the cranium's own surface - the same base
  * ellipsoid plus the +6% occiput bulge the skin shell uses - so the hair can never
@@ -805,6 +1281,8 @@ function appendHairShell3D(
   matteSpec: MatSpec,
   lift: number,
   rim: HairRimProfile,
+  actorLod: ActorLod = 0,
+  palette?: HairColorPalette,
 ): void {
   const vTexToPhi = (v: number) => Math.acos(clamp(v * 1.56 - 0.84, -1, 1));
 
@@ -814,27 +1292,35 @@ function appendHairShell3D(
     const st = Math.sin(theta);
     const frontW = Math.max(0, ct);
     const sideW = Math.abs(st);
-    const tSide = smoothstepLocal(0.0, 0.6, sideW);
+    // Keep the entire occiput/nape behind the ears (ct < -0.28) low at backV from ear to ear,
+    // rising smoothly over the ear helix (ct around 0) to sideV and across the forehead to frontV.
+    const earForwardGate = smoothstepLocal(-0.32, 0.08, ct);
+    const tSide = smoothstepLocal(0.0, 0.65, sideW) * earForwardGate;
     const tFront = smoothstepLocal(0.55, 0.98, frontW);
     let v = rim.backV + (rim.sideV - rim.backV) * tSide;
-    v += (rim.frontV - rim.sideV) * tFront;
+    v += (rim.frontV - rim.sideV) * tFront * earForwardGate;
     if (rim.recess) {
       // M-shaped hairline: temples recede, a widow's peak keeps hair at centre-front.
       const absTheta = Math.abs(theta);
       v += 0.075 * Math.exp(-Math.pow((absTheta - 0.6) / 0.18, 2));
       v -= 0.02 * Math.exp(-Math.pow(absTheta / 0.2, 2));
     }
-    return vTexToPhi(clamp(v, 0.3, 0.97));
+    return vTexToPhi(clamp(v, 0.10, 0.97));
   };
+
+  const lodLift = actorLod === 1 ? lift + 0.006 : actorLod === 2 ? lift + 0.010 : lift;
 
   const skullPoint = (theta: number, phi: number, radial: number): Vec3 => {
     const sphi = Math.sin(phi);
     const cphi = Math.cos(phi);
     const ct = Math.cos(theta);
     const st = Math.sin(theta);
-    const backSkull = ct < 0 ? 1.0 + 0.06 * Math.pow(-ct, 1.4) : 1.0;
+    const vTex = clamp((cphi + 0.84) / 1.56, 0.0, 1.0);
+    const jawZone = clamp((0.52 - vTex) / 0.52, 0, 1);
+    const napeNarrow = ct < 0 ? 1.0 - jawZone * jawZone * 0.22 * (-ct) : 1.0;
+    const backSkull = ct < 0 ? 1.0 + 0.06 * Math.pow(-ct, 1.4) * clamp(1 - jawZone * 1.3, 0, 1) : 1.0;
     return headToWorld(
-      rx * radial * sphi * st,
+      rx * radial * sphi * st * napeNarrow,
       ry * radial * cphi,
       rz * radial * sphi * ct * backSkull,
     );
@@ -842,32 +1328,149 @@ function appendHairShell3D(
 
   // 1. Hair volume: one closed loop at the hairline, lofted over the crown to a
   //    single apex (v = 1 -> phi 0), so there is no open edge anywhere.
-  mb.addParametricPatch(
-    32,
-    12,
-    (u, v) => {
-      const theta = (u - 0.5) * Math.PI * 2;
-      const phi = rimPhi(u) * (1 - v);
-      return { pos: skullPoint(theta, phi, lift) };
-    },
-    hairSpec,
-    true,
-    false,
-  );
+  //    At actorLod=1, match the skull's 20 azimuth segments so chords never punch through.
+  const uSegs = actorLod === 2 ? 10 : actorLod === 1 ? 20 : 28;
+  const vSegs = actorLod === 2 ? 5 : actorLod === 1 ? 10 : 10;
+  if (!palette || actorLod === 2) {
+    mb.addParametricPatch(
+      uSegs,
+      vSegs,
+      (u, v) => {
+        const theta = (u - 0.5) * Math.PI * 2;
+        const phi = rimPhi(u) * (1 - v);
+        return { pos: skullPoint(theta, phi, lodLift) };
+      },
+      hairSpec,
+      true,
+      false,
+    );
+  } else {
+    const { rootRgb, baseRgb, hiRgb, skinShadowRgb, roughness, fadeMode, strandSeed } = palette;
+    addColoredHairPatch(
+      mb,
+      uSegs,
+      vSegs,
+      (u, v) => {
+        const theta = (u - 0.5) * Math.PI * 2;
+        const phi = rimPhi(u) * (1 - v);
+        const ct = Math.cos(theta);
+        const st = Math.sin(theta);
+        const strandWave =
+          0.62 * (0.5 + 0.5 * Math.sin(theta * 14 + strandSeed)) +
+          0.38 * (0.5 + 0.5 * Math.sin(theta * 26 - v * 2.2 + strandSeed * 1.7));
+        // Strictly outward-only strand ridges tapering to 0 at v=0 (hairline rim) and v=1 (crown apex),
+        // keeping F1 scalp clearance >= lift everywhere and crownTopY unchanged to 0.00 mm.
+        const ridgeAmp = fadeMode === 'buzz' ? 0.0006 : fadeMode === 'crop' ? 0.0022 : 0.0032;
+        const ridge = ridgeAmp * Math.sin(v * Math.PI) * strandWave;
 
-  // 2. 3.5 mm matte shadow-gap skirt hugging the scalp just under the rim.
-  mb.addParametricPatch(
-    32,
-    1,
-    (u, v) => {
-      const theta = (u - 0.5) * Math.PI * 2;
-      const phi = rimPhi(u) + v * 0.03;
-      return { pos: skullPoint(theta, phi, 1.004) };
-    },
-    matteSpec,
-    true,
-    false,
-  );
+        // Multi-tonal root-to-crown strand depth
+        const rootToBase = smoothstepLocal(0.0, 0.38, v);
+        const crownSheen = smoothstepLocal(0.32, 0.92, v) * (0.28 + 0.62 * strandWave);
+        let rgb = mixRgb(rootRgb, baseRgb, rootToBase);
+        rgb = mixRgb(rgb, hiRgb, crownSheen);
+
+        // Barber temple & nape skin-fade gradient (subtle right at the hairline rim on buzz_fade only)
+        if (fadeMode === 'buzz') {
+          const templeNapeW = clamp(0.30 + 0.70 * Math.max(Math.abs(st), Math.max(0, -ct)), 0, 1);
+          const fadeT = (1 - smoothstepLocal(0.0, 0.22, v)) * 0.52 * templeNapeW;
+          rgb = mixRgb(rgb, skinShadowRgb, fadeT);
+        }
+
+        return {
+          pos: skullPoint(theta, phi, lodLift + ridge),
+          rgb,
+          rough: fadeMode === 'buzz' ? clamp(roughness + 0.14 * (1 - v), 0.3, 0.72) : roughness,
+        };
+      },
+      roughness,
+      true,
+      false,
+    );
+  }
+
+  // 2. 3.5 mm matte shadow-gap skirt hugging the scalp just under the rim (lod=0 only).
+  if (actorLod === 0) {
+    mb.addParametricPatch(
+      28,
+      1,
+      (u, v) => {
+        const theta = (u - 0.5) * Math.PI * 2;
+        const phi = rimPhi(u) + v * 0.03;
+        return { pos: skullPoint(theta, phi, 1.004) };
+      },
+      matteSpec,
+      true,
+      false,
+    );
+  }
+}
+
+/**
+ * F7: Lightweight `hairSway`-reactive tapered flyaway / fringe strand ribbons.
+ * Stays strictly inside the head silhouette width and below crownTopY while breaking up
+ * the outer hair contour with sun-catching individual strands.
+ */
+function appendHairFlyawayRibbons3D(
+  mb: MeshBuilder,
+  headToWorld: (lx: number, ly: number, lz: number) => Vec3,
+  ribbons: {
+    p0: [number, number, number];
+    p1: [number, number, number];
+    p2: [number, number, number];
+    swayScale: number;
+    r0: number;
+  }[],
+  midOff: Vec3,
+  tipOff: Vec3,
+  yaw: number,
+  palette: HairColorPalette,
+): void {
+  const { rootRgb, baseRgb, hiRgb, roughness, strandSeed } = palette;
+  for (let i = 0; i < ribbons.length; i++) {
+    const rb = ribbons[i];
+    const sMid = rb.swayScale;
+    const sTip = rb.swayScale * 1.05;
+    addColoredHairLoft(
+      mb,
+      [
+        {
+          c: headToWorld(rb.p0[0], rb.p0[1], rb.p0[2]),
+          rx: rb.r0,
+          rz: rb.r0 * 0.62,
+          exp: 0.85,
+          yaw,
+          rgb: mixRgb(rootRgb, baseRgb, 0.65),
+          crestRgb: baseRgb,
+          groovePhase: strandSeed + i,
+        },
+        {
+          c: headToWorld(rb.p1[0] + midOff[0] * sMid, rb.p1[1] + midOff[1] * sMid, rb.p1[2] + midOff[2] * sMid),
+          rx: rb.r0 * 0.78,
+          rz: rb.r0 * 0.48,
+          exp: 0.85,
+          yaw,
+          rgb: mixRgb(baseRgb, hiRgb, 0.52),
+          crestRgb: hiRgb,
+          groovePhase: strandSeed + i,
+        },
+        {
+          c: headToWorld(rb.p2[0] + tipOff[0] * sTip, rb.p2[1] + tipOff[1] * sTip, rb.p2[2] + tipOff[2] * sTip),
+          rx: rb.r0 * 0.24,
+          rz: rb.r0 * 0.18,
+          exp: 0.9,
+          yaw,
+          rgb: mixRgb(baseRgb, hiRgb, 0.88),
+          crestRgb: hiRgb,
+          groovePhase: strandSeed + i,
+        },
+      ],
+      5,
+      roughness,
+      true,
+      false,
+      false,
+    );
+  }
 }
 
 function appendVolumetricHair3D(
@@ -883,33 +1486,97 @@ function appendVolumetricHair3D(
   hairSpec: MatSpec,
   hairHiSpec: MatSpec,
   hairSway: [number, number] = [0, 0],
+  actorLod: ActorLod = 0,
+  hairChain?: [[number, number], [number, number], [number, number]],
+  hairChainOffsets?: [Vec3, Vec3],
 ): void {
   const style = dna.hairSilhouette;
-  const swX = hairSway[0] * sH;
-  const swZ = hairSway[1] * sH;
+  const styleStr = style as string;
+  // Clamp secondary sway displacement to keep extreme gusts anatomically clean
+  const swX = clamp(hairSway[0], -0.065, 0.065) * sH;
+  const swZ = clamp(hairSway[1], -0.065, 0.065) * sH;
+  // US-019 (G4): 3-node Verlet offsets [node1, node2] drive mid & tip slices + flyaway ribbons
+  const n1Off: Vec3 | null = hairChainOffsets
+    ? [
+        clamp(hairChainOffsets[0][0], -0.04, 0.04) * sH,
+        clamp(hairChainOffsets[0][1], -0.04, 0.04) * sH,
+        clamp(hairChainOffsets[0][2], -0.04, 0.04) * sH,
+      ]
+    : hairChain
+      ? [clamp(hairChain[1][0], -0.04, 0.04) * sH, 0, clamp(hairChain[1][1], -0.04, 0.04) * sH]
+      : null;
+  const n2Off: Vec3 | null = hairChainOffsets
+    ? [
+        clamp(hairChainOffsets[1][0], -0.04, 0.04) * sH,
+        clamp(hairChainOffsets[1][1], -0.04, 0.04) * sH,
+        clamp(hairChainOffsets[1][2], -0.04, 0.04) * sH,
+      ]
+    : hairChain
+      ? [clamp(hairChain[2][0], -0.04, 0.04) * sH, 0, clamp(hairChain[2][1], -0.04, 0.04) * sH]
+      : null;
+
+  const c1x = n1Off ? n1Off[0] * 0.55 : swX * 0.30;
+  const c1y = n1Off ? n1Off[1] * 0.55 : 0;
+  const c1z = n1Off ? n1Off[2] * 0.55 : swZ * 0.30;
+  const c2x = n1Off && n2Off ? n1Off[0] * 0.45 + n2Off[0] * 0.55 : swX * 0.72;
+  const c2y = n1Off && n2Off ? n1Off[1] * 0.45 + n2Off[1] * 0.55 : 0;
+  const c2z = n1Off && n2Off ? n1Off[2] * 0.45 + n2Off[2] * 0.55 : swZ * 0.72;
+  const c3x = n2Off ? n2Off[0] : swX * 1.05;
+  const c3y = n2Off ? n2Off[1] : 0;
+  const c3z = n2Off ? n2Off[2] : swZ * 1.05;
+  const ribbonMid: Vec3 = n1Off ?? [swX * 0.52, 0, swZ * 0.52];
+  const ribbonTip: Vec3 = n2Off ?? [swX * 1.12, 0, swZ * 1.12];
+
+  const baseRgb = specToRgb(hairSpec);
+  const hiRgb = specToRgb(hairHiSpec);
+  const rootRgb: Vec3 = [baseRgb[0] * 0.68, baseRgb[1] * 0.66, baseRgb[2] * 0.66];
+  const skinRgb = hexToRgb(dna.skinHex);
+  const skinShadowRgb = mixRgb([skinRgb[0] * 0.82, skinRgb[1] * 0.78, skinRgb[2] * 0.76], rootRgb, 0.36);
+  const isShortFade = style === 'buzz_fade';
+  const isCropFade = style === 'receding_crop' || style === 'textured_crop' || styleStr === 'short_crop';
+  const palette: HairColorPalette = {
+    rootRgb,
+    baseRgb,
+    hiRgb,
+    skinShadowRgb,
+    roughness: hairSpec.roughness ?? 0.56,
+    fadeMode: isShortFade ? 'buzz' : isCropFade ? 'crop' : 'standard',
+    strandSeed: (dna.ch || 1) * 0.73,
+  };
+
   const matteSpec: MatSpec = {
-    color: shadeHex(dna.hairHex, 0.42),
+    color: isShortFade
+      ? mixHex(dna.skinHex, shadeHex(dna.hairHex, 0.55), 0.45)
+      : shadeHex(dna.hairHex, 0.42),
     mat: MAT.MATTE,
     roughness: 0.88,
   };
 
   if (style === 'receding_crop') {
-    // Real M-shaped temple recession that still wraps the occiput and nape - the
-    // old single temple blob + early return left the back of the skull bare (D1).
-    appendHairShell3D(mb, headToWorld, rx, ry, rz, hairSpec, matteSpec, 1.068, {
-      frontV: 0.9,
-      sideV: 0.6,
-      backV: 0.4,
-      recess: true,
-    });
+    // Real M-shaped temple recession with barber temple/nape fade wrapping occiput and nape (D1 + F7).
+    appendHairShell3D(
+      mb,
+      headToWorld,
+      rx,
+      ry,
+      rz,
+      hairSpec,
+      matteSpec,
+      1.068,
+      {
+        frontV: 0.9,
+        sideV: 0.58,
+        backV: 0.14,
+        recess: true,
+      },
+      actorLod,
+      palette,
+    );
     return;
   }
 
   // Base cranial hair shell, conformal to the skull: buzz clears at 1.062 of the
-  // skull radius, every other silhouette at 1.068 (defect D1 - the old 1.022/1.055
-  // ellipsoid sank inside the +6% occiput and left an open edge ring at the temples).
-  // Measured on emitted vertices: both stay above the 1.045 / 1.065 story floors and
-  // keep >= 2 mm of hair over skin all round the ear line at 32-azimuth resolution.
+  // skull radius, every other silhouette at 1.068, wrapping down the nape to v=0.14 (defect D1).
   appendHairShell3D(
     mb,
     headToWorld,
@@ -919,12 +1586,14 @@ function appendVolumetricHair3D(
     hairSpec,
     matteSpec,
     style === 'buzz_fade' ? 1.062 : 1.068,
-    { frontV: CANONICAL_FACE_UV.hairlineV, sideV: 0.585, backV: 0.4 },
+    { frontV: CANONICAL_FACE_UV.hairlineV, sideV: 0.565, backV: 0.14 },
+    actorLod,
+    palette,
   );
 
   if (style === 'buzz_fade') return;
 
-  if (style === 'textured_crop' || style === 'side_part' || style === 'pompadour') {
+  if (style === 'textured_crop' || style === 'side_part' || style === 'pompadour' || styleStr === 'short_crop') {
     const pomp = style === 'pompadour' ? 1.24 : style === 'side_part' ? 1.08 : 0.98;
     const partDir = style === 'side_part' ? 1 : -1;
     // Smooth tapered crown crest hugging the forehead hairline
@@ -936,86 +1605,255 @@ function appendVolumetricHair3D(
       rx * 0.90,
       0.024 * pomp * sH,
       rz * 0.72,
-      14,
-      8,
+      actorLod === 1 ? 8 : 9,
+      actorLod === 1 ? 5 : 6,
       hairHiSpec,
       [0.22 + pitch, yaw, -partDir * 0.10],
     );
+    if (actorLod === 0) {
+      appendHairFlyawayRibbons3D(
+        mb,
+        headToWorld,
+        [
+          {
+            p0: [-partDir * rx * 0.28, ry * 0.92, rz * 0.52],
+            p1: [partDir * rx * 0.08, ry * 0.95, rz * 0.72],
+            p2: [partDir * rx * 0.36, ry * 0.80, rz * 0.80],
+            swayScale: 0.45,
+            r0: 0.009 * sH,
+          },
+          {
+            p0: [-rx * 0.36, ry * 0.62, -rz * 0.86],
+            p1: [-rx * 0.32, ry * 0.28, -rz * 1.02],
+            p2: [-rx * 0.24, -ry * 0.02, -rz * 0.98],
+            swayScale: 0.55,
+            r0: 0.0085 * sH,
+          },
+          {
+            p0: [rx * 0.36, ry * 0.62, -rz * 0.86],
+            p1: [rx * 0.32, ry * 0.28, -rz * 1.02],
+            p2: [rx * 0.24, -ry * 0.02, -rz * 0.98],
+            swayScale: 0.55,
+            r0: 0.0085 * sH,
+          },
+        ],
+        ribbonMid,
+        ribbonTip,
+        yaw,
+        palette,
+      );
+    }
     return;
   }
 
   if (style === 'high_bun' || style === 'ponytail') {
     const swept = headToWorld(0, ry * 0.88, 0.0);
-    mb.addEllipsoid(swept[0], swept[1], swept[2], rx * 0.94, 0.024 * sH, rz * 0.80, 12, 8, hairSpec, [0.16 + pitch, yaw, 0]);
+    mb.addEllipsoid(swept[0], swept[1], swept[2], rx * 0.94, 0.024 * sH, rz * 0.80, actorLod === 1 ? 8 : 9, actorLod === 1 ? 5 : 6, hairSpec, [0.16 + pitch, yaw, 0]);
     if (style === 'high_bun') {
       const bun = headToWorld(0, ry * 1.08, -rz * 0.45);
-      mb.addEllipsoid(bun[0], bun[1], bun[2], 0.044 * sH, 0.040 * sH, 0.044 * sH, 12, 10, hairHiSpec, [pitch, yaw, 0]);
+      mb.addEllipsoid(bun[0], bun[1], bun[2], 0.044 * sH, 0.040 * sH, 0.044 * sH, actorLod === 1 ? 8 : 9, actorLod === 1 ? 6 : 6, hairHiSpec, [pitch, yaw, 0]);
     } else {
-      // Swooping multi-slice ponytail loft behind occiput with secondary inertia/wind sway!
-      mb.addSuperellipsoidLoft(
+      // Swooping multi-slice ponytail loft behind occiput with root-to-tip highlight gradient & strand ridges!
+      addColoredHairLoft(
+        mb,
         [
-          { c: headToWorld(0, ry * 0.42, -rz * 0.94), rx: 0.025 * sH, rz: 0.024 * sH, yaw },
-          { c: headToWorld(swX * 0.35, ry * 0.15, -rz * 1.18 + swZ * 0.35), rx: 0.032 * sH, rz: 0.028 * sH, yaw },
-          { c: headToWorld(swX * 0.78, -ry * 0.48, -rz * 1.14 + swZ * 0.78), rx: 0.028 * sH, rz: 0.022 * sH, yaw },
-          { c: headToWorld(swX * 1.15, -ry * 0.96, -rz * 1.02 + swZ * 1.15), rx: 0.012 * sH, rz: 0.010 * sH, yaw },
+          { c: headToWorld(0, ry * 0.42, -rz * 0.94), rx: 0.025 * sH, rz: 0.024 * sH, yaw, rgb: rootRgb, crestRgb: baseRgb, grooveAmp: 0.06, grooveFreq: 7, groovePhase: palette.strandSeed },
+          { c: headToWorld(c1x, ry * 0.15 + c1y, -rz * 1.18 + c1z), rx: 0.032 * sH, rz: 0.028 * sH, yaw, rgb: baseRgb, crestRgb: hiRgb, grooveAmp: 0.09, grooveFreq: 7, groovePhase: palette.strandSeed },
+          { c: headToWorld(c2x, -ry * 0.48 + c2y, -rz * 1.14 + c2z), rx: 0.027 * sH, rz: 0.021 * sH, yaw, rgb: mixRgb(baseRgb, hiRgb, 0.42), crestRgb: hiRgb, grooveAmp: 0.09, grooveFreq: 7, groovePhase: palette.strandSeed },
+          { c: headToWorld(c3x, -ry * 0.96 + c3y, -rz * 1.02 + c3z), rx: 0.009 * sH, rz: 0.008 * sH, yaw, rgb: mixRgb(baseRgb, hiRgb, 0.80), crestRgb: hiRgb, grooveAmp: 0.05, grooveFreq: 7, groovePhase: palette.strandSeed },
         ],
-        10,
-        hairSpec,
+        actorLod === 1 ? 6 : 10,
+        palette.roughness,
         true,
         true,
         true,
+      );
+    }
+    if (actorLod === 0) {
+      appendHairFlyawayRibbons3D(
+        mb,
+        headToWorld,
+        [
+          {
+            p0: [-rx * 0.82, ry * 0.46, rz * 0.24],
+            p1: [-rx * 0.96, ry * 0.10, rz * 0.16],
+            p2: [-rx * 0.92, -ry * 0.30, rz * 0.08],
+            swayScale: 0.85,
+            r0: 0.0075 * sH,
+          },
+          {
+            p0: [rx * 0.82, ry * 0.46, rz * 0.24],
+            p1: [rx * 0.96, ry * 0.10, rz * 0.16],
+            p2: [rx * 0.92, -ry * 0.30, rz * 0.08],
+            swayScale: 0.85,
+            r0: 0.0075 * sH,
+          },
+          {
+            p0: [-rx * 0.26, ry * 0.36, -rz * 0.96],
+            p1: [-rx * 0.30, -ry * 0.08, -rz * 1.10],
+            p2: [-rx * 0.22, -ry * 0.52, -rz * 1.04],
+            swayScale: 1.15,
+            r0: 0.0072 * sH,
+          },
+          {
+            p0: [rx * 0.26, ry * 0.36, -rz * 0.96],
+            p1: [rx * 0.30, -ry * 0.08, -rz * 1.10],
+            p2: [rx * 0.22, -ry * 0.52, -rz * 1.04],
+            swayScale: 1.22,
+            r0: 0.0072 * sH,
+          },
+        ],
+        ribbonMid,
+        ribbonTip,
+        yaw,
+        palette,
       );
     }
     return;
   }
 
   if (style === 'curly_coils') {
-    const crown = headToWorld(0, ry * 0.48, -rz * 0.08);
-    mb.addFoliageLobe(crown[0], crown[1], crown[2], rx * 1.24, ry * 1.02, rz * 1.18, dna.ch * 1.7, {
-      color: dna.hairHex,
-      mat: MAT.HAIR,
-      roughness: 0.46,
-    }, 0.0);
+    const crown = headToWorld(c1x * 0.35, ry * 0.48 + c1y * 0.3, -rz * 0.08 + c1z * 0.35);
+    const coilColor = mixHex(
+      typeof hairSpec.color === 'string' ? hairSpec.color : dna.hairHex,
+      typeof hairHiSpec.color === 'string' ? hairHiSpec.color : dna.hairHighlightHex,
+      0.24,
+    );
+    if (actorLod === 1) {
+      mb.addEllipsoid(crown[0], crown[1], crown[2], rx * 1.24, ry * 1.02, rz * 1.18, 10, 7, {
+        color: coilColor,
+        mat: MAT.HAIR,
+        roughness: 0.52,
+      }, [pitch, yaw, 0]);
+    } else {
+      mb.addFoliageLobe(crown[0], crown[1], crown[2], rx * 1.24, ry * 1.02, rz * 1.18, dna.ch * 1.7, {
+        color: coilColor,
+        mat: MAT.HAIR,
+        roughness: 0.52,
+      }, 0.0);
+      appendHairFlyawayRibbons3D(
+        mb,
+        headToWorld,
+        [
+          {
+            p0: [-rx * 0.92, ry * 0.42, -rz * 0.22],
+            p1: [-rx * 1.08, ry * 0.04, -rz * 0.32],
+            p2: [-rx * 1.02, -ry * 0.38, -rz * 0.28],
+            swayScale: 0.95,
+            r0: 0.0095 * sH,
+          },
+          {
+            p0: [rx * 0.92, ry * 0.42, -rz * 0.22],
+            p1: [rx * 1.08, ry * 0.04, -rz * 0.32],
+            p2: [rx * 1.02, -ry * 0.38, -rz * 0.28],
+            swayScale: 0.95,
+            r0: 0.0095 * sH,
+          },
+          {
+            p0: [-rx * 0.42, ry * 0.32, -rz * 0.98],
+            p1: [-rx * 0.48, -ry * 0.14, -rz * 1.14],
+            p2: [-rx * 0.40, -ry * 0.56, -rz * 1.06],
+            swayScale: 1.15,
+            r0: 0.010 * sH,
+          },
+          {
+            p0: [rx * 0.42, ry * 0.32, -rz * 0.98],
+            p1: [rx * 0.48, -ry * 0.14, -rz * 1.14],
+            p2: [rx * 0.40, -ry * 0.56, -rz * 1.06],
+            swayScale: 1.18,
+            r0: 0.010 * sH,
+          },
+        ],
+        ribbonMid,
+        ribbonTip,
+        yaw,
+        palette,
+      );
+    }
     return;
   }
 
-  // Wavy lob, long straight, or long wavy: sleek skull-hugging parted hairline + back/shoulder drape!
-  const isLong = style === 'long_straight' || style === 'long_wavy';
-  const isWavy = style === 'wavy_lob' || style === 'long_wavy';
+  // Wavy lob, long straight, long wavy (or locs_braids): skull-hugging parted hairline + multi-tonal back/shoulder drape!
+  const isLong = style === 'long_straight' || style === 'long_wavy' || styleStr === 'locs_braids';
+  const isWavy = style === 'wavy_lob' || style === 'long_wavy' || styleStr === 'locs_braids';
   const dropY = isLong ? -ry * 1.48 : -ry * 0.86;
+  const grooveAmp = styleStr === 'locs_braids' ? 0.14 : isWavy ? 0.09 : 0.06;
 
-  // Flush temporal framing shells hugging above/behind the ears (never floating tubes in front of forehead!)
+  // Flush temporal framing shells hugging above/behind the ears with root-to-tip highlight taper
   for (const side of [-1, 1] as const) {
     const waveOut = isWavy ? 0.008 * sH : 0.002 * sH;
-    mb.addSuperellipsoidLoft(
+    addColoredHairLoft(
+      mb,
       [
-        { c: headToWorld(side * rx * 0.88, ry * 0.56, -rz * 0.12), rx: 0.020 * sH, rz: 0.044 * sH, exp: 0.82, yaw },
-        { c: headToWorld(side * (rx * 0.98 + waveOut), 0.0, -rz * 0.22), rx: 0.022 * sH, rz: 0.046 * sH, exp: 0.82, yaw },
-        { c: headToWorld(side * (rx * 0.96 - waveOut * 0.5), dropY * 0.55, -rz * 0.28), rx: 0.020 * sH, rz: 0.042 * sH, exp: 0.82, yaw },
-        { c: headToWorld(side * (rx * 0.94 + waveOut), dropY, -rz * 0.22), rx: 0.011 * sH, rz: 0.022 * sH, exp: 0.82, yaw },
+        { c: headToWorld(side * rx * 0.88, ry * 0.56, -rz * 0.12), rx: 0.020 * sH, rz: 0.044 * sH, exp: 0.82, yaw, rgb: rootRgb, crestRgb: baseRgb, grooveAmp, grooveFreq: 6, groovePhase: side },
+        { c: headToWorld(side * (rx * 0.98 + waveOut) + c1x * 0.75, 0.0 + c1y * 0.6, -rz * 0.22 + c1z * 0.75), rx: 0.022 * sH, rz: 0.046 * sH, exp: 0.82, yaw, rgb: baseRgb, crestRgb: mixRgb(baseRgb, hiRgb, 0.65), grooveAmp, grooveFreq: 6, groovePhase: side },
+        { c: headToWorld(side * (rx * 0.96 - waveOut * 0.5) + c2x * 0.8, dropY * 0.55 + c2y * 0.75, -rz * 0.28 + c2z * 0.8), rx: 0.019 * sH, rz: 0.040 * sH, exp: 0.82, yaw, rgb: mixRgb(baseRgb, hiRgb, 0.40), crestRgb: hiRgb, grooveAmp, grooveFreq: 6, groovePhase: side },
+        { c: headToWorld(side * (rx * 0.92 + waveOut * 0.6) + c3x * 0.85, dropY + c3y * 0.85, -rz * 0.22 + c3z * 0.85), rx: 0.008 * sH, rz: 0.015 * sH, exp: 0.85, yaw, rgb: mixRgb(baseRgb, hiRgb, 0.78), crestRgb: hiRgb, grooveAmp: grooveAmp * 0.5, grooveFreq: 6, groovePhase: side },
       ],
-      10,
-      hairSpec,
+      actorLod === 1 ? 6 : 8,
+      palette.roughness,
       true,
       true,
       true,
     );
   }
 
-  // Full cascading back hair curtain hugging behind ears/neck with secondary sway
-  mb.addSuperellipsoidLoft(
+  // Full cascading back hair curtain hugging behind ears/neck with multi-tonal strand ridges & tip taper
+  addColoredHairLoft(
+    mb,
     [
-      { c: headToWorld(0, ry * 0.56, -rz * 0.72), rx: rx * 0.90, rz: 0.032 * sH, exp: 0.78, yaw },
-      { c: headToWorld(swX * 0.30, -ry * 0.06, -rz * 0.92 + swZ * 0.30), rx: rx * 0.96, rz: 0.036 * sH, exp: 0.78, yaw },
-      { c: headToWorld(swX * 0.72, dropY * 0.60, -rz * 0.88 + swZ * 0.72), rx: rx * 0.94, rz: 0.034 * sH, exp: 0.78, yaw },
-      { c: headToWorld(swX * 1.05, dropY * 1.02, -rz * 0.80 + swZ * 1.05), rx: rx * 0.78, rz: 0.016 * sH, exp: 0.78, yaw },
+      { c: headToWorld(0, ry * 0.70, -rz * 0.58), rx: rx * 0.84, rz: 0.028 * sH, exp: 0.82, yaw, rgb: mixRgb(baseRgb, hiRgb, 0.22), crestRgb: mixRgb(baseRgb, hiRgb, 0.52), grooveAmp: grooveAmp * 0.6, grooveFreq: 9, groovePhase: palette.strandSeed },
+      { c: headToWorld(c1x, -ry * 0.06 + c1y, -rz * 0.92 + c1z), rx: rx * 0.96, rz: 0.036 * sH, exp: 0.78, yaw, rgb: baseRgb, crestRgb: mixRgb(baseRgb, hiRgb, 0.68), grooveAmp, grooveFreq: 9, groovePhase: palette.strandSeed },
+      { c: headToWorld(c2x, dropY * 0.60 + c2y, -rz * 0.88 + c2z), rx: rx * 0.92, rz: 0.032 * sH, exp: 0.78, yaw, rgb: mixRgb(baseRgb, hiRgb, 0.42), crestRgb: hiRgb, grooveAmp: grooveAmp * 1.1, grooveFreq: 9, groovePhase: palette.strandSeed },
+      { c: headToWorld(c3x, dropY * 1.02 + c3y, -rz * 0.80 + c3z), rx: rx * 0.72, rz: 0.011 * sH, exp: 0.82, yaw, rgb: mixRgb(baseRgb, hiRgb, 0.82), crestRgb: hiRgb, grooveAmp: grooveAmp * 0.7, grooveFreq: 9, groovePhase: palette.strandSeed },
     ],
-    14,
-    hairSpec,
+    actorLod === 1 ? 8 : 10,
+    palette.roughness,
     true,
     true,
     true,
   );
+
+  if (actorLod === 0) {
+    appendHairFlyawayRibbons3D(
+      mb,
+      headToWorld,
+      [
+        {
+          p0: [-rx * 0.66, ry * 0.44, -rz * 0.76],
+          p1: [-rx * 0.76, dropY * 0.45, -rz * 0.98],
+          p2: [-rx * 0.68, dropY * 0.98, -rz * 0.90],
+          swayScale: 1.12,
+          r0: 0.0095 * sH,
+        },
+        {
+          p0: [-rx * 0.24, ry * 0.48, -rz * 0.84],
+          p1: [-rx * 0.28, dropY * 0.50, -rz * 1.02],
+          p2: [-rx * 0.22, dropY * 1.04, -rz * 0.92],
+          swayScale: 1.26,
+          r0: 0.0090 * sH,
+        },
+        {
+          p0: [rx * 0.24, ry * 0.48, -rz * 0.84],
+          p1: [rx * 0.28, dropY * 0.50, -rz * 1.02],
+          p2: [rx * 0.22, dropY * 1.04, -rz * 0.92],
+          swayScale: 1.32,
+          r0: 0.0090 * sH,
+        },
+        {
+          p0: [rx * 0.66, ry * 0.44, -rz * 0.76],
+          p1: [rx * 0.76, dropY * 0.45, -rz * 0.98],
+          p2: [rx * 0.68, dropY * 0.98, -rz * 0.90],
+          swayScale: 1.16,
+          r0: 0.0095 * sH,
+        },
+      ],
+      ribbonMid,
+      ribbonTip,
+      yaw,
+      palette,
+    );
+  }
 }
 
 /**
@@ -1055,41 +1893,305 @@ export function appendSculptedHand3D(
   // Metacarpal palm: wrist → arched knuckle row, slab thickness along the palm normal.
   mb.addSuperellipsoidLoft(
     [
-      { c: wrist, rx: 0.025 * hScale, rz: 0.017 * hScale, exp: 0.85, yaw },
-      { c: v3Add(wrist, v3Scale(f, 0.028 * hScale)), rx: 0.033 * hScale, rz: 0.016 * hScale, exp: 0.75, yaw },
-      { c: v3Add(wrist, v3Scale(f, 0.048 * hScale)), rx: 0.035 * hScale, rz: 0.015 * hScale, exp: 0.75, yaw },
-      { c: toWorld([0.002 * hScale, 0, 0.062 * hScale]), rx: 0.034 * hScale, rz: 0.013 * hScale, exp: 0.75, yaw },
-      { c: toWorld([0.002 * hScale, 0, 0.07 * hScale]), rx: 0.03 * hScale, rz: 0.011 * hScale, exp: 0.75, yaw },
+      { c: wrist, rx: 0.027 * hScale, rz: 0.017 * hScale, exp: 0.85, yaw },
+      { c: v3Add(wrist, v3Scale(f, 0.038 * hScale)), rx: 0.036 * hScale, rz: 0.016 * hScale, exp: 0.75, yaw },
+      { c: v3Add(wrist, v3Scale(f, 0.066 * hScale)), rx: 0.039 * hScale, rz: 0.015 * hScale, exp: 0.75, yaw },
+      { c: toWorld([0.002 * hScale, 0, PALM_KNUCKLE_Z * hScale]), rx: 0.038 * hScale, rz: 0.013 * hScale, exp: 0.75, yaw },
+      { c: toWorld([0.002 * hScale, 0, (PALM_KNUCKLE_Z + 0.009) * hScale]), rx: 0.033 * hScale, rz: 0.011 * hScale, exp: 0.75, yaw },
     ],
-    8,
+    6,
     skinSpec,
     true,
     false,
     false,
   );
 
-  // 4 fingers × 2 phalanges + opposable thumb, tapered with distal pads.
+  // 4 fingers × 2 phalanges + opposable thumb, tapered with distal pads (yaw-exact lofts).
   for (const chain of [...layout.fingers, layout.thumb]) {
-    for (let si = 0; si < chain.points.length - 1; si++) {
-      const p0 = toWorld(chain.points[si]);
-      const p1 = toWorld(chain.points[si + 1]);
-      mb.addLimb(p0, p1, chain.radii[si], chain.radii[si + 1], 7, skinSpec, false);
-    }
+    mb.addSuperellipsoidLoft(
+      chain.points.map((pt, si) => ({
+        c: toWorld(pt),
+        rx: chain.radii[si],
+        rz: chain.radii[si],
+        yaw,
+      })),
+      5,
+      skinSpec,
+      true,
+      false,
+      false,
+    );
   }
 
-  // Nail plates on every distal phalanx.
+  // Nail plates on every distal phalanx (rotate normal purely by basis without adding wrist translation!).
   const nailSpec: MatSpec = { ...skinSpec, roughness: 0.3 };
+  const dirToWorld = (d: Vec3): Vec3 =>
+    v3Norm(v3Add(v3Scale(f, d[2]), v3Add(v3Scale(r, d[0]), v3Scale(u, d[1]))));
   for (const nail of layout.nailPlates) {
-    const n = toWorld(nail.normal);
+    const n = dirToWorld(nail.normal);
     const c = toWorld(nail.c);
     const rot = eulerForNormal(n);
-    mb.addBox(c[0], c[1], c[2], 0.0062 * hScale, 0.0062 * hScale, 0.0016 * hScale, nailSpec, rot);
+    mb.addQuad(c[0], c[1], c[2], 0.0062 * hScale, 0.0062 * hScale, nailSpec, rot);
   }
 
   return {
     curlCenter: layout.curlCenter ? toWorld(layout.curlCenter) : null,
     pinchPoint: layout.pinchPoint ? toWorld(layout.pinchPoint) : null,
   };
+}
+
+export type SculptedFootwearOptions = {
+  ankleW: Vec3;
+  yaw: number;
+  hScale: number;
+  footPitch: number;
+  shoeGroundVy?: number;
+  style: 'sneaker' | 'loafer' | 'boot';
+  actorLod: ActorLod;
+  upperHex: string;
+  upperRoughness: number;
+  soleHex: string;
+  heelTabHex: string;
+  toeCapHex: string;
+  tongueHex: string;
+  isPajamas?: boolean;
+};
+
+/**
+ * Emits sculpted multi-tone GTA-grade footwear (sneakers, loafers, or boots):
+ *  - Crisp off-white (`#dcd7cc`) or gum-rubber (`#9e7348`) outsole welt (`height ~ 0.020 m`, `MAT.MATTE`)
+ *    strictly planted at `y = baseY .. baseY + 0.020 m` (G1 + F4 plantar contact preserved to 0.0 mm)
+ *  - Padded rear heel counter collar (`MAT.MATTE`)
+ *  - Contoured leather (`roughness: 0.66`) or suede/canvas (`roughness: 0.76`) upper (`MAT.CHARACTER`)
+ *  - Distinct two-tone toe-box cap & sculpted instep tongue ridge (`LOD0`)
+ * Every loft slice & detail rotates by `yaw` for 100% `meshCache` world-transform fidelity.
+ */
+export function appendSculptedFootwear3D(mb: MeshBuilder, opts: SculptedFootwearOptions): void {
+  const { ankleW, yaw, hScale, footPitch, style, actorLod, isPajamas } = opts;
+  const isBoot = style === 'boot';
+  const isLoafer = style === 'loafer';
+  const cy = Math.cos(yaw);
+  const sy = Math.sin(yaw);
+  const fwd: Vec3 = [sy, 0, cy];
+
+  const safeUpperRough = Math.max(0.64, opts.upperRoughness);
+  const upperMat: MatSpec = isPajamas
+    ? { color: opts.upperHex, mat: MAT.FABRIC, roughness: 0.82 }
+    : { color: opts.upperHex, mat: MAT.MATTE, roughness: safeUpperRough };
+  const soleMat: MatSpec = { color: opts.soleHex, mat: MAT.MATTE, roughness: 0.78 };
+  const heelTabMat: MatSpec = { color: opts.heelTabHex, mat: MAT.FABRIC, roughness: 0.76 };
+
+  const groundVy = opts.shoeGroundVy ?? -0.070 * hScale;
+  // Outsole spans [groundVy, groundVy + 0.020*hScale] (half-thickness = 0.010*hScale -> ~20 mm welt).
+  const soleHalf = (isBoot ? 0.0105 : 0.0098) * hScale;
+  const heelLift = isLoafer ? 0.003 * hScale : 0;
+
+  if (actorLod === 2) {
+    const silThick = 0.015 * hScale;
+    mb.addSuperellipsoidLoft(
+      [
+        {
+          c: [ankleW[0] - fwd[0] * 0.045, ankleW[1] + groundVy + silThick, ankleW[2] - fwd[2] * 0.045] as Vec3,
+          rx: 0.036,
+          rz: silThick,
+          exp: 0.9,
+          yaw,
+        },
+        {
+          c: [ankleW[0] + fwd[0] * 0.105, ankleW[1] + groundVy + silThick * 0.85, ankleW[2] + fwd[2] * 0.105] as Vec3,
+          rx: 0.032,
+          rz: silThick * 0.85,
+          exp: 0.9,
+          yaw,
+        },
+      ],
+      6,
+      soleMat,
+      true,
+      false,
+      true,
+    );
+    return;
+  }
+
+  // Pitch pivots strictly at the ground contact extremes so sole vertices never dip below groundVy:
+  // push-off (footPitch > 0) pivots around the toe (f = 0.112); heel-strike (footPitch < 0) around the heel (f = -0.050).
+  const pivotF = footPitch > 0 ? 0.112 : -0.050;
+  const theta = -footPitch;
+  const cT = Math.cos(theta);
+  const sT = Math.sin(theta);
+  const pivot = (f: number, vy: number): [number, number] => {
+    const dx = f - pivotF;
+    const dy = vy - groundVy;
+    return [pivotF + dx * cT - dy * sT, groundVy + dx * sT + dy * cT];
+  };
+
+  const soleSegs = actorLod === 1 ? 8 : 12;
+  const upperSegs = actorLod === 1 ? 8 : 10;
+
+  const soleStations: { f: number; rx: number }[] = [
+    { f: -0.048, rx: 0.039 * hScale },
+    { f: 0.012, rx: 0.044 * hScale },
+    { f: 0.112, rx: 0.034 * hScale },
+  ];
+
+  // 1. Crisp 20 mm outsole welt (`MAT.MATTE`) sitting flush on `groundVy`
+  mb.addSuperellipsoidLoft(
+    soleStations.map((s) => {
+      const [pf, pvy] = pivot(s.f, groundVy + soleHalf);
+      return {
+        c: [ankleW[0] + fwd[0] * pf, ankleW[1] + pvy, ankleW[2] + fwd[2] * pf] as Vec3,
+        rx: s.rx,
+        rz: soleHalf,
+        exp: 0.92,
+        yaw,
+      };
+    }),
+    soleSegs,
+    soleMat,
+    true,
+    false,
+    false,
+  );
+
+  // 2. Padded rear heel collar / counter cup (`MAT.FABRIC` two-tone collar wrap)
+  const heelCollarStations: { f: number; vy: number; rx: number; rz: number }[] = [
+    {
+      f: -0.049,
+      vy: (isBoot ? -0.004 : -0.010) * hScale + heelLift,
+      rx: 0.0405 * hScale,
+      rz: (isBoot ? 0.020 : 0.016) * hScale,
+    },
+    {
+      f: -0.025,
+      vy: (isBoot ? -0.008 : -0.015) * hScale + heelLift,
+      rx: 0.0415 * hScale,
+      rz: (isBoot ? 0.018 : 0.014) * hScale,
+    },
+  ];
+  mb.addSuperellipsoidLoft(
+    heelCollarStations.map((s) => {
+      const [pf, pvy] = pivot(s.f, s.vy);
+      return {
+        c: [ankleW[0] + fwd[0] * pf, ankleW[1] + pvy, ankleW[2] + fwd[2] * pf] as Vec3,
+        rx: s.rx,
+        rz: s.rz,
+        exp: 0.86,
+        yaw,
+      };
+    }),
+    actorLod === 1 ? 6 : 8,
+    heelTabMat,
+    true,
+    false,
+    false,
+  );
+
+  // 3. Contoured leather / suede / canvas upper sitting cleanly above the outsole welt
+  const upperStations: { f: number; vy: number; rx: number; rz: number; exp: number }[] = [
+    {
+      f: -0.048,
+      vy: (isBoot ? -0.006 : -0.010) * hScale + heelLift,
+      rx: 0.040 * hScale,
+      rz: (isBoot ? 0.046 : 0.040) * hScale,
+      exp: 0.85,
+    },
+    {
+      f: -0.010,
+      vy: -0.020 * hScale + heelLift * 0.6,
+      rx: 0.044 * hScale,
+      rz: 0.034 * hScale,
+      exp: 0.85,
+    },
+    {
+      f: 0.048,
+      vy: -0.032 * hScale + heelLift * 0.3,
+      rx: 0.042 * hScale,
+      rz: 0.024 * hScale,
+      exp: 0.84,
+    },
+    {
+      f: 0.110,
+      vy: -0.043 * hScale,
+      rx: (isBoot ? 0.038 : 0.034) * hScale,
+      rz: 0.016 * hScale,
+      exp: 0.80,
+    },
+  ];
+  mb.addSuperellipsoidLoft(
+    upperStations.map((s) => {
+      const [pf, pvy] = pivot(s.f, s.vy);
+      return {
+        c: [ankleW[0] + fwd[0] * pf, ankleW[1] + pvy, ankleW[2] + fwd[2] * pf] as Vec3,
+        rx: s.rx,
+        rz: s.rz,
+        exp: s.exp,
+        yaw,
+      };
+    }),
+    upperSegs,
+    upperMat,
+    true,
+    true,
+    true,
+  );
+
+  // 4. Hero LOD0 details: distinct two-tone toe-box cap & sculpted instep tongue ridge
+  if (actorLod === 0 && !isPajamas) {
+    const toeCapMat: MatSpec = {
+      color: opts.toeCapHex,
+      mat: MAT.FABRIC,
+      roughness: style === 'sneaker' ? 0.72 : 0.66,
+    };
+    const toeStations = [
+      { f: 0.068, vy: -0.035 * hScale, rx: 0.0405 * hScale, rz: 0.0165 * hScale },
+      { f: 0.111, vy: -0.042 * hScale, rx: (isBoot ? 0.0385 : 0.0345) * hScale, rz: 0.0145 * hScale },
+    ];
+    mb.addSuperellipsoidLoft(
+      toeStations.map((s) => {
+        const [pf, pvy] = pivot(s.f, s.vy);
+        return {
+          c: [ankleW[0] + fwd[0] * pf, ankleW[1] + pvy, ankleW[2] + fwd[2] * pf] as Vec3,
+          rx: s.rx,
+          rz: s.rz,
+          exp: 0.82,
+          yaw,
+        };
+      }),
+      8,
+      toeCapMat,
+      true,
+      false,
+      true,
+    );
+
+    const tongueMat: MatSpec = {
+      color: opts.tongueHex,
+      mat: MAT.FABRIC,
+      roughness: isLoafer ? 0.66 : 0.78,
+    };
+    const tongueStations = [
+      { f: 0.036, vy: -0.014 * hScale + heelLift * 0.4, rx: 0.024 * hScale, rz: 0.0085 * hScale },
+      { f: -0.008, vy: (isBoot ? 0.014 : 0.002) * hScale + heelLift, rx: 0.021 * hScale, rz: 0.0075 * hScale },
+    ];
+    mb.addSuperellipsoidLoft(
+      tongueStations.map((s) => {
+        const [pf, pvy] = pivot(s.f, s.vy);
+        return {
+          c: [ankleW[0] + fwd[0] * pf, ankleW[1] + pvy, ankleW[2] + fwd[2] * pf] as Vec3,
+          rx: s.rx,
+          rz: s.rz,
+          exp: 0.78,
+          yaw,
+        };
+      }),
+      6,
+      tongueMat,
+      true,
+      false,
+      true,
+    );
+  }
 }
 
 function smoothstepLocal(e0: number, e1: number, x: number): number {

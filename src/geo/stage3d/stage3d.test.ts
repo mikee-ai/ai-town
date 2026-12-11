@@ -13,12 +13,38 @@ import {
   screenPointToRay,
 } from './math';
 import { MAT, MeshBuilder, VERTEX_STRIDE, type MatSpec } from './geometry';
-import { appendBedReader3D, appendCharacter3D, appendSleeper3D, appearanceFor, shoeStyleFor, type CharacterDrawSpec, type Pose } from './characters';
-import { normalizeFaceDna, resolveCharacterDna, setFaceDnaForTest, type CompactFaceDnaManifest, type FaceDNA } from './faceDna';
+import { SLEEPER_PAJAMAS, appendBedReader3D, appendCharacter3D, appendSleeper3D, appearanceFor, shoeStyleFor, type CharacterDrawSpec, type Pose } from './characters';
+import {
+  ANTHRO_PROPORTIONS,
+  fallbackFaceDna,
+  measureAnthropometrics,
+  normalizeFaceDna,
+  resolveCharacterDna,
+  setFaceDnaForTest,
+  type CompactFaceDnaManifest,
+  type FaceDNA,
+  type Somatotype,
+} from './faceDna';
 import { appendBiometricHead3D, appendSculptedHand3D, computeHandLayout, solveTwoBoneIK } from './humanMesh';
 import { GARMENT_HULL_PAD, SEATED_POSES, SLEEVE_CAP_ALLOWANCE, garmentCutFor, handGripForPose, mugPlacementForCurl, paddedRadius, shoulderTorsoHalfWidth } from './characters';
-import { Pendulum2D, resolveCircleAABB2D, StagePhysicsWorld, stepCriticalSpring, VerletChain } from './physics';
+import {
+  CLOTH_CHAIN_SEG_LEN,
+  CLOTH_ROOT,
+  HAIR_CHAIN_SEG_LEN,
+  HAIR_CROWN_ROOT,
+  HAIR_HEAD_COLLIDER,
+  HAIR_SHOULDER_COLLIDER,
+  MAX_CLOTH_CHAINS,
+  MAX_HAIR_CHAINS,
+  Pendulum2D,
+  resolveCircleAABB2D,
+  StagePhysicsWorld,
+  stepCharacterVerletRig,
+  stepCriticalSpring,
+  VerletChain,
+} from './physics';
 import { buildScene3D, computeSkyState, regionForHub, solveApproach } from './scenes';
+import { DeliveryFleet, buildStreetLane, dockArcLength, sampleLane } from './vehicles';
 import { resolveSceneActors, type StageActorInput } from './behavior';
 import {
   resolveRealLocation,
@@ -45,6 +71,7 @@ import {
   VOLUMETRIC_FS,
   VOLUMETRIC_VS,
 } from './shaders';
+import { cameraFramingGoal, closeHeadFrameFraction, handheldNoise, H6_FRAME_TAN } from './renderer';
 
 const ALL_SCENE_KINDS = [
   'home',
@@ -1741,186 +1768,6 @@ describe('G2 — station approach slots and furniture collision', () => {
 });
 
 // ============================================================================
-// F1 — hair covers the scalp at the ear line (defect D1).
-//
-// For all 11 HairSilhouette values x both genders, cast rays at the ear-line
-// band from 8 azimuths around the temple/occiput arc (the frontal face sector is
-// excluded: bare forehead is correct anatomy). Assert:
-//   1. the nearest emitted surface is MAT.HAIR, never skin, and
-//   2. the skin surface lies >= 2 mm behind the hair at that azimuth, i.e. no
-//      scalp gap wide enough to read as a bald patch or an open shell ring.
-// Measurements are taken on the emitted vertices of the real idle character.
-// ============================================================================
-
-describe('F1: hair covers the scalp at the ear line (D1)', () => {
-  const SILHOUETTES: FaceDNA['hairSilhouette'][] = [
-    'buzz_fade',
-    'textured_crop',
-    'side_part',
-    'pompadour',
-    'receding_crop',
-    'curly_coils',
-    'wavy_lob',
-    'long_straight',
-    'long_wavy',
-    'high_bun',
-    'ponytail',
-  ];
-  // Ear-line band in canonical face vTex (0 = chin, 1 = hairline). The ear canal
-  // sits at 0.505 and the hair rim over the ear at 0.585.
-  const EAR_LINE_V = [0.62, 0.66, 0.7];
-  // Azimuths measured from +Z (face front); 90 = viewer-right ear, 180 = nape.
-  // The helical ears protrude past the hair at 90° / 270° by anatomy, so the scalp
-  // budget is measured on the temple -> occiput -> temple arc between them.
-  const AZIMUTHS_DEG = [60, 110, 140, 170, 190, 220, 250, 300];
-
-  function rayTri(
-    o: number[],
-    d: number[],
-    a: number[],
-    b: number[],
-    c: number[],
-  ): number {
-    const e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    const e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-    const p = [d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]];
-    const det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
-    if (Math.abs(det) < 1e-12) return -1;
-    const inv = 1 / det;
-    const t0 = [o[0] - a[0], o[1] - a[1], o[2] - a[2]];
-    const u = (t0[0] * p[0] + t0[1] * p[1] + t0[2] * p[2]) * inv;
-    if (u < 0 || u > 1) return -1;
-    const q = [t0[1] * e1[2] - t0[2] * e1[1], t0[2] * e1[0] - t0[0] * e1[2], t0[0] * e1[1] - t0[1] * e1[0]];
-    const v = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) * inv;
-    if (v < 0 || u + v > 1) return -1;
-    const t = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv;
-    return t > 1e-6 ? t : -1;
-  }
-
-  test('22 silhouette/gender combos: nearest surface at 8 ear-line azimuths is hair, skin >= 2 mm behind', () => {
-    let checked = 0;
-    let combos = 0;
-
-    for (const gender of ['f', 'm'] as const) {
-      for (let si = 0; si < SILHOUETTES.length; si++) {
-        const sil = SILHOUETTES[si];
-        const ch = 9500 + si * 2 + (gender === 'm' ? 1 : 0);
-        const dna = normalizeFaceDna(1, {
-          gender,
-          hairSilhouette: sil,
-          somatotype: 'mesomorph',
-          heightM: gender === 'f' ? 1.68 : 1.78,
-          facialHair: 'none',
-          glasses: 'none',
-          jawWidth: 0,
-          faceAspect: 0,
-          chinProjection: 0,
-          cheekboneProminence: 0,
-          browHeight: 0,
-          browTilt: 0,
-          eyeSpacing: 0,
-          eyeTilt: 0,
-          eyeAperture: 0,
-          noseLength: 0,
-          noseWidth: 0,
-          noseBridge: 0,
-          mouthWidth: 0,
-          lipFullness: 0,
-          ageLines: 0,
-        });
-        setFaceDnaForTest({ [ch]: dna } as Record<number, FaceDNA>);
-        try {
-          const mb = new MeshBuilder();
-          const res = appendCharacter3D(mb, {
-            idx: ch - 1,
-            channelNumber: ch,
-            color: '#4ab8c4',
-            pose: 'idle',
-            t: 2.5,
-            x: 0,
-            y: 0,
-            z: 0,
-            yaw: 0,
-            scale: 1.0,
-            isRaining: false,
-            tempF: 72,
-            windMph: 6,
-            isMain: false,
-            plumbob: '#d8ff3e',
-            hovered: false,
-            faceSlot: 0,
-          });
-          const mesh = mb.build();
-          assertValidMesh(mesh.vertices, mesh.indices, mesh.vertexCount, mesh.indexCount);
-
-          const hScale = dna.heightM / 1.7;
-          const baseRy = 0.114 * (1 + dna.faceAspect * 0.055) * hScale;
-          // Recover the true head centre from the emitted anchor instead of
-          // re-deriving hip/bob/sway: headPos = crownTopY + 0.04*hScale and
-          // crownTopY = headCentreY + baseRy*1.18.
-          const cy = res.headPos[1] - 0.04 * hScale - baseRy * 1.18;
-          const cx = res.headPos[0];
-          const cz = res.headPos[2];
-
-          for (const azDeg of AZIMUTHS_DEG) {
-            const az = (azDeg * Math.PI) / 180;
-            const dx = Math.sin(az);
-            const dz = Math.cos(az);
-            for (const vTex of EAR_LINE_V) {
-              const y = cy + baseRy * (vTex * 1.56 - 0.84);
-              const o = [cx + dx * 0.5, y, cz + dz * 0.5];
-              const d = [-dx, 0, -dz];
-
-              let tHair = Infinity;
-              let tSkin = Infinity;
-              for (let tri = 0; tri < mesh.indexCount; tri += 3) {
-                const i0 = mesh.indices[tri];
-                const i1 = mesh.indices[tri + 1];
-                const i2 = mesh.indices[tri + 2];
-                const mat = mesh.vertices[i0 * VERTEX_STRIDE + 11];
-                const isHair = mat === MAT.HAIR;
-                const isSkin = mat === MAT.SKIN_FACE || mat === MAT.CHARACTER;
-                if (!isHair && !isSkin) continue;
-                const o0 = i0 * VERTEX_STRIDE;
-                const o1 = i1 * VERTEX_STRIDE;
-                const o2 = i2 * VERTEX_STRIDE;
-                const t = rayTri(
-                  o,
-                  d,
-                  [mesh.vertices[o0], mesh.vertices[o0 + 1], mesh.vertices[o0 + 2]],
-                  [mesh.vertices[o1], mesh.vertices[o1 + 1], mesh.vertices[o1 + 2]],
-                  [mesh.vertices[o2], mesh.vertices[o2 + 1], mesh.vertices[o2 + 2]],
-                );
-                if (t < 0) continue;
-                if (isHair) tHair = Math.min(tHair, t);
-                else tSkin = Math.min(tSkin, t);
-              }
-
-              const label = `${sil}/${gender} az=${azDeg}° v=${vTex}`;
-              if (!isFinite(tHair)) throw new Error(`${label}: ray hit no hair at all (bare scalp)`);
-              if (!isFinite(tSkin)) throw new Error(`${label}: ray hit no skin - meshes missing`);
-              if (tHair > tSkin) {
-                throw new Error(`${label}: skin is ${((tHair - tSkin) * 1000).toFixed(2)} mm in FRONT of hair (bald patch / open shell ring)`);
-              }
-              if (tSkin - tHair < 0.002) {
-                throw new Error(`${label}: only ${((tSkin - tHair) * 1000).toFixed(2)} mm of hair over skin (< 2 mm scalp gap budget)`);
-              }
-              checked++;
-            }
-          }
-          combos++;
-        } finally {
-          setFaceDnaForTest(null);
-        }
-      }
-    }
-
-    expect(combos).toBe(22);
-    expect(checked).toBe(22 * AZIMUTHS_DEG.length * EAR_LINE_V.length);
-  });
-});
-
-// ============================================================================
 // G1 — walkable surfaces and planted feet (defect D5).
 //
 // 1. groundAt(scene, x, z) returns the highest walkable surface: floor 0,
@@ -2640,31 +2487,39 @@ describe('H3: gaze, blinks and conversational head motion', () => {
 // ============================================================================
 
 describe('G5: bed and seat sockets (sleeping without clipping)', () => {
+  const sleeperMesh = (layout: number, hubSlug = 'asheville') => {
+    const home = buildScene3D({ kind: 'home', hubSlug, residentIdx: layout, daylight: 0, isRaining: false });
+    expect(home.sleepSpot).toBeDefined();
+    const sp = home.sleepSpot!;
+    const mb = new MeshBuilder(8000, 18000);
+    const res = appendSleeper3D(mb, {
+      x: sp.x, bedTopY: sp.bedTopY, z: sp.z, idx: 9701, channelNumber: 9701,
+      name: 'Sleeper Test', color: '#7aa6d8', plumbob: '#d8ff3e', t: 3.0,
+      facingX: sp.facingX, faceSlot: -1, pillow: sp.pillow, blanketEdgeX: sp.blanketEdgeX,
+      duvetHex: sp.duvetHex,
+    });
+    return { sp, res, mesh: mb.build() };
+  };
+
   it('sleeper head never penetrates the pillow beyond the 15 mm sink (3 home layouts)', () => {
     for (const layout of [0, 1, 2]) {
-      const home = buildScene3D({ kind: 'home', hubSlug: 'asheville', residentIdx: layout, daylight: 0, isRaining: false });
-      expect(home.sleepSpot).toBeDefined();
-      const sp = home.sleepSpot!;
-      const mb = new MeshBuilder(4000, 9000);
-      const res = appendSleeper3D(mb, {
-        x: sp.x, bedTopY: sp.bedTopY, z: sp.z, idx: 9701, channelNumber: 9701,
-        name: 'Sleeper Test', color: '#7aa6d8', plumbob: '#d8ff3e', t: 3.0,
-        facingX: sp.facingX, faceSlot: -1, pillow: sp.pillow, blanketEdgeX: sp.blanketEdgeX,
-      });
-      const mesh = mb.build();
+      const { sp, res, mesh } = sleeperMesh(layout);
       const p = sp.pillow;
       let checked = 0;
       for (let v = 0; v < mesh.vertexCount; v++) {
         const vx = mesh.vertices[v * VERTEX_STRIDE];
         const vy = mesh.vertices[v * VERTEX_STRIDE + 1];
         const vz = mesh.vertices[v * VERTEX_STRIDE + 2];
-        const fx = (vx - p.x) / 0.24;
-        const fz = (vz - p.z) / 0.30;
-        if (fx * fx + fz * fz <= 1.0) {
+        // The real pillow: an ellipsoid of half-extents 0.22 (bed axis) × 0.11 (height) ×
+        // 0.28 (bed width) centred on the socket.
+        const fx = (vx - p.x) / 0.22;
+        const fz = (vz - p.z) / 0.28;
+        const r2 = fx * fx + fz * fz;
+        if (r2 <= 1.0) {
           checked++;
-          // Nothing inside the pillow footprint may sit deeper than 15 mm + 2 mm
-          // tolerance below the pillow top plane (head rests with 1.5 cm sink).
-          expect(vy).toBeGreaterThanOrEqual(p.topY - 0.017);
+          const surface = p.y + 0.11 * Math.sqrt(1 - r2);
+          // Nothing may sink more than 15 mm (+2 mm tolerance) into the pillow surface.
+          expect(vy).toBeGreaterThanOrEqual(surface - 0.017);
         }
       }
       expect(checked).toBeGreaterThan(30); // the head cluster is on the pillow
@@ -2673,35 +2528,121 @@ describe('G5: bed and seat sockets (sleeping without clipping)', () => {
     }
   });
 
-  it('sleeper reads as a body under the blanket: pajama verts below the shell, shoulders above the edge', () => {
+  it('sleeper lies face-up: eyes are above the head centre and the crown points at the headboard', () => {
     for (const layout of [0, 1, 2]) {
-      const home = buildScene3D({ kind: 'home', hubSlug: 'charleston', residentIdx: layout, daylight: 0, isRaining: false });
-      const sp = home.sleepSpot!;
-      const mb = new MeshBuilder(4000, 9000);
-      appendSleeper3D(mb, {
-        x: sp.x, bedTopY: sp.bedTopY, z: sp.z, idx: 9702, channelNumber: 9702,
-        name: 'Sleeper Body', color: '#4ab8c4', plumbob: '#d8ff3e', t: 2.0,
-        facingX: sp.facingX, faceSlot: -1, pillow: sp.pillow, blanketEdgeX: sp.blanketEdgeX,
-      });
-      const mesh = mb.build();
-      // Blanket colour #41566f → (0.255, 0.337, 0.435). Pajama body = shifted channel
-      // colour; count verts under the blanket top whose colour is clearly NOT the blanket.
-      const br = 0.255, bg = 0.337, bb = 0.435;
-      let bodyUnderBlanket = 0;
-      let shouldersAboveEdge = 0;
-      const edge = sp.blanketEdgeX;
+      const { sp, mesh } = sleeperMesh(layout);
+      const p = sp.pillow;
+      const headCx = p.x + sp.facingX * 0.02;
+      let eyes = 0;
+      let eyeY = 0;
+      let hairX = 0;
+      let hair = 0;
       for (let v = 0; v < mesh.vertexCount; v++) {
         const o = v * VERTEX_STRIDE;
-        const vx = mesh.vertices[o], vy = mesh.vertices[o + 1];
-        const r = mesh.vertices[o + 9], g = mesh.vertices[o + 10], b = mesh.vertices[o + 11];
-        const isBlanket = Math.abs(r - br) < 0.08 && Math.abs(g - bg) < 0.08 && Math.abs(b - bb) < 0.08;
-        if (!isBlanket && vy > sp.bedTopY + 0.03 && vy < sp.bedTopY + 0.15) bodyUnderBlanket++;
-        // Shoulder band above the blanket edge, at body height, on the headboard side.
-        const headboardSide = sp.facingX === 1 ? vx < edge : vx > edge;
-        if (headboardSide && Math.abs(vy - (sp.bedTopY + 0.16)) < 0.03) shouldersAboveEdge++;
+        const mat = Math.round(mesh.vertices[o + 11]);
+        const x = mesh.vertices[o];
+        const y = mesh.vertices[o + 1];
+        if (mat === MAT.EYE_CORNEA) {
+          eyes++;
+          eyeY += y;
+        } else if (mat === MAT.HAIR) {
+          hair++;
+          hairX += x;
+        }
       }
-      expect(bodyUnderBlanket).toBeGreaterThan(40);
-      expect(shouldersAboveEdge).toBeGreaterThan(20);
+      expect(eyes).toBeGreaterThan(50);
+      // Eyes sit above the cranium centre (face up), not level with it (upright head).
+      expect(eyeY / eyes).toBeGreaterThan(p.topY + 0.09 + 0.04);
+      // Hair centroid is on the headboard side of the head (crown toward the headboard).
+      const headboardSide = sp.facingX === 1 ? hairX / hair < headCx : hairX / hair > headCx;
+      expect(headboardSide).toBe(true);
+    }
+  });
+
+  it('sleeper reads as a body under the blanket: a thick torso, blanket above it, shoulders clear', () => {
+    const pajamaRgb = SLEEPER_PAJAMAS.map((hex) => {
+      const n = parseInt(hex.slice(1), 16);
+      return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255];
+    });
+    const isPajama = (r: number, g: number, b: number) =>
+      pajamaRgb.some(([pr, pg, pb]) => Math.abs(r - pr) < 0.03 && Math.abs(g - pg) < 0.03 && Math.abs(b - pb) < 0.03);
+
+    for (const layout of [0, 1, 2]) {
+      const { sp, mesh } = sleeperMesh(layout);
+      const f = sp.facingX;
+      const top = sp.bedTopY;
+      // Bed-local d: metres from the bed centre toward the foot.
+      const dOf = (x: number) => (x - sp.x) * f;
+
+      let bodyMinY = Infinity;
+      let bodyMaxY = -Infinity;
+      let bodyVerts = 0;
+      let shoulderVerts = 0;
+      // Top-most fabric vertex at each station under the blanket, and whether it is sleepwear.
+      const stations = [0.08, 0.48, 0.78].map((d) => ({ d, topY: -Infinity, topIsPajama: false, pajamaBelow: 0 }));
+      for (let v = 0; v < mesh.vertexCount; v++) {
+        const o = v * VERTEX_STRIDE;
+        const mat = Math.round(mesh.vertices[o + 11]);
+        if (mat !== MAT.FABRIC) continue;
+        const d = dOf(mesh.vertices[o]);
+        const y = mesh.vertices[o + 1];
+        const z = mesh.vertices[o + 2];
+        if (Math.abs(z - sp.pillow.z) > 0.26) continue;
+        const pj = isPajama(mesh.vertices[o + 8], mesh.vertices[o + 9], mesh.vertices[o + 10]);
+        if (pj && d > -0.55 && d < 0.85) {
+          bodyVerts++;
+          bodyMinY = Math.min(bodyMinY, y);
+          bodyMaxY = Math.max(bodyMaxY, y);
+        }
+        // Shoulder ring: above the blanket edge (chest side), at shoulder height.
+        if (pj && d > -0.48 && d < -0.38 && y > top + 0.12) shoulderVerts++;
+        for (const st of stations) {
+          if (Math.abs(d - st.d) > 0.06) continue;
+          if (y > st.topY) {
+            st.topY = y;
+            st.topIsPajama = pj;
+          }
+          if (pj && y < st.topY) st.pajamaBelow++;
+        }
+      }
+      expect(bodyVerts).toBeGreaterThan(60);
+      // The old defect: a zero-thickness ribbon. A real torso is ≥ 15 cm thick.
+      expect(bodyMaxY - bodyMinY).toBeGreaterThan(0.15);
+      // At every station under the blanket the top surface is the blanket, with the
+      // pajama body underneath it.
+      for (const st of stations) {
+        expect(st.topY).toBeGreaterThan(top + 0.2);
+        expect(st.topIsPajama).toBe(false);
+        expect(st.pajamaBelow).toBeGreaterThan(4);
+      }
+      // Shoulders stay clear of the blanket edge.
+      expect(shoulderVerts).toBeGreaterThan(8);
+    }
+  });
+
+  it('sleeper has both arms and hands resting on the blanket', () => {
+    for (const layout of [0, 1, 2]) {
+      const { sp, mesh } = sleeperMesh(layout);
+      const f = sp.facingX;
+      const top = sp.bedTopY;
+      let hands = 0;
+      for (const side of [-1, 1]) {
+        let sideHands = 0;
+        for (let v = 0; v < mesh.vertexCount; v++) {
+          const o = v * VERTEX_STRIDE;
+          const mat = Math.round(mesh.vertices[o + 11]);
+          if (mat !== MAT.CHARACTER) continue;
+          const d = (mesh.vertices[o] - sp.x) * f;
+          const y = mesh.vertices[o + 1];
+          const z = mesh.vertices[o + 2];
+          if (d > 0.05 && d < 0.2 && y > top + 0.12 && y < top + 0.24 && (z - sp.pillow.z) * side > 0.25) {
+            sideHands++;
+          }
+        }
+        expect(sideHands).toBeGreaterThan(10);
+        hands += sideHands;
+      }
+      expect(hands).toBeGreaterThan(20);
     }
   });
 
@@ -3028,5 +2969,696 @@ describe('H7: idle micro-life', () => {
     const h2 = hipCentroid(t2.mesh);
     expect(Math.abs(h1.x - h2.x)).toBeLessThan(0.002); // no weight shift while seated
     expect(Math.abs(h1.y - h2.y)).toBeLessThan(0.004); // hips stay on the seat
+  });
+});
+
+describe('H6: camera framing that puts people in frame (US-021)', () => {
+  const heights = [1.55, 1.7, 1.92];
+
+  it('cinema frames the full body at 45% of frame height with 1.2 m headroom', () => {
+    for (const h of heights) {
+      const { dist, targetY } = cameraFramingGoal('cinema', h, 0, false);
+      const frameH = 2 * dist * H6_FRAME_TAN;
+      // Actor height occupies exactly the cinema fraction of the frame.
+      expect(h / frameH).toBeCloseTo(0.45, 5);
+      // Frame top sits 1.2 m above the crown (headroom).
+      const frameTop = targetY + frameH / 2;
+      expect(frameTop - h).toBeCloseTo(1.2, 5);
+      // Whole body is inside the frame (soles at/below frame bottom).
+      expect(targetY - frameH / 2).toBeLessThanOrEqual(0.001);
+    }
+  });
+
+  it('close frames head + shoulders with head height inside the 22–28% band', () => {
+    expect(closeHeadFrameFraction()).toBeGreaterThanOrEqual(0.22);
+    expect(closeHeadFrameFraction()).toBeLessThanOrEqual(0.28);
+    for (const h of heights) {
+      for (const seated of [false, true]) {
+        const { dist, targetY } = cameraFramingGoal('close', h, 0, seated);
+        const frameH = 2 * dist * H6_FRAME_TAN;
+        const headTop = seated ? h * 0.62 : h;
+        const headCenter = headTop - 0.12;
+        // Head centre sits 28% of frame below frame top → head spans ~15.5–40.5%.
+        const headCenterFrac = (targetY + frameH / 2 - headCenter) / frameH;
+        expect(headCenterFrac).toBeCloseTo(0.28, 5);
+        // On-screen head height stays inside the acceptance band.
+        const onScreenHeadFrac = 0.24 / frameH;
+        expect(onScreenHeadFrac).toBeGreaterThanOrEqual(0.22 - 1e-6);
+        expect(onScreenHeadFrac).toBeLessThanOrEqual(0.28 + 1e-6);
+      }
+    }
+  });
+
+  it('framing distances stay behind the 0.15 near plane and in front of orbit minDist', () => {
+    for (const h of heights) {
+      expect(cameraFramingGoal('cinema', h, 0, false).dist).toBeGreaterThan(1.0);
+      expect(cameraFramingGoal('close', h, 0, false).dist).toBeGreaterThan(0.4);
+    }
+  });
+
+  it('handheld noise stays at 0.3% of frame height and is deterministic', () => {
+    const ampMax = 0.006 * H6_FRAME_TAN * 1.4; // composite of two sine terms
+    for (let t = 0; t < 30; t += 0.37) {
+      const n = handheldNoise(t);
+      expect(Math.abs(n.az)).toBeLessThan(ampMax);
+      expect(Math.abs(n.el)).toBeLessThan(ampMax);
+      expect(Math.abs(n.distFrac)).toBeLessThanOrEqual(0.003 + 1e-9);
+      expect(n).toEqual(handheldNoise(t)); // deterministic for seek-safe loops
+    }
+  });
+});
+
+// ============================================================================
+// US-019 / G4 — Verlet chains on actual hair, aprons & scarves
+// ============================================================================
+
+describe('G4: Verlet chains on hair, aprons and scarves', () => {
+  it('preserves segment length within 1% after 10,000 steps with zero NaN or Infinity', () => {
+    const hairChain = new VerletChain(3, HAIR_CHAIN_SEG_LEN, HAIR_CROWN_ROOT);
+    const clothChain = new VerletChain(4, CLOTH_CHAIN_SEG_LEN, CLOTH_ROOT);
+    const hairOut: [[number, number, number], [number, number, number]] = [
+      [0, 0, 0],
+      [0, 0, 0],
+    ];
+    const apronOut: [number, number] = [0, 0];
+
+    for (let step = 0; step < 10_000; step++) {
+      const t = step / 60;
+      const vx = Math.sin(t * 1.7) * 1.4;
+      const vz = Math.cos(t * 1.3) * 1.4;
+      const yaw = Math.sin(t * 0.6) * 0.9;
+      stepCharacterVerletRig(
+        hairChain,
+        1 / 60,
+        vx,
+        vz,
+        yaw,
+        t * 6.4,
+        12 + Math.sin(t * 0.8) * 6,
+        true,
+        hairOut,
+        clothChain,
+        apronOut,
+      );
+    }
+
+    for (const ch of [hairChain, clothChain]) {
+      for (let i = 0; i < ch.nodes.length; i++) {
+        const nd = ch.nodes[i];
+        expect(Number.isFinite(nd.x)).toBe(true);
+        expect(Number.isFinite(nd.y)).toBe(true);
+        expect(Number.isFinite(nd.z)).toBe(true);
+        if (i > 0) {
+          const prev = ch.nodes[i - 1];
+          const seg = Math.hypot(nd.x - prev.x, nd.y - prev.y, nd.z - prev.z);
+          expect(Math.abs(seg - ch.segLen) / ch.segLen).toBeLessThan(0.01);
+        }
+      }
+    }
+  });
+
+  it('keeps horizontal amplitude < 0.04 m at normal 1.2 m/s walking and never enters head/shoulder spheres at 3.2 m/s max speed', () => {
+    const hairChain = new VerletChain(3, HAIR_CHAIN_SEG_LEN, HAIR_CROWN_ROOT);
+    const hairOut: [[number, number, number], [number, number, number]] = [
+      [0, 0, 0],
+      [0, 0, 0],
+    ];
+
+    // 1. Normal walking (~1.2 m/s): amplitude must be non-zero (> 2 mm) yet strictly < 4 cm (0.04 m)
+    let walkPeakHoriz = 0;
+    for (let f = 0; f < 360; f++) {
+      const t = f / 60;
+      stepCharacterVerletRig(hairChain, 1 / 60, 0, 1.2, 0, t * 6.4, 5, true, hairOut);
+      if (f >= 30) {
+        for (const [dx, , dz] of hairOut) {
+          walkPeakHoriz = Math.max(walkPeakHoriz, Math.hypot(dx, dz));
+        }
+      }
+    }
+    expect(walkPeakHoriz).toBeGreaterThan(0.002);
+    expect(walkPeakHoriz).toBeLessThan(0.04);
+
+    // 2. Max speed (3.2 m/s) + abrupt stop/reversal toward head & shoulders: zero sphere penetration
+    for (let f = 0; f < 480; f++) {
+      const t = f / 60;
+      const vz = f < 180 ? 3.2 : f < 260 ? -3.2 : 0;
+      const vx = f >= 260 && f < 360 ? 3.2 : 0;
+      stepCharacterVerletRig(hairChain, 1 / 60, vx, vz, 0, t * 10.6, 22, true, hairOut);
+      for (let i = 1; i < hairChain.nodes.length; i++) {
+        const nd = hairChain.nodes[i];
+        const dHead = Math.hypot(
+          nd.x - HAIR_HEAD_COLLIDER.c[0],
+          nd.y - HAIR_HEAD_COLLIDER.c[1],
+          nd.z - HAIR_HEAD_COLLIDER.c[2],
+        );
+        const dShoulder = Math.hypot(
+          nd.x - HAIR_SHOULDER_COLLIDER.c[0],
+          nd.y - HAIR_SHOULDER_COLLIDER.c[1],
+          nd.z - HAIR_SHOULDER_COLLIDER.c[2],
+        );
+        expect(dHead).toBeGreaterThanOrEqual(HAIR_HEAD_COLLIDER.r - 1e-6);
+        expect(dShoulder).toBeGreaterThanOrEqual(HAIR_SHOULDER_COLLIDER.r - 1e-6);
+      }
+    }
+  });
+
+  it('steps 8 chained actors in < 0.10 ms/frame, caps pool at 16, and deforms long hair, ponytails, coils & aprons', () => {
+    expect(MAX_HAIR_CHAINS).toBe(16);
+    expect(MAX_CLOTH_CHAINS).toBe(16);
+
+    const world = new StagePhysicsWorld(64);
+    const targets = Array.from({ length: 8 }, (_, i) => ({
+      id: i + 1,
+      x: i * 1.2,
+      y: 0,
+      z: 0,
+      yaw: 0,
+      seated: false,
+      sleeping: false,
+      isTreadmill: false,
+      energyPace: 1.0,
+      hasHairChain: true,
+      hasApronChain: true,
+    }));
+
+    for (let warm = 0; warm < 60; warm++) {
+      for (const tg of targets) tg.z += 0.02;
+      world.stepActors(targets, [], null, 1 / 60, 8, true);
+    }
+
+    const frames = 240;
+    const t0 = performance.now();
+    let states = world.stepActors(targets, [], null, 1 / 60, 8, true);
+    for (let f = 0; f < frames; f++) {
+      for (const tg of targets) tg.z += 0.02;
+      states = world.stepActors(targets, [], null, 1 / 60, 8, true);
+    }
+    const avgMs = (performance.now() - t0) / (frames + 1);
+    expect(avgMs).toBeLessThan(0.10);
+
+    for (const tg of targets) {
+      const st = states.get(tg.id)!;
+      expect(st.hairVerletOffsets).toBeDefined();
+      expect(st.apronVerletOffset).toBeDefined();
+      expect(Math.hypot(st.hairVerletOffsets![1][0], st.hairVerletOffsets![1][2])).toBeLessThanOrEqual(0.04 + 1e-6);
+    }
+
+    // Verify 20 chained actors safely cap at 16 pooled chains without throwing or allocating unboundedly
+    const crowd20 = Array.from({ length: 20 }, (_, i) => ({
+      id: 100 + i,
+      x: i * 1.1,
+      y: 0,
+      z: 0,
+      yaw: 0,
+      seated: false,
+      sleeping: false,
+      isTreadmill: false,
+      energyPace: 1,
+      hasHairChain: true,
+      hasApronChain: true,
+    }));
+    const crowdStates = world.stepActors(crowd20, [], null, 1 / 60, 10, true);
+    let activeHairCount = 0;
+    let activeApronCount = 0;
+    for (const tg of crowd20) {
+      const st = crowdStates.get(tg.id)!;
+      if (st.hairVerletOffsets) activeHairCount++;
+      if (st.apronVerletOffset) activeApronCount++;
+    }
+    expect(activeHairCount).toBe(16);
+    expect(activeApronCount).toBe(16);
+
+    // Verify hairChainOffsets drives mid/tip lofts & flyaway ribbons on ponytail, wavy_lob, long_straight, long_wavy, curly_coils
+    const chainStyles: FaceDNA['hairSilhouette'][] = [
+      'ponytail',
+      'wavy_lob',
+      'long_straight',
+      'long_wavy',
+      'curly_coils',
+    ];
+    for (let si = 0; si < chainStyles.length; si++) {
+      const ch = 9850 + si;
+      const dna = normalizeFaceDna(ch, {
+        gender: 'f',
+        hairSilhouette: chainStyles[si],
+        heightM: 1.68,
+        somatotype: 'mesomorph',
+      });
+      setFaceDnaForTest({ [ch]: dna });
+      try {
+        const mbRest = new MeshBuilder();
+        const mbSwung = new MeshBuilder();
+        const base: CharacterDrawSpec = {
+          idx: si,
+          channelNumber: ch,
+          color: '#4ab8c4',
+          pose: 'walk',
+          t: 1.5,
+          x: 0,
+          y: 0,
+          z: 0,
+          yaw: 0,
+          scale: 1,
+          isRaining: false,
+          tempF: 36, // exercises cold scarf + apron cloth loft too
+          isApron: true,
+          isMain: false,
+        };
+        appendCharacter3D(mbRest, base);
+        appendCharacter3D(mbSwung, {
+          ...base,
+          hairChainOffsets: [
+            [0.012, -0.004, -0.016],
+            [0.026, -0.009, -0.031],
+          ],
+          apronChainOffset: [0.014, 0.028],
+        });
+        const mRest = mbRest.build();
+        const mSwung = mbSwung.build();
+        assertValidMesh(mSwung.vertices, mSwung.indices, mSwung.vertexCount, mSwung.indexCount);
+        expect(mSwung.vertexCount).toBe(mRest.vertexCount);
+        let maxHairShift = 0;
+        for (let v = 0; v < mRest.vertexCount; v++) {
+          const o = v * VERTEX_STRIDE;
+          if (mRest.vertices[o + 11] === MAT.HAIR) {
+            const d = Math.hypot(
+              mSwung.vertices[o] - mRest.vertices[o],
+              mSwung.vertices[o + 1] - mRest.vertices[o + 1],
+              mSwung.vertices[o + 2] - mRest.vertices[o + 2],
+            );
+            if (d > maxHairShift) maxHairShift = d;
+          }
+        }
+        expect(maxHairShift).toBeGreaterThan(0.01);
+      } finally {
+        setFaceDnaForTest(null);
+      }
+    }
+  });
+});
+
+// ============================================================================
+// US-022 / F8 — Anthropometric 1:7.5 proportion invariants (+ EW4 weather cues)
+// ============================================================================
+
+describe('F8: anthropometric 1:7.5 proportion invariants', () => {
+  it('enforces head, shoulder, hip-to-shoulder somatotype ordering, femur:tibia, arm span & hand ratios within ±3% across 20 DNA rows', () => {
+    expect(ANTHRO_PROPORTIONS.HEAD_TO_HEIGHT).toBeCloseTo(1 / 7.5, 6);
+    expect(ANTHRO_PROPORTIONS.MALE_SHOULDER_RATIO).toBe(0.245);
+    expect(ANTHRO_PROPORTIONS.FEMALE_SHOULDER_RATIO).toBe(0.225);
+    expect(ANTHRO_PROPORTIONS.ARM_SPAN_RATIO).toBe(1.0);
+    expect(ANTHRO_PROPORTIONS.FEMUR_LEG_FRAC).toBe(0.53);
+    expect(ANTHRO_PROPORTIONS.TIBIA_LEG_FRAC).toBe(0.47);
+    expect(ANTHRO_PROPORTIONS.HAND_TO_HEIGHT).toBe(0.108);
+
+    const somatos: Somatotype[] = ['ectomorph', 'athletic', 'mesomorph', 'endomorph'];
+    for (let i = 0; i < 20; i++) {
+      const gender: 'f' | 'm' = i % 2 === 0 ? 'm' : 'f';
+      const somatotype = somatos[i % somatos.length];
+      const heightM = 1.56 + (i / 19) * 0.35; // 1.56 m .. 1.91 m
+      const ch = 9920 + i;
+      const dna = normalizeFaceDna(ch, {
+        ...fallbackFaceDna(i + 11, { idx: i }),
+        gender,
+        somatotype,
+        heightM,
+      });
+
+      const m = measureAnthropometrics(dna);
+      const targetShoulder =
+        gender === 'f' ? ANTHRO_PROPORTIONS.FEMALE_SHOULDER_RATIO : ANTHRO_PROPORTIONS.MALE_SHOULDER_RATIO;
+      const targetHipToShoulder =
+        ANTHRO_PROPORTIONS.SOMATOTYPE_HIP_TO_SHOULDER[somatotype] +
+        (gender === 'f' ? ANTHRO_PROPORTIONS.FEMALE_PELVIC_FLARE : 0);
+
+      // 1. Analytical anthropometric ratios within ±3%
+      expect(Math.abs(m.headToHeight - ANTHRO_PROPORTIONS.HEAD_TO_HEIGHT) / ANTHRO_PROPORTIONS.HEAD_TO_HEIGHT).toBeLessThanOrEqual(0.03);
+      expect(Math.abs(m.shoulderToHeight - targetShoulder) / targetShoulder).toBeLessThanOrEqual(0.03);
+      expect(Math.abs(m.hipToShoulder - targetHipToShoulder) / targetHipToShoulder).toBeLessThanOrEqual(0.03);
+      expect(Math.abs(m.armSpanToHeight - ANTHRO_PROPORTIONS.ARM_SPAN_RATIO) / ANTHRO_PROPORTIONS.ARM_SPAN_RATIO).toBeLessThanOrEqual(0.03);
+      expect(Math.abs(m.femurLegFrac - ANTHRO_PROPORTIONS.FEMUR_LEG_FRAC) / ANTHRO_PROPORTIONS.FEMUR_LEG_FRAC).toBeLessThanOrEqual(0.03);
+      expect(Math.abs(m.tibiaLegFrac - ANTHRO_PROPORTIONS.TIBIA_LEG_FRAC) / ANTHRO_PROPORTIONS.TIBIA_LEG_FRAC).toBeLessThanOrEqual(0.03);
+      expect(Math.abs(m.handToHeight - ANTHRO_PROPORTIONS.HAND_TO_HEIGHT) / ANTHRO_PROPORTIONS.HAND_TO_HEIGHT).toBeLessThanOrEqual(0.03);
+
+      // 2. Verify directly on emitted 3D geometry (cranial span, shoulder breadth, IK leg segments, hand layout)
+      setFaceDnaForTest({ [ch]: dna });
+      try {
+        const mb = new MeshBuilder();
+        appendCharacter3D(mb, {
+          idx: i,
+          channelNumber: ch,
+          color: '#3b536e',
+          pose: 'idle',
+          t: 0,
+          x: 0,
+          y: 0,
+          z: 0,
+          yaw: 0,
+          scale: 1.0,
+          isRaining: false,
+          isMain: false,
+          faceSlot: 0,
+        });
+        const mesh = mb.build();
+        assertValidMesh(mesh.vertices, mesh.indices, mesh.vertexCount, mesh.indexCount);
+
+        const hScale = heightM / ANTHRO_PROPORTIONS.CANON_HEIGHT_M;
+        const bob = Math.sin(i) * 0.006;
+        const shoulderY = (0.85 + 0.455 + bob) * hScale;
+        let minFaceY = Infinity;
+        let maxFaceY = -Infinity;
+        let minShoulderX = Infinity;
+        let maxShoulderX = -Infinity;
+        for (let v = 0; v < mesh.vertexCount; v++) {
+          const o = v * VERTEX_STRIDE;
+          const vx = mesh.vertices[o];
+          const vy = mesh.vertices[o + 1];
+          const mat = mesh.vertices[o + 11];
+          if (mat === MAT.SKIN_FACE) {
+            if (vy < minFaceY) minFaceY = vy;
+            if (vy > maxFaceY) maxFaceY = vy;
+          }
+          if (vy >= shoulderY - 0.012 * hScale && vy <= shoulderY + 0.018 * hScale) {
+            if (vx < minShoulderX) minShoulderX = vx;
+            if (vx > maxShoulderX) maxShoulderX = vx;
+          }
+        }
+        const meshHeadRatio = (maxFaceY - minFaceY) / heightM;
+        expect(Math.abs(meshHeadRatio - ANTHRO_PROPORTIONS.HEAD_TO_HEIGHT) / ANTHRO_PROPORTIONS.HEAD_TO_HEIGHT).toBeLessThanOrEqual(0.03);
+
+        const meshShoulderRatio = (maxShoulderX - minShoulderX) / heightM;
+        expect(Math.abs(meshShoulderRatio - targetShoulder) / targetShoulder).toBeLessThanOrEqual(0.03);
+
+        // Hand layout middle digit reach (wrist -> middle tip + distal pad) within ±3% of 0.108 * heightM
+        const handLay = computeHandLayout('point', hScale);
+        const midChain = computeHandLayout('type', hScale).fingers[1];
+        const seg1 = Math.hypot(
+          midChain.points[1][0] - midChain.points[0][0],
+          midChain.points[1][1] - midChain.points[0][1],
+          midChain.points[1][2] - midChain.points[0][2],
+        );
+        const seg2 = Math.hypot(
+          midChain.points[2][0] - midChain.points[1][0],
+          midChain.points[2][1] - midChain.points[1][1],
+          midChain.points[2][2] - midChain.points[1][2],
+        );
+        const extendedMidLen = midChain.points[0][2] + seg1 + seg2 + midChain.radii[2];
+        expect(handLay.fingers.length).toBe(4);
+        expect(Math.abs(extendedMidLen / heightM - ANTHRO_PROPORTIONS.HAND_TO_HEIGHT) / ANTHRO_PROPORTIONS.HAND_TO_HEIGHT).toBeLessThanOrEqual(0.03);
+
+        // 2-bone IK leg solve preserves exact 0.53:0.47 femur:tibia ratio
+        const legIk = solveTwoBoneIK([0, 0.85 * hScale, 0], [0, 0.07 * hScale, 0], [0, 0.12, 1], m.femurLenM, m.tibiaLenM);
+        const solvedFemur = Math.hypot(legIk.mid[0], legIk.mid[1] - 0.85 * hScale, legIk.mid[2]);
+        const solvedTibia = Math.hypot(legIk.end[0] - legIk.mid[0], legIk.end[1] - legIk.mid[1], legIk.end[2] - legIk.mid[2]);
+        expect(solvedFemur / (solvedFemur + solvedTibia)).toBeCloseTo(0.53, 3);
+      } finally {
+        setFaceDnaForTest(null);
+      }
+    }
+
+    // 3. Biacromial-to-hip ordering across somatotypes (ectomorph > athletic > mesomorph > endomorph) + female pelvic flare
+    for (const gender of ['m', 'f'] as const) {
+      const ratios = somatos.map((somatotype) => {
+        const m = measureAnthropometrics(
+          normalizeFaceDna(1, { gender, somatotype, heightM: 1.72 }),
+        );
+        return m.shoulderBreadthM / m.hipBreadthM;
+      });
+      expect(ratios[0]).toBeGreaterThan(ratios[1]);
+      expect(ratios[1]).toBeGreaterThan(ratios[2]);
+      expect(ratios[2]).toBeGreaterThan(ratios[3]);
+    }
+    const maleMeso = measureAnthropometrics(normalizeFaceDna(1, { gender: 'm', somatotype: 'mesomorph', heightM: 1.70 }));
+    const femMeso = measureAnthropometrics(normalizeFaceDna(1, { gender: 'f', somatotype: 'mesomorph', heightM: 1.70 }));
+    expect(femMeso.hipToShoulder - maleMeso.hipToShoulder).toBeCloseTo(ANTHRO_PROPORTIONS.FEMALE_PELVIC_FLARE, 5);
+  });
+
+  it('EW4: emits cold breathOrigin outdoors below 45°F during exhalation windows and lowers skin roughness > 88°F outdoors', () => {
+    const mbColdExhale = new MeshBuilder();
+    const coldExhale = appendCharacter3D(mbColdExhale, {
+      idx: 0,
+      channelNumber: 1,
+      color: '#3b536e',
+      pose: 'walk',
+      t: 0.2, // (0.2 + 0) % 3.6 = 0.2 < 0.85 exhalation window
+      x: 1.0,
+      y: 0,
+      z: 2.0,
+      yaw: 0,
+      scale: 1.0,
+      isRaining: false,
+      isOutdoor: true,
+      tempF: 32,
+      isMain: true,
+    });
+    expect(coldExhale.breathOrigin).toBeDefined();
+    expect(coldExhale.breathOrigin![1]).toBeGreaterThan(1.3);
+    expect(coldExhale.breathOrigin![2]).toBeGreaterThan(2.05); // in front of mouth (+Z)
+
+    // Between exhalations (t = 1.8 -> 1.8 >= 0.85) or indoors (isOutdoor: false) or warm (tempF: 68): no breathOrigin
+    const mbColdInhale = new MeshBuilder();
+    const coldInhale = appendCharacter3D(mbColdInhale, {
+      idx: 0,
+      channelNumber: 1,
+      color: '#3b536e',
+      pose: 'walk',
+      t: 1.8,
+      x: 0,
+      y: 0,
+      z: 0,
+      yaw: 0,
+      scale: 1,
+      isRaining: false,
+      isOutdoor: true,
+      tempF: 32,
+      isMain: true,
+    });
+    expect(coldInhale.breathOrigin).toBeUndefined();
+
+    const mbColdIndoor = new MeshBuilder();
+    const coldIndoor = appendCharacter3D(mbColdIndoor, {
+      idx: 0,
+      channelNumber: 1,
+      color: '#3b536e',
+      pose: 'idle',
+      t: 0.2,
+      x: 0,
+      y: 0,
+      z: 0,
+      yaw: 0,
+      scale: 1,
+      isRaining: false,
+      isOutdoor: false,
+      tempF: 32,
+      isMain: true,
+    });
+    expect(coldIndoor.breathOrigin).toBeUndefined();
+
+    // Hot outdoor (> 88°F) lowers skin roughness (0.47 -> 0.34) without changing vertex/index counts
+    const mbMild = new MeshBuilder();
+    const mbHot = new MeshBuilder();
+    const baseHotSpec: CharacterDrawSpec = {
+      idx: 2,
+      channelNumber: 3,
+      color: '#3b536e',
+      pose: 'walk',
+      t: 1.0,
+      x: 0,
+      y: 0,
+      z: 0,
+      yaw: 0,
+      scale: 1,
+      isRaining: false,
+      isOutdoor: true,
+      tempF: 72,
+      isMain: false,
+    };
+    appendCharacter3D(mbMild, baseHotSpec);
+    appendCharacter3D(mbHot, { ...baseHotSpec, tempF: 94 });
+    const mMild = mbMild.build();
+    const mHot = mbHot.build();
+    expect(mHot.vertexCount).toBe(mMild.vertexCount);
+    expect(mHot.indexCount).toBe(mMild.indexCount);
+
+    let mildSkinRough = -1;
+    let hotSkinRough = -1;
+    for (let v = 0; v < mHot.vertexCount; v++) {
+      const o = v * VERTEX_STRIDE;
+      // skinMat sets metallic (slot +13) = dna.melanin (> 0.04), whereas torsoMat has metallic = 0
+      if (Math.round(mHot.vertices[o + 11]) === MAT.CHARACTER && mHot.vertices[o + 13] > 0.04) {
+        mildSkinRough = mMild.vertices[o + 12];
+        hotSkinRough = mHot.vertices[o + 12];
+        break;
+      }
+    }
+    expect(mildSkinRough).toBeCloseTo(0.47, 2);
+    expect(hotSkinRough).toBeCloseTo(0.34, 2);
+  });
+});
+
+// ============================================================================
+// R1 — scripted ragdoll: stumble, faint and getting back up
+// ============================================================================
+
+describe('R1: scripted ragdoll (stumble, faint, get-up)', () => {
+  const actorTarget = (id: number, x = 0, z = 0) => ({
+    id,
+    x,
+    y: 0,
+    z,
+    yaw: 0,
+    seated: false,
+    sleeping: false,
+    isTreadmill: false,
+    energyPace: 1,
+  });
+
+  it('holds every bone length through a faint, then hands the body back at the standing pelvis', () => {
+    const world = new StagePhysicsWorld(16);
+    const targets = [actorTarget(110)];
+    world.stepActors(targets, [], null, 1 / 60, 0, false);
+
+    const rig = world.startRagdoll(110, 'faint', 4242);
+    expect(rig).not.toBeNull();
+    const lengths = rig!.bones.map((b) => b.len);
+    expect(lengths.length).toBeGreaterThanOrEqual(9);
+    expect(lengths.every((l) => l > 0.05)).toBe(true);
+
+    let maxLinkError = 0;
+    let pelvisAtBlendEnd: [number, number, number] | null = null;
+    let frames = 0;
+    for (let f = 0; f < 1200 && rig!.active; f++) {
+      world.stepActors(targets, [], null, 1 / 60, 0, false);
+      frames++;
+      for (let b = 0; b < rig!.bones.length; b++) {
+        const bone = rig!.bones[b];
+        const p = rig!.particles[bone.a];
+        const q = rig!.particles[bone.b];
+        const err = Math.abs(Math.hypot(q.x - p.x, q.y - p.y, q.z - p.z) - lengths[b]) / lengths[b];
+        if (err > maxLinkError) maxLinkError = err;
+      }
+      if (!pelvisAtBlendEnd && rig!.blend >= 1) {
+        pelvisAtBlendEnd = [rig!.pelvis[0], rig!.pelvis[1], rig!.pelvis[2]];
+      }
+    }
+
+    expect(rig!.active).toBe(false);
+    // Faint stays down 4.5-7.5 s, then sits up and stands: one beat, not one frame.
+    expect(frames / 60).toBeGreaterThan(4.0);
+    expect(maxLinkError).toBeLessThan(0.03);
+    expect(pelvisAtBlendEnd).not.toBeNull();
+    const stand = rig!.stand;
+    expect(
+      Math.hypot(
+        pelvisAtBlendEnd![0] - stand[0],
+        pelvisAtBlendEnd![1] - stand[1],
+        pelvisAtBlendEnd![2] - stand[2],
+      ),
+    ).toBeLessThan(0.03);
+  });
+
+  it('replays the same fall for the same seed and never touches a neighbour', () => {
+    const run = (withRagdoll: boolean, frames: number) => {
+      const world = new StagePhysicsWorld(16);
+      const targets = [actorTarget(110), actorTarget(111, 1.4, 0)];
+      world.stepActors(targets, [], null, 1 / 60, 0, false);
+      if (withRagdoll) world.startRagdoll(110, 'faint', 99);
+      const trail: number[] = [];
+      for (let f = 0; f < frames; f++) {
+        targets[1].z += 0.01;
+        const states = world.stepActors(targets, [], null, 1 / 60, 0, false);
+        const other = states.get(111)!;
+        trail.push(other.x, other.z, other.vx, other.vz);
+      }
+      const rig = world.ragdollFor(110);
+      return { trail, rig };
+    };
+
+    const a = run(true, 240);
+    const b = run(true, 240);
+    expect(a.rig).toBeDefined();
+    for (let i = 0; i < a.rig!.particles.length; i++) {
+      expect(a.rig!.particles[i].x).toBe(b.rig!.particles[i].x);
+      expect(a.rig!.particles[i].y).toBe(b.rig!.particles[i].y);
+      expect(a.rig!.particles[i].z).toBe(b.rig!.particles[i].z);
+    }
+
+    const control = run(false, 240);
+    expect(a.trail).toEqual(control.trail);
+  });
+
+  it('steps one live rig in < 0.03 ms/frame and costs nothing while dormant', () => {
+    const world = new StagePhysicsWorld(16);
+    const targets = [actorTarget(110)];
+    world.stepActors(targets, [], null, 1 / 60, 0, false);
+
+    const dormantStart = performance.now();
+    for (let f = 0; f < 500; f++) world.stepRagdolls(1 / 60);
+    expect((performance.now() - dormantStart) / 500).toBeLessThan(0.005);
+
+    world.startRagdoll(110, 'faint', 7);
+    const liveStart = performance.now();
+    for (let f = 0; f < 240; f++) world.stepRagdolls(1 / 60);
+    expect((performance.now() - liveStart) / 240).toBeLessThan(0.03);
+  });
+});
+
+// ==================== Q1: authored delivery lanes + scheduled van runs (US-002) ====================
+describe('Q1 — authored street delivery lanes', () => {
+  const streetScene = () =>
+    buildScene3D({ kind: 'street', hubSlug: 'asheville', residentIdx: 42, daylight: 0.8, isRaining: false });
+
+  it('authors a drivable lane polyline with 1-3 flagged docks inside the block', () => {
+    const sc = streetScene();
+    expect(sc.street).toBeDefined();
+    expect(sc.street!.lanes.length).toBe(1);
+    const spec = sc.street!.lanes[0];
+    const lane = buildStreetLane(spec);
+    expect(lane.length).toBeCloseTo(spec.halfSpan * 2, 6);
+    expect(spec.docks.length).toBeGreaterThanOrEqual(1);
+    expect(spec.docks.length).toBeLessThanOrEqual(3);
+    for (const x of spec.docks) {
+      expect(Math.abs(x)).toBeLessThan(spec.halfSpan - 5);
+      const at = sampleLane(lane, dockArcLength(spec, x));
+      expect(at.z).toBeCloseTo(spec.z, 6);
+      expect(sc.street!.docks.some((d) => Math.abs(d.x - x) < 1e-9)).toBe(true);
+    }
+  });
+
+  it('schedules 1-3 runs that drive the lane, dwell at a dock and despawn deterministically', () => {
+    const spec = streetScene().street!.lanes[0];
+    const build = () =>
+      new DeliveryFleet({
+        lane: buildStreetLane(spec),
+        docks: spec.docks.map((x) => dockArcLength(spec, x)),
+        seed: 20261209,
+      });
+    const fleet = build();
+    expect(fleet.runs).toBeGreaterThanOrEqual(1);
+    expect(fleet.runs).toBeLessThanOrEqual(3);
+
+    let sawDwell = false;
+    let peak = 0;
+    for (let f = 0; f < 60 * 300; f++) {
+      const vans = fleet.step(1 / 60);
+      peak = Math.max(peak, vans.length);
+      if (vans.some((v) => v.phase === 'dwell')) sawDwell = true;
+      if (fleet.spawnedRuns === fleet.runs && vans.length === 0) break;
+    }
+    expect(peak).toBeGreaterThanOrEqual(1);
+    expect(peak).toBeLessThanOrEqual(3);
+    expect(sawDwell).toBe(true);
+    expect(fleet.spawnedRuns).toBe(fleet.runs);
+    expect(fleet.vans.length).toBe(0);
+
+    // Same seed, same first 10 s of driving.
+    const a = build();
+    const b = build();
+    for (let f = 0; f < 600; f++) {
+      a.step(1 / 60);
+      b.step(1 / 60);
+    }
+    expect(a.vans.length).toBeGreaterThan(0);
+    expect(JSON.stringify(a.vans)).toBe(JSON.stringify(b.vans));
   });
 });

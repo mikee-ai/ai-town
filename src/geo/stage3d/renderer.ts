@@ -12,7 +12,27 @@
  *  4. Final Composite (ACES Filmic Tone Mapping + Cinematic Vignette + Anti-Banding Dither)
  */
 
-import { MAT, type BuiltMesh, MeshBuilder, VERTEX_STRIDE } from './geometry';
+import { computeFogLevel, curtainStateFor, seasonForHub, venueLightingRegime } from '../environment';
+import {
+  MAT,
+  appendCar3D,
+  extractFrustumPlanes,
+  isAabbInFrustum,
+  partitionMeshChunks,
+  type BuiltMesh,
+  type MeshChunk,
+  type MeshChunkSpan,
+  MeshBuilder,
+  VERTEX_STRIDE,
+} from './geometry';
+import { type ActorLod, ragdollBodyTilt } from './humanMesh';
+import {
+  CrowdInstancer,
+  IDLE_WALK_PHASE,
+  Lod2CrowdGpuInstancer,
+  crowdBucketForSomatotype,
+  lod2BucketForSomatotype,
+} from './instancer';
 import {
   type Mat4,
   type Vec3,
@@ -52,11 +72,23 @@ import {
   VOLUMETRIC_VS,
 } from './shaders';
 import { type BuiltScene3D, buildScene3D, computeSkyState } from './scenes';
-import { type CharacterDrawSpec, type Pose, appendBedReader3D, appendCharacter3D, appendSleeper3D } from './characters';
+import { resolveCharacterDna } from './faceDna';
+import {
+  RAGDOLL_POSE_FOR_KIND,
+  type CharacterDrawSpec,
+  type Pose,
+  appendBedReader3D,
+  appendCharacter3D,
+  appendSleeper3D,
+} from './characters';
 import {
   GAZE_BUCKETS,
   RebuildBudget,
   characterCacheKey,
+  hashIndices,
+  keyBlendWeight,
+  nextBlendWindowMs,
+  T_BUCKET_S,
   hScaleFor,
   localBuildSpec,
   plumbobAnchor,
@@ -64,10 +96,132 @@ import {
   transformAabb,
 } from './meshCache';
 import { resolveSceneActors, type StageActorInput } from './behavior';
-import { StagePhysicsWorld } from './physics';
+import {
+  BUDGET,
+  StagedSceneSwap,
+  TIER_SPECS,
+  computeActorLodTransition,
+  createInitialTierState,
+  parseQualityTierOverride,
+  stepQualityTierInPlace,
+  type PassTimingsMs,
+  type QualityTier,
+} from './budgets';
+import {
+  type BoxCollider2D,
+  type RagdollKind,
+  StagePhysicsWorld,
+  isSnowingWeather,
+  resolveCircleAABB2D,
+} from './physics';
+import { computeFreeCameraGroundPan } from './mobileViewport';
 import type { ResolvedRealLocation, VenueBlueprint } from './realworld';
+import { StreetTrafficSim, type StreetCar, type TrafficActorObstacle } from './traffic';
+import {
+  DeliveryFleet,
+  buildStreetLane,
+  dockArcLength,
+  hashSeed,
+  vehicleCollider,
+  type VehicleActor,
+  type VehicleBody,
+} from './vehicles';
+import {
+  StreamRecorder,
+  parseRoamConfig,
+  sampleRoamPath,
+  type RoamConfig,
+  type RoamSample,
+  type StageStreamSnapshot,
+} from './streamTest';
 
 export type CameraMode = 'cinema' | 'diorama' | 'close';
+
+// ==================== H6: camera framing constants + pure helpers (US-021) ====================
+// Vertical FOV is fixed at 42° in renderFrame (see baseFov). All framing math is
+// expressed against the frustum half-height at the target plane: r = dist·tan(fov/2).
+export const H6_FOV_DEG = 42;
+export const H6_FRAME_TAN = Math.tan(((H6_FOV_DEG / 2) * Math.PI) / 180); // ≈ 0.3839
+/** Cinema: the main actor occupies 45 % of frame height (acceptance band). */
+export const H6_CINEMA_BODY_FRACTION = 0.45;
+/** Cinema: 1.2 m of headroom above the actor's crown inside the frame. */
+export const H6_CINEMA_HEADROOM_M = 1.2;
+/** Close: head height is 22–28 % of frame; we aim mid-band at 25 %. */
+export const H6_CLOSE_HEAD_FRACTION = 0.25;
+export const H6_CLOSE_HEAD_HEIGHT_M = 0.24; // sculpted head + hair, metres
+/** Seated actors present ~62 % of standing height above the seat base. */
+export const H6_SEATED_HEIGHT_FACTOR = 0.62;
+
+/**
+ * H6 pure framing goal: distance + target height so the star is framed per the
+ * mode contract. Cinema frames the full body at 45 % of frame height with 1.2 m
+ * headroom; Close frames head + shoulders with head height at 25 % of frame
+ * (inside the 22–28 % acceptance band).
+ */
+export function cameraFramingGoal(
+  mode: 'cinema' | 'close',
+  heightM: number,
+  actorBaseY: number,
+  seated: boolean,
+): { dist: number; targetY: number } {
+  const top = actorBaseY + (seated ? heightM * H6_SEATED_HEIGHT_FACTOR : heightM);
+  if (mode === 'cinema') {
+    const frameH = heightM / H6_CINEMA_BODY_FRACTION;
+    const dist = frameH / (2 * H6_FRAME_TAN);
+    // Frame top sits H6_CINEMA_HEADROOM_M above the crown: top + headroom = targetY + frameH/2.
+    return { dist, targetY: top + H6_CINEMA_HEADROOM_M - frameH / 2 };
+  }
+  const frameH = H6_CLOSE_HEAD_HEIGHT_M / H6_CLOSE_HEAD_FRACTION;
+  const dist = frameH / (2 * H6_FRAME_TAN);
+  // Head centre sits 28 % of frame below frame top (head spans ≈ 15.5–40.5 %).
+  const headCenterY = top - H6_CLOSE_HEAD_HEIGHT_M * 0.5;
+  return { dist, targetY: headCenterY - frameH * (0.5 - 0.28) };
+}
+
+/** Head height as a fraction of the frame for a Close framing (for the 22–28 % band test). */
+export function closeHeadFrameFraction(): number {
+  return H6_CLOSE_HEAD_HEIGHT_M / (H6_CLOSE_HEAD_HEIGHT_M / H6_CLOSE_HEAD_FRACTION);
+}
+
+/**
+ * H6 handheld noise: deterministic, non-repeating-feeling drift of ≈0.3 % of the
+ * frame height in camera space (az/el/dist). The render loop applies it only
+ * when !reduceMotion && !userOrbited, so this stays a pure function of time.
+ */
+export function handheldNoise(t: number): { az: number; el: number; distFrac: number } {
+  // 0.006·FRAME_TAN rad ≈ 0.3 % of frame height laterally at the target plane.
+  const amp = 0.006 * H6_FRAME_TAN;
+  return {
+    az: Math.sin(t * 0.9) * amp + Math.sin(t * 2.31 + 0.7) * amp * 0.4,
+    el: Math.sin(t * 1.13 + 0.4) * amp * 0.7,
+    distFrac: 0.003 * Math.sin(t * 0.77 + 1.3),
+  };
+}
+
+/**
+ * RS-115 (M2): Deterministic storm lightning flash [0..0.85] gated on WMO >= 95 thunderstorm
+ * while raining, suppressed under prefers-reduced-motion.
+ */
+export function computeStormFlash(
+  t: number,
+  isRaining: boolean,
+  weatherCode?: number,
+  reduceMotion = false,
+): number {
+  if (reduceMotion || !isRaining || (weatherCode ?? 0) < 95) return 0;
+  const period = 11.0;
+  const cell = Math.floor(t / period);
+  const h = hashFloat(cell * 131 + 17);
+  if (h < 0.38) return 0;
+  const offset = (0.12 + hashFloat(cell * 73 + 5) * 0.72) * period;
+  const dt = t - cell * period - offset;
+  if (dt < 0 || dt > 0.85) return 0;
+  const strike1 = dt < 0.14 ? Math.exp(-Math.pow((dt - 0.025) / 0.038, 2)) * 0.85 : 0;
+  const hasRestrike = hashFloat(cell * 197 + 31) > 0.35;
+  const strike2 = hasRestrike && dt > 0.13 && dt < 0.36 ? Math.exp(-Math.pow((dt - 0.185) / 0.048, 2)) * 0.54 : 0;
+  const afterglow = Math.exp(-dt * 6.5) * 0.16;
+  return clamp(Math.max(strike1, strike2) + afterglow, 0, 0.85);
+}
 
 export type StageCharacterInput = StageActorInput;
 
@@ -80,6 +234,7 @@ export type StageFrameInput = {
   residentIdx: number;
   minOfDay: number;
   isRaining: boolean;
+  weatherCode?: number;
   tempF?: number;
   windMph: number;
   reduceMotion: boolean;
@@ -100,6 +255,25 @@ export type ProjectedOverlayItem = {
   sleeping: boolean;
 };
 
+export type StagePerfReport = {
+  buildMs: number;
+  uploadMs: number;
+  drawMs: number;
+  frameMs: number;
+  actors: number;
+  rebuilds: number;
+  rebuildsPerSec: number;
+  /** Actors drawn mid keyframe cross-fade this frame (0 = every pose settled). */
+  blends: number;
+  buildP95Ms: number;
+  frameP95Ms: number;
+  passMs: PassTimingsMs;
+  drawCalls: number;
+  verts: number;
+  dpr: number;
+  tier: QualityTier;
+};
+
 type PickBox = {
   minB: Vec3;
   maxB: Vec3;
@@ -107,22 +281,306 @@ type PickBox = {
   name: string;
 };
 
+export { extractFrustumPlanes };
+
+/**
+ * RS-120 / N3: Test whether a world-space AABB `[min, max]` intersects all 6 normalized
+ * Gribb-Hartmann frustum planes (`planes` = 24 floats), expanded by optional `margin` (metres).
+ */
+export function aabbIntersectsFrustum(
+  min: Vec3,
+  max: Vec3,
+  planes: Float32Array,
+  margin = 0,
+): boolean {
+  const x0 = min[0];
+  const y0 = min[1];
+  const z0 = min[2];
+  const x1 = max[0];
+  const y1 = max[1];
+  const z1 = max[2];
+
+  for (let i = 0; i < 6; i++) {
+    const o = i * 4;
+    const nx = planes[o];
+    const ny = planes[o + 1];
+    const nz = planes[o + 2];
+    const d = planes[o + 3];
+    const px = nx >= 0 ? x1 : x0;
+    const py = ny >= 0 ? y1 : y0;
+    const pz = nz >= 0 ? z1 : z0;
+    if (nx * px + ny * py + nz * pz + d < -margin) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export type ChunkDrawRun = { byteOffset: number; count: number };
+
+/**
+ * RS-120 / N3: Frustum-test sub-chunks translated by `(tx, ty, tz)` and merge adjacent visible
+ * chunks into single contiguous `(byteOffset, count)` `drawElements` spans.
+ */
+export function mergeVisibleChunkRuns(
+  chunks: readonly MeshChunkSpan[],
+  tx: number,
+  ty: number,
+  tz: number,
+  planes: Float32Array,
+  margin = 2.5,
+  out: ChunkDrawRun[] = [],
+): ChunkDrawRun[] {
+  let writeIdx = 0;
+  let runStart = -1;
+  let runCount = 0;
+  const wMin: Vec3 = [0, 0, 0];
+  const wMax: Vec3 = [0, 0, 0];
+
+  for (let i = 0; i < chunks.length; i++) {
+    const c = chunks[i];
+    wMin[0] = c.min[0] + tx;
+    wMin[1] = c.min[1] + ty;
+    wMin[2] = c.min[2] + tz;
+    wMax[0] = c.max[0] + tx;
+    wMax[1] = c.max[1] + ty;
+    wMax[2] = c.max[2] + tz;
+
+    if (aabbIntersectsFrustum(wMin, wMax, planes, margin)) {
+      if (runStart < 0) {
+        runStart = c.indexByteOffset;
+        runCount = c.indexCount;
+      } else if (runStart + runCount * 4 === c.indexByteOffset) {
+        runCount += c.indexCount;
+      } else {
+        const slot = out[writeIdx];
+        if (slot) {
+          slot.byteOffset = runStart;
+          slot.count = runCount;
+        } else {
+          out[writeIdx] = { byteOffset: runStart, count: runCount };
+        }
+        writeIdx++;
+        runStart = c.indexByteOffset;
+        runCount = c.indexCount;
+      }
+    } else if (runStart >= 0) {
+      const slot = out[writeIdx];
+      if (slot) {
+        slot.byteOffset = runStart;
+        slot.count = runCount;
+      } else {
+        out[writeIdx] = { byteOffset: runStart, count: runCount };
+      }
+      writeIdx++;
+      runStart = -1;
+      runCount = 0;
+    }
+  }
+
+  if (runStart >= 0) {
+    const slot = out[writeIdx];
+    if (slot) {
+      slot.byteOffset = runStart;
+      slot.count = runCount;
+    } else {
+      out[writeIdx] = { byteOffset: runStart, count: runCount };
+    }
+    writeIdx++;
+  }
+
+  out.length = writeIdx;
+  return out;
+}
+
+/** W-S9: Hard 64 MB GPU budget for real-world street/venue photo & RGBD textures. */
+export const REAL_TEX_BUDGET_BYTES = 64 * 1024 * 1024;
+
+/** RS-121 / J4: Defer secondary GPU mesh & sign uploads by 1 frame when buildScene3D > 7.5 ms. */
+export const SCENE_AMORTIZE_THRESHOLD_MS = 7.5;
+
+export function shouldDeferSecondarySceneUpload(
+  hasExistingScene: boolean,
+  buildMs: number,
+): boolean {
+  return hasExistingScene && buildMs > SCENE_AMORTIZE_THRESHOLD_MS;
+}
+
+export function estimateRgbaMipBytes(width: number, height: number): number {
+  const w = width > 0 ? width : 1024;
+  const h = height > 0 ? height : 1024;
+  return Math.ceil((w * h * 4 * 4) / 3);
+}
+
+export type RealTexCacheRecord<T = WebGLTexture> = {
+  tex: T;
+  bytes: number;
+  lastUsedFrame: number;
+  isRgbd: boolean;
+};
+
+/**
+ * W-S9: Bounded LRU GPU texture cache tracking approximate byte size and `lastUsedFrame`.
+ * Evicts oldest unused entries first (photos before RGBD on frame ties), never evicting
+ * textures actively bound by the current scene.
+ */
+export class RealTextureLruCache<T = WebGLTexture> {
+  private readonly map = new Map<string, RealTexCacheRecord<T>>();
+  private totalBytes = 0;
+
+  get size(): number {
+    return this.map.size;
+  }
+
+  get bytes(): number {
+    return this.totalBytes;
+  }
+
+  has(url: string): boolean {
+    return this.map.has(url);
+  }
+
+  touch(url: string, frameNo: number): T | null {
+    const rec = this.map.get(url);
+    if (!rec) return null;
+    rec.lastUsedFrame = frameNo;
+    return rec.tex;
+  }
+
+  set(url: string, tex: T, bytes: number, frameNo: number): void {
+    const prev = this.map.get(url);
+    if (prev) {
+      this.totalBytes = Math.max(0, this.totalBytes - prev.bytes);
+    }
+    const safeBytes = Math.max(0, Math.floor(bytes));
+    this.map.set(url, {
+      tex,
+      bytes: safeBytes,
+      lastUsedFrame: frameNo,
+      isRgbd: url.includes('/rgbd/') || url.includes('_int.') || url.includes('_ext.'),
+    });
+    this.totalBytes += safeBytes;
+  }
+
+  evictToBudget(
+    budgetBytes: number,
+    activeUrls: ReadonlySet<string>,
+    onDelete?: (tex: T, url: string) => void,
+  ): string[] {
+    const evicted: string[] = [];
+    const cap = Math.max(0, budgetBytes);
+    while (this.totalBytes > cap) {
+      let victimUrl: string | null = null;
+      let victimRec: RealTexCacheRecord<T> | null = null;
+
+      for (const [url, rec] of this.map) {
+        if (activeUrls.has(url)) continue;
+        if (!victimRec) {
+          victimUrl = url;
+          victimRec = rec;
+          continue;
+        }
+        if (rec.lastUsedFrame < victimRec.lastUsedFrame) {
+          victimUrl = url;
+          victimRec = rec;
+        } else if (rec.lastUsedFrame === victimRec.lastUsedFrame) {
+          if (!rec.isRgbd && victimRec.isRgbd) {
+            victimUrl = url;
+            victimRec = rec;
+          } else if (rec.isRgbd === victimRec.isRgbd && url < victimUrl!) {
+            victimUrl = url;
+            victimRec = rec;
+          }
+        }
+      }
+
+      if (!victimUrl || !victimRec) break;
+      this.map.delete(victimUrl);
+      this.totalBytes = Math.max(0, this.totalBytes - victimRec.bytes);
+      onDelete?.(victimRec.tex, victimUrl);
+      evicted.push(victimUrl);
+    }
+    return evicted;
+  }
+
+  clear(onDelete?: (tex: T, url: string) => void): void {
+    if (onDelete) {
+      for (const [url, rec] of this.map) {
+        onDelete(rec.tex, url);
+      }
+    }
+    this.map.clear();
+    this.totalBytes = 0;
+  }
+}
+
+/**
+ * W-S13: Clamp a viewer roam target `(wx, wz)` cleanly against `roomBounds` and `colliders`.
+ */
+export function clampRoamPosition(
+  wx: number,
+  wz: number,
+  colliders: readonly BoxCollider2D[],
+  roomBounds: { minX: number; maxX: number; minZ: number; maxZ: number } | null,
+  radius = 0.32,
+): [number, number] {
+  let x = wx;
+  let z = wz;
+  if (roomBounds) {
+    x = clamp(x, roomBounds.minX + radius, roomBounds.maxX - radius);
+    z = clamp(z, roomBounds.minZ + radius, roomBounds.maxZ - radius);
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    let moved = false;
+    for (let i = 0; i < colliders.length; i++) {
+      const [nx, nz, hit] = resolveCircleAABB2D(x, z, radius, colliders[i]);
+      if (hit) {
+        x = nx;
+        z = nz;
+        moved = true;
+      }
+    }
+    if (roomBounds) {
+      x = clamp(x, roomBounds.minX + radius, roomBounds.maxX - radius);
+      z = clamp(z, roomBounds.minZ + radius, roomBounds.maxZ - radius);
+    }
+    if (!moved) break;
+  }
+  return [x, z];
+}
+
 type GpuMesh = {
   vao: WebGLVertexArrayObject;
   vbo: WebGLBuffer;
   ibo: WebGLBuffer;
   indexCount: number;
+  vertexCount: number;
+  /** Hash of the index buffer: equal means two keyframes share a topology (blendable). */
+  indexHash: number;
+  byteSize: number;
+  chunks?: (MeshChunk & Partial<MeshChunkSpan>)[];
 };
 
 /** Cached local-space character mesh (story I1) — drawn through a per-actor model matrix. */
 type ActorCacheEntry = {
-  /** Geometry key: changes only when the emitted mesh must change. */
+  /** Geometry key of the CURRENT keyframe: changes only when the emitted mesh must change. */
   key: string;
+  /** Current (displayed base) keyframe. */
   gpu: GpuMesh;
+  /** Incoming keyframe while a cross-fade is in flight, else null. */
+  nextGpu: GpuMesh | null;
+  nextKey: string;
+  /** VAO binding loc 0..4/10 to `gpu` and loc 11 (next-keyframe position) to `nextGpu`. */
+  blendVao: WebGLVertexArrayObject;
+  blendStartMs: number;
+  blendWindowMs: number;
+  blendEmaMs: number;
+  installedAtMs: number;
   localHead: Vec3;
   localAabbMin: Vec3;
   localAabbMax: Vec3;
   localSteam: Vec3 | null;
+  localBreath: Vec3 | null;
   hScale: number;
   lastFrame: number;
 };
@@ -202,22 +660,32 @@ function createGpuMesh(gl: WebGL2RenderingContext, dynamic = false): GpuMesh {
   // 4: a_params (vec4)
   gl.enableVertexAttribArray(4);
   gl.vertexAttribPointer(4, 4, gl.FLOAT, false, strideBytes, 44);
-  // 5: a_anim (float)
-  gl.enableVertexAttribArray(5);
-  gl.vertexAttribPointer(5, 1, gl.FLOAT, false, strideBytes, 60);
+  // 10: a_anim (float — locs 5..9 are reserved for instanced CrowdInstancer attributes!)
+  gl.enableVertexAttribArray(10);
+  gl.vertexAttribPointer(10, 1, gl.FLOAT, false, strideBytes, 60);
 
   gl.bindVertexArray(null);
   void dynamic;
-  return { vao, vbo, ibo, indexCount: 0 };
+  return { vao, vbo, ibo, indexCount: 0, vertexCount: 0, indexHash: 0, byteSize: 0 };
 }
 
-function uploadGpuMesh(gl: WebGL2RenderingContext, target: GpuMesh, mesh: BuiltMesh, dynamic = false): void {
+function uploadGpuMesh(
+  gl: WebGL2RenderingContext,
+  target: GpuMesh,
+  mesh: BuiltMesh,
+  dynamic = false,
+  chunks?: (MeshChunk & Partial<MeshChunkSpan>)[],
+): void {
   const usage = dynamic ? gl.DYNAMIC_DRAW : gl.STATIC_DRAW;
   gl.bindBuffer(gl.ARRAY_BUFFER, target.vbo);
   gl.bufferData(gl.ARRAY_BUFFER, mesh.vertices, usage);
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, target.ibo);
   gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, mesh.indices, usage);
   target.indexCount = mesh.indexCount;
+  target.vertexCount = mesh.vertexCount;
+  target.indexHash = hashIndices(mesh.indices);
+  target.byteSize = mesh.vertices.byteLength + mesh.indices.byteLength;
+  target.chunks = chunks ?? mesh.chunks;
 }
 
 function deleteGpuMesh(gl: WebGL2RenderingContext, m: GpuMesh | null): void {
@@ -225,13 +693,54 @@ function deleteGpuMesh(gl: WebGL2RenderingContext, m: GpuMesh | null): void {
   gl.deleteVertexArray(m.vao);
   gl.deleteBuffer(m.vbo);
   gl.deleteBuffer(m.ibo);
+  m.indexCount = 0;
+  m.vertexCount = 0;
+  m.indexHash = 0;
+  m.byteSize = 0;
+  m.chunks = undefined;
+}
+
+/**
+ * Point a character blend VAO at a keyframe pair: loc 0..4 + a_anim come from `cur`
+ * (uv/colour/material/normals), loc 11 comes from `next` (positions only). The scene
+ * shader mixes the two positions, so a new baked pose fades in instead of popping.
+ * Both meshes share topology, so `cur`'s index buffer is safe for the pair.
+ */
+function updateBlendVao(
+  gl: WebGL2RenderingContext,
+  vao: WebGLVertexArrayObject,
+  cur: GpuMesh,
+  next: GpuMesh,
+): void {
+  const strideBytes = VERTEX_STRIDE * 4;
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, cur.vbo);
+  gl.enableVertexAttribArray(0);
+  gl.vertexAttribPointer(0, 3, gl.FLOAT, false, strideBytes, 0);
+  gl.enableVertexAttribArray(1);
+  gl.vertexAttribPointer(1, 3, gl.FLOAT, false, strideBytes, 12);
+  gl.enableVertexAttribArray(2);
+  gl.vertexAttribPointer(2, 2, gl.FLOAT, false, strideBytes, 24);
+  gl.enableVertexAttribArray(3);
+  gl.vertexAttribPointer(3, 3, gl.FLOAT, false, strideBytes, 32);
+  gl.enableVertexAttribArray(4);
+  gl.vertexAttribPointer(4, 4, gl.FLOAT, false, strideBytes, 44);
+  gl.enableVertexAttribArray(10);
+  gl.vertexAttribPointer(10, 1, gl.FLOAT, false, strideBytes, 60);
+  gl.bindBuffer(gl.ARRAY_BUFFER, next.vbo);
+  gl.enableVertexAttribArray(11);
+  gl.vertexAttribPointer(11, 3, gl.FLOAT, false, strideBytes, 0);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, cur.ibo);
+  gl.bindVertexArray(null);
 }
 
 export class Stage3DRenderer {
+  private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext;
   private width = 1;
   private height = 1;
   private dpr = 1;
+  private rawDpr = 1;
 
   // Compiled GLSL Programs
   private shadowProg: WebGLProgram;
@@ -243,18 +752,21 @@ export class Stage3DRenderer {
   private partProg: WebGLProgram;
   private blurProg: WebGLProgram;
   private compProg: WebGLProgram;
+  private uLocCache = new WeakMap<WebGLProgram, Map<string, WebGLUniformLocation | null>>();
 
   // Empty VAO for fullscreen triangle passes (WebGL2 requires a bound VAO)
   private emptyVao: WebGLVertexArrayObject;
 
-  // High-Resolution 2048x2048 Shadow Map resources
+  // High-Resolution 2048x2048 Shadow Map resources (drops to 512 on Tier T2)
   private shadowFbo: WebGLFramebuffer;
   private shadowTex: WebGLTexture;
-  private readonly shadowSize = 2048;
+  private shadowSize = 2048;
+  private smoothOutdoorShadowSpan = 0;
 
-  // Hardware 4x MSAA Scene FBO + Resolved HDR Color/Depth + SSAO + Bloom Ping-Pong FBOs
+  // Direct MRT HDR Scene FBO (Color + WorldNormal/Roughness + Hardware Depth) + Half-Res GTAO/SSR + Bloom FBOs
   private useHdrFbo = false;
   private useMsaa = false;
+  private hasSceneMrt = false;
   private aoReady = false;
   private fboReady = false;
   private msaaSceneFbo: WebGLFramebuffer | null = null;
@@ -262,6 +774,7 @@ export class Stage3DRenderer {
   private msaaDepthRbo: WebGLRenderbuffer | null = null;
   private sceneFbo: WebGLFramebuffer | null = null;
   private sceneColorTex: WebGLTexture | null = null;
+  private sceneNormRoughTex: WebGLTexture | null = null;
   private sceneDepthTex: WebGLTexture | null = null;
   private sceneDepthRbo: WebGLRenderbuffer | null = null;
   private aoFboA: WebGLFramebuffer | null = null;
@@ -274,6 +787,8 @@ export class Stage3DRenderer {
   private bloomTexB: WebGLTexture | null = null;
   private bloomW = 1;
   private bloomH = 1;
+  private readonly clearColorVec = new Float32Array([0.03, 0.035, 0.05, 1.0]);
+  private readonly clearNormRoughVec = new Float32Array([0.5, 0.5, 1.0, 1.0]);
   private anisoExt: EXT_texture_filter_anisotropic | null = null;
   private maxAniso = 1;
 
@@ -288,17 +803,31 @@ export class Stage3DRenderer {
   private scrollVolGpu: GpuMesh;
   private volGpu: GpuMesh;
   private dynGpu: GpuMesh;
+  private crowdInstancer: Lod2CrowdGpuInstancer;
+  private sceneSwap = new StagedSceneSwap<BuiltScene3D>();
+  private frustumScratch = new Float32Array(24);
   private dynBuilder = new MeshBuilder(16384, 49152);
 
   // --- Story I1: per-actor character mesh cache (local-space builds + per-actor matrices) ---
   private actorCache = new Map<string, ActorCacheEntry>();
   private gpuPool: GpuMesh[] = [];
   private cacheBuilder = new MeshBuilder(16384, 49152);
-  private frameActorDraws: { gpu: GpuMesh; model: Mat4; norm: Float32Array }[] = [];
+  private frameActorDraws: {
+    gpu: GpuMesh;
+    /** Blend VAO when this actor is mid cross-fade, else null (draw `gpu.vao`). */
+    blendVao: WebGLVertexArrayObject | null;
+    /** Cross-fade weight handed to the scene shader (0 = settled keyframe). */
+    keyLerp: number;
+    model: Mat4;
+    norm: Float32Array;
+    x: number;
+    lod: ActorLod;
+    lodDither: number;
+  }[] = [];
   private frameNo = 0;
   /** Geometry rebuilds already spent this frame (at most one, so spikes never stack). */
   private frameRebuilds = 0;
-  private perf = { buildMs: 0, uploadMs: 0, drawMs: 0, frameMs: 0, actors: 0, rebuilds: 0 };
+  private perf = { buildMs: 0, uploadMs: 0, drawMs: 0, frameMs: 0, actors: 0, rebuilds: 0, blends: 0 };
   private perfHistBuild: number[] = [];
   private perfHistDraw: number[] = [];
   private perfHistFrame: number[] = [];
@@ -308,15 +837,127 @@ export class Stage3DRenderer {
   private perfChipAt = 0;
   private perfFrameT0 = 0;
 
+  // RS-101 / RS-102 / RS-105 / RS-119 / W-S1 zero-garbage scratch state
+  private tierOverride: string | null = null;
+  private tierState = createInitialTierState();
+  private passMsScratch: PassTimingsMs = {
+    shadow: 0,
+    sky: 0,
+    scene: 0,
+    volumetric: 0,
+    particles: 0,
+    ssao: 0,
+    bloom: 0,
+    composite: 0,
+  };
+  private passMsOut: PassTimingsMs = {
+    shadow: 0,
+    sky: 0,
+    scene: 0,
+    volumetric: 0,
+    particles: 0,
+    ssao: 0,
+    bloom: 0,
+    composite: 0,
+  };
+  private perfReportOut: StagePerfReport = {
+    buildMs: 0,
+    uploadMs: 0,
+    drawMs: 0,
+    frameMs: 0,
+    actors: 0,
+    rebuilds: 0,
+    rebuildsPerSec: 0,
+    blends: 0,
+    buildP95Ms: 0,
+    frameP95Ms: 0,
+    passMs: this.passMsOut,
+    drawCalls: 0,
+    verts: 0,
+    dpr: 1,
+    tier: 'T0',
+  };
+  private camTargetOut: [number, number, number] = [0, 0, 0];
+  private camReportOut = {
+    mode: 'cinema' as CameraMode,
+    az: 0,
+    el: 0,
+    dist: 0,
+    target: this.camTargetOut,
+    starFramed: false,
+    reduceMotion: false,
+  };
+  private actorStepScratch: {
+    id: number;
+    x: number;
+    y: number;
+    z: number;
+    yaw: number;
+    seated: boolean;
+    sleeping: boolean;
+    radius: number;
+    isMain: boolean;
+    isTreadmill: boolean;
+    energyPace: number;
+    hasLongHair?: boolean;
+    hasHairChain?: boolean;
+    hasApron?: boolean;
+    hasApronChain?: boolean;
+  }[] = [];
+  private lPosScratch = new Float32Array(32);
+  private lColScratch = new Float32Array(32);
+  private contactPosScratch = new Float32Array(48);
+  private contactAlphaScratch = new Float32Array(12);
+  private lightOrderScratch: number[] = [];
+  private lightScoreScratch: number[] = [];
+  private tieredCharsScratch: StageCharacterInput[] = [];
+  private wetness = 0;
+  private wetnessBooted = false;
+  private lastWetMinOfDay = -1;
+  private snowAccum = 0;
+  private snowBooted = false;
+  private trafficSim = new StreetTrafficSim();
+  private trafficActorsScratch: TrafficActorObstacle[] = [];
+  private deliveryFleet: DeliveryFleet | null = null;
+  private deliveryFleetKey = '';
+  private deliveryVans: VehicleBody[] = [];
+  private deliveryActorsScratch: VehicleActor[] = [];
+  private combinedCollidersScratch: BoxCollider2D[] = [];
+  private carLightsScratch: { pos: Vec3; radius: number; color: Vec3; intensity: number }[] = [];
+  private roamConfig: RoamConfig = { enabled: false, path: 'straight-block' };
+  private roamScratch: RoamSample = {
+    path: 'straight-block',
+    t: 0,
+    offsetX: 0,
+    offsetZ: 0,
+    az: 0.08,
+    el: 0.22,
+    dist: 8.2,
+  };
+  private roamOffsetX = 0;
+  private roamOffsetZ = 0;
+  private hasManualRoamOffset = false;
+  private streamRecorder: StreamRecorder;
+  private chunkRunsScratch: ChunkDrawRun[] = [];
+  private pendingGpuUpload: {
+    built: BuiltScene3D;
+    placeTitle: string;
+    bp: VenueBlueprint | null;
+    oldGpus: GpuMesh[];
+  } | null = null;
+  private gpuBytesOut = { static: 0, vol: 0, textures: 0 };
+  private readonly signTexBytes = estimateRgbaMipBytes(1536, 512);
+
   // Particle Buffer (pos3, size1, rgba4, kind1 = 9 floats per particle) + Fixed-Step Physics World
   private partVao: WebGLVertexArrayObject;
   private partVbo: WebGLBuffer;
   private partData = new Float32Array(420 * 9);
   private physics = new StagePhysicsWorld(420);
 
-  // Cached Scene
+  // Cached Scene + US-020 / H5 Smooth Scene Cut Exposure Fade
   private scene: BuiltScene3D | null = null;
   private lastSceneKey = '';
+  private sceneCutFade = 0;
 
   // Interactive Camera Orbit State
   private camMode: CameraMode = 'cinema';
@@ -334,9 +975,10 @@ export class Stage3DRenderer {
   private lastCssH = 1;
   private pickBoxes: PickBox[] = [];
 
-  // Real-World Self-Hosted Photo & RGBD GPU Texture Cache (same-origin /realview/*)
+  // Real-World Self-Hosted Photo & RGBD GPU Texture Cache (same-origin /realview/*, <= 64 MB LRU)
   private dummyTex: WebGLTexture;
-  private realTexCache = new Map<string, WebGLTexture>();
+  private realTexLru = new RealTextureLruCache<WebGLTexture>();
+  private activeTexUrlsScratch = new Set<string>();
   private realTexLoading = new Set<string>();
   private logoImgCache = new Map<string, HTMLImageElement>();
   private logoImgLoading = new Set<string>();
@@ -349,9 +991,51 @@ export class Stage3DRenderer {
   private faceMipDirty = false;
   private faceImgCache = new Map<number, HTMLImageElement>();
   private faceImgLoading = new Set<number>();
+  // 8-Layer 1024x1024x8 WebGL2 CC0 Photogrammetry Texture Arrays (`u_pbrDiffArray` unit 6, `u_pbrNorArray` unit 7) + RGBM HDRI (`u_envHdri` unit 8)
+  private pbrTexSize = 1024;
+  private pbrScratchCanvas: HTMLCanvasElement;
+  private pbrScratchCtx: CanvasRenderingContext2D | null;
+  private pbrRoughCanvas: HTMLCanvasElement;
+  private pbrRoughCtx: CanvasRenderingContext2D | null;
+  private pbrDiffArrayTex: WebGLTexture;
+  private pbrNorArrayTex: WebGLTexture;
+  private pbrDiffMask = 0;
+  private pbrNorMask = 0;
+  private pbrNorImgs: (HTMLImageElement | null)[] = new Array(8).fill(null);
+  private pbrRoughImgs: (HTMLImageElement | null)[] = new Array(8).fill(null);
+  private envHdriTex: WebGLTexture | null = null;
+  private hasEnvHdri = false;
   private disposed = false;
 
   constructor(canvas: HTMLCanvasElement) {
+    this.canvas = canvas;
+    // R1 QA hook (dormant by default): `__ragdoll('faint', 110)` in the console starts
+    // one scripted ragdoll on that channel. Nothing on the stream triggers one by itself.
+    if (typeof window !== 'undefined') {
+      (window as unknown as Record<string, unknown>).__ragdoll = (
+        kind: RagdollKind,
+        channelNumber: number,
+      ) => {
+        const id = channelNumber > 0 ? channelNumber : 1;
+        return this.physics.startRagdoll(id, kind, (Date.now() & 0xffff) + id) !== null;
+      };
+      const w = window as unknown as Record<string, unknown>;
+      w.__ragdollLegacy = (kind: RagdollKind, channelNumber: number) => {
+        const id = channelNumber > 0 ? channelNumber : 1;
+        return this.physics.startRagdoll(id, kind, (Date.now() & 0xffff) + id) !== null;
+      };
+      w.__ragdollStateLegacy = (channelNumber: number) => {
+        const rig = this.physics.ragdollFor(channelNumber);
+        return rig ? { t: rig.t, blend: rig.blend, tilt: ragdollBodyTilt(rig.up, rig.yaw) } : null;
+      };
+    }
+    const search = typeof window !== 'undefined' ? window.location.search : '';
+    this.tierOverride = search ? new URLSearchParams(search).get('perf') : null;
+    this.tierState = createInitialTierState(this.tierOverride);
+    this.shadowSize = TIER_SPECS[this.tierState.tier].shadowSize;
+    this.roamConfig = parseRoamConfig(search);
+    this.streamRecorder = new StreamRecorder(this.roamConfig);
+
     const gl = canvas.getContext('webgl2', {
       antialias: true,
       alpha: false,
@@ -405,6 +1089,36 @@ export class Stage3DRenderer {
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
+    // 8-Layer 1024x1024x8 (10 mips on T0/T1, 512x512 9 mips if MAX_TEXTURE_SIZE < 2048 or T2) CC0 Photogrammetry Arrays (Units 6 & 7)
+    const maxTexSize = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 2048;
+    this.pbrTexSize = this.tierState.tier === 'T2' || maxTexSize < 2048 ? 512 : 1024;
+    const pbrMips = this.pbrTexSize === 1024 ? 10 : 9;
+    this.pbrScratchCanvas = document.createElement('canvas');
+    this.pbrScratchCanvas.width = this.pbrTexSize;
+    this.pbrScratchCanvas.height = this.pbrTexSize;
+    this.pbrScratchCtx = this.pbrScratchCanvas.getContext('2d', { willReadFrequently: true });
+    this.pbrRoughCanvas = document.createElement('canvas');
+    this.pbrRoughCanvas.width = this.pbrTexSize;
+    this.pbrRoughCanvas.height = this.pbrTexSize;
+    this.pbrRoughCtx = this.pbrRoughCanvas.getContext('2d', { willReadFrequently: true });
+
+    const initPbrArrayTex = (): WebGLTexture => {
+      const tex = gl.createTexture()!;
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, pbrMips, gl.RGBA8, this.pbrTexSize, this.pbrTexSize, 8);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.REPEAT);
+      if (this.anisoExt && this.maxAniso > 1) {
+        gl.texParameterf(gl.TEXTURE_2D_ARRAY, this.anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, this.maxAniso);
+      }
+      return tex;
+    };
+    this.pbrDiffArrayTex = initPbrArrayTex();
+    this.pbrNorArrayTex = initPbrArrayTex();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+
     // High-Resolution Shadow Map FBO (2048x2048 DEPTH_COMPONENT24)
     this.shadowFbo = gl.createFramebuffer()!;
     this.shadowTex = gl.createTexture()!;
@@ -437,23 +1151,31 @@ export class Stage3DRenderer {
     this.signCanvas.height = 512;
     this.updateSignTexture('AI Town · Carolinas', false, '#d8ff3e', null);
 
-    // Static & Dynamic Mesh VAOs
+    // Static & Dynamic Mesh VAOs + GPU Instanced LOD2 Crowd Prototypes
     this.staticGpu = createGpuMesh(gl, false);
     this.scrollGpu = createGpuMesh(gl, false);
     this.scrollVolGpu = createGpuMesh(gl, false);
     this.volGpu = createGpuMesh(gl, false);
     this.dynGpu = createGpuMesh(gl, true);
+    this.crowdInstancer = new Lod2CrowdGpuInstancer(gl);
 
-    // Story I1: ?perf=1 shows a fixed readout of the frame-budget counters.
-    if (typeof document !== 'undefined' && new URLSearchParams(window.location.search).get('perf') === '1') {
+    // Story I1 + RS-101/RS-102 + W-S2: ?perf=1|tier* or ?roam=1 shows live HUD telemetry.
+    const showPerfHud =
+      typeof document !== 'undefined' &&
+      (Boolean(this.tierOverride) || this.roamConfig.enabled);
+    if (showPerfHud) {
       const chip = document.createElement('div');
       chip.style.cssText =
         'position:fixed;left:10px;bottom:10px;z-index:2000;pointer-events:none;' +
-        'font:11px/1.5 ui-monospace,Menlo,monospace;color:#d8ff3e;background:rgba(8,10,12,0.78);' +
+        'font:11px/1.45 ui-monospace,Menlo,monospace;color:#d8ff3e;background:rgba(8,10,12,0.82);' +
         'border:1px solid rgba(216,255,62,0.35);border-radius:6px;padding:6px 9px;white-space:pre;';
       document.body.appendChild(chip);
       this.perfChip = chip;
     }
+
+    // Kick off async preload of all 8 self-hosted CC0 Poly Haven photogrammetry layers + real /world/hdri/env.hdr IBL.
+    this.preloadPbrArrays();
+    this.preloadEnvHdri();
 
     // Particle VAO/VBO
     this.partVao = gl.createVertexArray()!;
@@ -473,15 +1195,55 @@ export class Stage3DRenderer {
   }
 
   resize(cssWidth: number, cssHeight: number, dpr: number): void {
-    const w = Math.max(2, Math.round(cssWidth * dpr));
-    const h = Math.max(2, Math.round(cssHeight * dpr));
     this.lastCssW = Math.max(1, cssWidth);
     this.lastCssH = Math.max(1, cssHeight);
-    this.dpr = dpr;
+    this.rawDpr = Math.max(0.5, dpr);
+    this.applyEffectiveViewport();
+  }
+
+  private applyEffectiveViewport(): void {
+    const maxDpr = TIER_SPECS[this.tierState.tier].maxDpr;
+    const effDpr = Math.min(this.rawDpr, maxDpr);
+    const w = Math.max(2, Math.round(this.lastCssW * effDpr));
+    const h = Math.max(2, Math.round(this.lastCssH * effDpr));
+    this.dpr = effDpr;
+    if (this.canvas.width !== w) this.canvas.width = w;
+    if (this.canvas.height !== h) this.canvas.height = h;
     if (w === this.width && h === this.height && this.fboReady) return;
     this.width = w;
     this.height = h;
     this.rebuildPostFbos();
+  }
+
+  private ensureShadowMapSize(targetSize: number): void {
+    if (this.shadowSize === targetSize) return;
+    this.shadowSize = targetSize;
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.DEPTH_COMPONENT24,
+      targetSize,
+      targetSize,
+      0,
+      gl.DEPTH_COMPONENT,
+      gl.UNSIGNED_INT,
+      null,
+    );
+    gl.bindTexture(gl.TEXTURE_2D, null);
+  }
+
+  private uLoc(prog: WebGLProgram, name: string): WebGLUniformLocation | null {
+    let map = this.uLocCache.get(prog);
+    if (!map) {
+      map = new Map();
+      this.uLocCache.set(prog, map);
+    }
+    if (map.has(name)) return map.get(name) ?? null;
+    const loc = this.gl.getUniformLocation(prog, name);
+    map.set(name, loc);
+    return loc;
   }
 
   private rebuildPostFbos(): void {
@@ -492,6 +1254,7 @@ export class Stage3DRenderer {
       if (this.msaaDepthRbo) gl.deleteRenderbuffer(this.msaaDepthRbo);
       if (this.sceneFbo) gl.deleteFramebuffer(this.sceneFbo);
       if (this.sceneColorTex) gl.deleteTexture(this.sceneColorTex);
+      if (this.sceneNormRoughTex) gl.deleteTexture(this.sceneNormRoughTex);
       if (this.sceneDepthTex) gl.deleteTexture(this.sceneDepthTex);
       if (this.sceneDepthRbo) gl.deleteRenderbuffer(this.sceneDepthRbo);
       if (this.aoFboA) gl.deleteFramebuffer(this.aoFboA);
@@ -507,6 +1270,7 @@ export class Stage3DRenderer {
       this.msaaDepthRbo = null;
       this.sceneFbo = null;
       this.sceneColorTex = null;
+      this.sceneNormRoughTex = null;
       this.sceneDepthTex = null;
       this.sceneDepthRbo = null;
       this.aoFboA = null;
@@ -518,11 +1282,12 @@ export class Stage3DRenderer {
       this.bloomFboB = null;
       this.bloomTexB = null;
       this.useMsaa = false;
+      this.hasSceneMrt = false;
       this.aoReady = false;
     };
     destroy();
 
-    const makeColorTex = (w: number, h: number, hdr: boolean): WebGLTexture => {
+    const makeColorTex = (w: number, h: number, hdr: boolean, nearest = false): WebGLTexture => {
       const tex = gl.createTexture()!;
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.texImage2D(
@@ -536,8 +1301,9 @@ export class Stage3DRenderer {
         hdr ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE,
         null,
       );
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      const flt = nearest ? gl.NEAREST : gl.LINEAR;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, flt);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, flt);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       return tex;
@@ -557,15 +1323,22 @@ export class Stage3DRenderer {
     const tryInit = (hdr: boolean): boolean => {
       this.sceneFbo = gl.createFramebuffer()!;
       this.sceneColorTex = makeColorTex(this.width, this.height, hdr);
+      this.sceneNormRoughTex = makeColorTex(this.width, this.height, false, true);
       this.sceneDepthTex = makeDepthTex(this.width, this.height);
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneFbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.sceneColorTex, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, this.sceneNormRoughTex, 0);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.sceneDepthTex, 0);
       let okScene = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
       let hasDepthTex = okScene;
+      this.hasSceneMrt = okScene;
 
       if (!okScene) {
-        // Fallback to standard depth renderbuffer if DEPTH_COMPONENT24 texture attachment unsupported
+        // Fallback if MRT or DEPTH_COMPONENT24 texture attachment is unsupported on legacy driver
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, null, 0);
+        gl.deleteTexture(this.sceneNormRoughTex);
+        this.sceneNormRoughTex = null;
+        this.hasSceneMrt = false;
         gl.deleteTexture(this.sceneDepthTex);
         this.sceneDepthTex = null;
         this.sceneDepthRbo = gl.createRenderbuffer()!;
@@ -576,9 +1349,10 @@ export class Stage3DRenderer {
         hasDepthTex = false;
       }
 
-      // Attempt 4x Hardware MSAA Multisampled Scene Renderbuffer FBO for razor-smooth edges!
+      // Render directly into sceneFbo when hardware depth + MRT are active (avoids ANGLE/Metal multisample depth blit failure!)
+      this.useMsaa = false;
       const maxSamples = Math.min(4, Number(gl.getParameter(gl.MAX_SAMPLES)) || 0);
-      if (okScene && maxSamples >= 2) {
+      if (okScene && !hasDepthTex && maxSamples >= 2) {
         this.msaaSceneFbo = gl.createFramebuffer()!;
         this.msaaColorRbo = gl.createRenderbuffer()!;
         this.msaaDepthRbo = gl.createRenderbuffer()!;
@@ -616,20 +1390,27 @@ export class Stage3DRenderer {
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.bloomTexB, 0);
       const okB = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
 
-      // Half-res SSAO Ping-Pong FBOs (when hardware depth texture is available)
+      // Half-res Combined SSR (.rgb) + Dual-Scale GTAO (.a) Ping-Pong FBOs (RGBA16F when hdr, fallback RGBA8)
       if (hasDepthTex) {
-        this.aoFboA = gl.createFramebuffer()!;
-        this.aoTexA = makeColorTex(this.bloomW, this.bloomH, false);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.aoFboA);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.aoTexA, 0);
-        const okAoA = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+        const initAoPair = (aoHdr: boolean): boolean => {
+          if (this.aoFboA) gl.deleteFramebuffer(this.aoFboA);
+          if (this.aoTexA) gl.deleteTexture(this.aoTexA);
+          if (this.aoFboB) gl.deleteFramebuffer(this.aoFboB);
+          if (this.aoTexB) gl.deleteTexture(this.aoTexB);
+          this.aoFboA = gl.createFramebuffer()!;
+          this.aoTexA = makeColorTex(this.bloomW, this.bloomH, aoHdr);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.aoFboA);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.aoTexA, 0);
+          const okAoA = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
 
-        this.aoFboB = gl.createFramebuffer()!;
-        this.aoTexB = makeColorTex(this.bloomW, this.bloomH, false);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, this.aoFboB);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.aoTexB, 0);
-        const okAoB = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
-        this.aoReady = okAoA && okAoB;
+          this.aoFboB = gl.createFramebuffer()!;
+          this.aoTexB = makeColorTex(this.bloomW, this.bloomH, aoHdr);
+          gl.bindFramebuffer(gl.FRAMEBUFFER, this.aoFboB);
+          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.aoTexB, 0);
+          const okAoB = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE;
+          return okAoA && okAoB;
+        };
+        this.aoReady = (hdr && initAoPair(true)) || initAoPair(false);
       }
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
@@ -878,18 +1659,26 @@ export class Stage3DRenderer {
 
   zoomBy(deltaY: number): void {
     const cam = this.scene?.defaultCam;
+    if (!this.userOrbited) {
+      this.targetDist = this.dist;
+      this.targetAz = this.az;
+      this.targetEl = this.el;
+    }
     this.userOrbited = true;
-    this.targetDist = clamp(this.targetDist + deltaY * 0.0045, cam?.minDist ?? 4.2, cam?.maxDist ?? 13.0);
+    const minDist = Math.min(cam?.minDist ?? 2.0, 2.0);
+    const maxDist = Math.max(cam?.maxDist ?? 16.0, 16.0);
+    this.targetDist = clamp(this.targetDist + deltaY * 0.0045, minDist, maxDist);
   }
 
-  setCameraMode(mode: CameraMode): void {
+  setCameraMode(mode: CameraMode = 'cinema'): void {
     this.camMode = mode;
     this.userOrbited = false;
     const base = this.scene?.defaultCam;
     if (!base) return;
     if (mode === 'cinema') {
       this.targetAz = base.azimuth;
-      this.targetEl = base.elevation;
+      // H6: keep indoor lens above furniture height while preserving low Steadicam horizon framing outdoors!
+      this.targetEl = this.scene?.isOutdoor ? base.elevation : Math.max(base.elevation, 0.25);
       this.targetDist = base.distance;
     } else if (mode === 'diorama') {
       this.targetAz = 0.36;
@@ -903,7 +1692,51 @@ export class Stage3DRenderer {
   }
 
   resetCamera(): void {
+    this.roamOffsetX = 0;
+    this.roamOffsetZ = 0;
+    this.hasManualRoamOffset = false;
     this.setCameraMode('cinema');
+  }
+
+  /**
+   * W-S13: Set viewer walk offset `(dx, dz)` relative to the scene's default camera target,
+   * clamped cleanly against `sc.colliders` and `sc.roomBounds`.
+   */
+  setRoamTargetOffset(dx: number, dz: number): void {
+    if (!Number.isFinite(dx) || !Number.isFinite(dz)) return;
+    this.hasManualRoamOffset = true;
+    const sc = this.scene;
+    if (!sc) {
+      this.roamOffsetX = dx;
+      this.roamOffsetZ = dz;
+      return;
+    }
+    const bt = sc.defaultCam.target;
+    const [cx, cz] = clampRoamPosition(bt[0] + dx, bt[2] + dz, sc.colliders, sc.roomBounds);
+    this.roamOffsetX = cx - bt[0];
+    this.roamOffsetZ = cz - bt[2];
+  }
+
+  /** W-S13: Read current collider-clamped viewer walk offset `[dx, dz]`. */
+  getRoamTargetOffset(): [number, number] {
+    return [this.roamOffsetX, this.roamOffsetZ];
+  }
+
+  getCameraAzimuth(): number {
+    return this.az;
+  }
+
+  panBy(screenDx: number, screenDy: number): void {
+    this.userOrbited = true;
+    const { worldDx, worldDz } = computeFreeCameraGroundPan(
+      screenDx,
+      screenDy,
+      this.az,
+      this.targetDist,
+      44,
+      Math.max(1, this.lastCssH),
+    );
+    this.setRoamTargetOffset(this.roamOffsetX + worldDx, this.roamOffsetZ + worldDz);
   }
 
   raycastNpc(cssX: number, cssY: number): { ch: number; name: string } | null {
@@ -927,20 +1760,192 @@ export class Stage3DRenderer {
     const gl = this.gl;
     const frameT0 = nowMs();
     const isOutdoorPreview = input.kind === 'street' || input.kind === 'park' || input.kind === 'attraction';
-    const sky = computeSkyState(input.minOfDay, input.isRaining, isOutdoorPreview);
+    const sky = computeSkyState(
+      input.minOfDay,
+      input.isRaining,
+      isOutdoorPreview,
+      seasonForHub(input.hubSlug),
+    );
     const bp = input.realLoc?.blueprint ?? null;
+    const snowing = isOutdoorPreview && isSnowingWeather(input.tempF, input.weatherCode);
 
-    // Rebuild static scene geometry only when venue / daylight regime / resident layout / real blueprint changes!
-    const dayBucket = sky.daylight < 0.28 ? 0 : sky.daylight < 0.62 ? 1 : 2;
+    // RS-103 (J3): smooth night-lamp curve [0..1] over sky.daylight 0.68 -> 0.28 (zero geometry pop!).
+    const nightT = clamp((0.68 - sky.daylight) / (0.68 - 0.28), 0, 1);
+    const nightLamps = nightT * nightT * (3 - 2 * nightT);
+
+    // RS-119 (M4) + RS-109 (M1): stateful surface wetness & winter snow accumulation [0..1].
+    if (!this.wetnessBooted) {
+      this.wetnessBooted = true;
+      if (input.isRaining) this.wetness = 0.65;
+    }
+    if (!this.snowBooted) {
+      this.snowBooted = true;
+      if (snowing) this.snowAccum = 0.35;
+    }
+    const simMinDelta =
+      this.lastWetMinOfDay >= 0 ? (input.minOfDay - this.lastWetMinOfDay + 1440) % 1440 : 0;
+    this.lastWetMinOfDay = input.minOfDay;
+    const wetElapsedMin = simMinDelta > 1.5 && simMinDelta <= 120 ? simMinDelta : input.dt / 60;
+    this.wetness = clamp(this.wetness + wetElapsedMin * (input.isRaining ? 0.08 : -0.04), 0, 1);
+    this.snowAccum = clamp(this.snowAccum + wetElapsedMin * (snowing ? 0.01 : -0.02), 0, 1);
+
+    // RS-102 (J2): enforce current quality tier viewport DPR & shadow map resolution.
+    const tierSpec = TIER_SPECS[this.tierState.tier];
+    this.applyEffectiveViewport();
+    this.ensureShadowMapSize(tierSpec.shadowSize);
+
+    // EN2: Circadian & venue-hours curtain state (always 'open' outdoors so street scenes never rebuild on dawn/dusk!).
+    let mainSleeping = false;
+    let mainBedPrep = false;
+    for (let i = 0; i < input.characters.length; i++) {
+      const c = input.characters[i];
+      if (c.isMain) {
+        const moodL = (c.vitalsMood ?? '').toLowerCase();
+        mainSleeping = c.pose === 'sleep' || moodL === 'asleep';
+        mainBedPrep =
+          c.pose === 'get_ready_bed' ||
+          c.pose === 'read_in_bed' ||
+          moodL === 'sleepy' ||
+          moodL === 'drowsy';
+        break;
+      }
+    }
+    const curtainState = curtainStateFor({
+      kind: input.kind,
+      residentIdx: input.residentIdx,
+      minOfDay: input.minOfDay,
+      sleeping: mainSleeping,
+      bedtimePrep: mainBedPrep,
+    });
+
+    // RS-103 (J3): dayBucket removed from sceneKey so dawn/dusk transitions NEVER rebuild static geometry!
+    // All 1,620 residents receive their own unique home scene key (`input.residentIdx`).
     const realKey = input.realLoc
       ? `${input.realLoc.place?.id || input.realLoc.hub.slug}|${bp?.key ?? ''}|${input.realLoc.neighborBuildings.length}`
       : '0';
-    const sceneKey = `${input.kind}|${input.hubSlug}|${input.residentIdx % 3}|${dayBucket}|${input.isRaining ? 1 : 0}|${realKey}`;
-    if (sceneKey !== this.lastSceneKey || !this.scene) {
-      this.lastSceneKey = sceneKey;
+    const sceneKey = `${input.kind}|${input.hubSlug}|${input.residentIdx}|${input.isRaining ? 1 : 0}|${curtainState}|${realKey}`;
+    if (this.sceneCutFade > 0) {
+      this.sceneCutFade = input.reduceMotion
+        ? 0
+        : Math.max(0, this.sceneCutFade - Math.max(0, input.dt) / 0.32);
+    }
+    // RS-121 / J4: Flush Frame N+1 deferred secondary GPU uploads + old-VBO disposal
+    if (this.pendingGpuUpload && sceneKey === this.lastSceneKey && this.scene) {
+      const pending = this.pendingGpuUpload;
+      this.pendingGpuUpload = null;
+      const pBuilt = pending.built;
+      uploadGpuMesh(gl, this.volGpu, pBuilt.volumetricMesh, false);
+      if (pBuilt.scrollMesh) {
+        if (pBuilt.isOutdoor) {
+          const sp = partitionMeshChunks(pBuilt.scrollMesh, 2048);
+          uploadGpuMesh(gl, this.scrollGpu, sp.mesh, false, sp.chunks);
+        } else {
+          uploadGpuMesh(gl, this.scrollGpu, pBuilt.scrollMesh, false);
+        }
+      } else {
+        this.scrollGpu.indexCount = 0;
+        this.scrollGpu.byteSize = 0;
+        this.scrollGpu.chunks = undefined;
+      }
+      if (pBuilt.scrollVolumetricMesh) {
+        uploadGpuMesh(gl, this.scrollVolGpu, pBuilt.scrollVolumetricMesh, false);
+      } else {
+        this.scrollVolGpu.indexCount = 0;
+        this.scrollVolGpu.byteSize = 0;
+      }
+      this.updateSignTexture(pending.placeTitle, pBuilt.signIsNeon, pBuilt.signAccent, pending.bp);
+      for (let i = 0; i < pending.oldGpus.length; i++) {
+        deleteGpuMesh(gl, pending.oldGpus[i]);
+      }
+    }
+
+    let sceneRebuilt = false;
+    const commitBuiltScene = (built: BuiltScene3D, deferSecondary: boolean) => {
+      this.scene = built;
+      this.smoothOutdoorShadowSpan = 0;
+      if (input.isRaining && this.wetness < 0.65) {
+        this.wetness = 0.65;
+      }
       this.physics.resetScene();
-      // Cached actor meshes are venue-specific (layout, props, face slots).
+      this.trafficSim.reset();
+      this.deliveryFleet = null;
+      this.deliveryFleetKey = '';
+      this.deliveryVans.length = 0;
       this.clearActorCache();
+      const staticPart = built.isOutdoor ? partitionMeshChunks(built.staticMesh, 2048) : null;
+      if (deferSecondary) {
+        const oldGpus = [this.staticGpu, this.volGpu, this.scrollGpu, this.scrollVolGpu];
+        this.staticGpu = createGpuMesh(gl, false);
+        this.volGpu = createGpuMesh(gl, false);
+        this.scrollGpu = createGpuMesh(gl, false);
+        this.scrollVolGpu = createGpuMesh(gl, false);
+        if (staticPart) {
+          uploadGpuMesh(gl, this.staticGpu, staticPart.mesh, false, staticPart.chunks);
+        } else {
+          uploadGpuMesh(gl, this.staticGpu, built.staticMesh, false);
+        }
+        this.pendingGpuUpload = {
+          built,
+          placeTitle: input.placeTitle,
+          bp,
+          oldGpus,
+        };
+      } else {
+        if (staticPart) {
+          uploadGpuMesh(gl, this.staticGpu, staticPart.mesh, false, staticPart.chunks);
+        } else {
+          uploadGpuMesh(gl, this.staticGpu, built.staticMesh, false);
+        }
+        uploadGpuMesh(gl, this.volGpu, built.volumetricMesh, false);
+        if (built.scrollMesh) {
+          if (built.isOutdoor) {
+            const sp = partitionMeshChunks(built.scrollMesh, 2048);
+            uploadGpuMesh(gl, this.scrollGpu, sp.mesh, false, sp.chunks);
+          } else {
+            uploadGpuMesh(gl, this.scrollGpu, built.scrollMesh, false);
+          }
+        } else {
+          this.scrollGpu.indexCount = 0;
+          this.scrollGpu.byteSize = 0;
+          this.scrollGpu.chunks = undefined;
+        }
+        if (built.scrollVolumetricMesh) {
+          uploadGpuMesh(gl, this.scrollVolGpu, built.scrollVolumetricMesh, false);
+        } else {
+          this.scrollVolGpu.indexCount = 0;
+          this.scrollVolGpu.byteSize = 0;
+        }
+      }
+      if (!this.userOrbited) {
+        this.setCameraMode(this.camMode);
+        this.az = this.targetAz;
+        this.el = this.targetEl;
+        this.dist = this.targetDist;
+        this.camTarget = [built.defaultCam.target[0], built.defaultCam.target[1], built.defaultCam.target[2]];
+        this.physics.resetCameraSpring();
+      }
+    };
+
+    const deferredScene = this.sceneSwap.pollCommit();
+    if (deferredScene) {
+      sceneRebuilt = true;
+      commitBuiltScene(deferredScene, false);
+    }
+
+    if (sceneKey !== this.lastSceneKey || !this.scene) {
+      if (this.pendingGpuUpload) {
+        for (let i = 0; i < this.pendingGpuUpload.oldGpus.length; i++) {
+          deleteGpuMesh(gl, this.pendingGpuUpload.oldGpus[i]);
+        }
+        this.pendingGpuUpload = null;
+      }
+      this.sceneSwap.clear();
+      const hadExistingScene = this.scene !== null;
+      if (!input.reduceMotion && this.frameNo > 2) {
+        this.sceneCutFade = 1.0;
+      }
+      this.lastSceneKey = sceneKey;
+      const buildSceneT0 = nowMs();
       const built = buildScene3D({
         kind: input.kind,
         hubSlug: input.hubSlug,
@@ -948,30 +1953,42 @@ export class Stage3DRenderer {
         daylight: sky.daylight,
         isRaining: input.isRaining,
         realLoc: input.realLoc,
+        minOfDay: input.minOfDay,
+        curtainState,
       });
-      this.scene = built;
-      uploadGpuMesh(gl, this.staticGpu, built.staticMesh, false);
-      uploadGpuMesh(gl, this.volGpu, built.volumetricMesh, false);
-      if (built.scrollMesh) {
-        uploadGpuMesh(gl, this.scrollGpu, built.scrollMesh, false);
-      } else {
-        this.scrollGpu.indexCount = 0;
-      }
-      if (built.scrollVolumetricMesh) {
-        uploadGpuMesh(gl, this.scrollVolGpu, built.scrollVolumetricMesh, false);
-      } else {
-        this.scrollVolGpu.indexCount = 0;
-      }
-      if (!this.userOrbited) {
-        this.setCameraMode(this.camMode);
-        this.az = this.targetAz;
-        this.el = this.targetEl;
-        this.dist = this.targetDist;
-      }
+      const sceneBuildMs = nowMs() - buildSceneT0;
+      sceneRebuilt = true;
+      commitBuiltScene(built, shouldDeferSecondarySceneUpload(hadExistingScene, sceneBuildMs));
     }
 
-    const sc = this.scene;
-    this.updateSignTexture(input.placeTitle, sc.signIsNeon, sc.signAccent, bp);
+    const sc = this.scene!;
+    if (!this.pendingGpuUpload) {
+      this.updateSignTexture(input.placeTitle, sc.signIsNeon, sc.signAccent, bp);
+    }
+
+    // RS-102 (J2): cap active actor inputs to BUDGET.crowdByTier[tier] (preserving main + direct neighbors first).
+    const tieredChars = this.tieredCharsScratch;
+    tieredChars.length = 0;
+    const maxNonMain = Math.max(1, tierSpec.maxCrowd - 1);
+    let nonMainKept = 0;
+    for (let i = 0; i < input.characters.length; i++) {
+      const c = input.characters[i];
+      if (!c.isMain && !c.incidental && nonMainKept < maxNonMain) {
+        tieredChars.push(c);
+        nonMainKept++;
+      }
+    }
+    for (let i = 0; i < input.characters.length; i++) {
+      const c = input.characters[i];
+      if (!c.isMain && c.incidental && nonMainKept < maxNonMain) {
+        tieredChars.push(c);
+        nonMainKept++;
+      }
+    }
+    for (let i = 0; i < input.characters.length; i++) {
+      const c = input.characters[i];
+      if (c.isMain) tieredChars.push(c);
+    }
 
     // Resolve autonomous character positions first so Close camera smoothly frames the star resident!
     const actors = resolveSceneActors(
@@ -983,26 +2000,169 @@ export class Stage3DRenderer {
         reduceMotion: input.reduceMotion,
         crowdAllowed: input.crowdAllowed,
         isRaining: input.isRaining,
+        crowdBudget: tierSpec.maxCrowd,
       },
-      input.characters,
+      tieredChars,
     );
 
-    // Step stateful 60Hz actor steering, furniture AABB collisions, zero-slide gait & Verlet secondary springs!
+    // RS-117 (O3) + RS-124 (O4): Step street traffic (parked curb cars + cruising lane cars with 3.5m braking)
+    // and merge vehicle colliders into activeColliders before stepping actor physics!
+    let streetCars: StreetCar[] | null = null;
+    let streetAnchorX = 0;
+    let carHeadlights = false;
+    this.deliveryVans.length = 0;
+    let activeColliders: BoxCollider2D[] = sc.colliders;
+    const carLights = this.carLightsScratch;
+    carLights.length = 0;
+    if (sc.kind === 'street') {
+      const tActors = this.trafficActorsScratch;
+      tActors.length = actors.length;
+      for (let i = 0; i < actors.length; i++) {
+        const a = actors[i];
+        const prevObs = tActors[i];
+        if (prevObs) {
+          prevObs.x = a.x;
+          prevObs.z = a.z;
+          prevObs.radius = a.capsuleRadius;
+        } else {
+          tActors[i] = { x: a.x, z: a.z, radius: a.capsuleRadius };
+        }
+      }
+      carHeadlights = nightLamps > 0.25 || input.isRaining;
+      streetCars = this.trafficSim.step({
+        t: input.t,
+        dt: input.reduceMotion ? 0 : input.isRaining ? input.dt * 0.8 : input.dt,
+        anchorX: this.camTarget[0],
+        seed: bp?.key || input.hubSlug,
+        actors: tActors,
+        headlightsOn: carHeadlights,
+        wetness: this.wetness,
+        snowAccum: this.snowAccum,
+      });
+      // Q1: delivery runs on the authored lane, kept in block-local metres and shifted to the
+      // camera anchor here so a van keeps its dock as the street scrolls.
+      streetAnchorX = this.camTarget[0];
+      if (sc.street && sc.street.lanes.length > 0) {
+        const spec = sc.street.lanes[0];
+        const key = `${spec.id}:${spec.docks.join(',')}`;
+        if (!this.deliveryFleet || this.deliveryFleetKey !== key) {
+          this.deliveryFleet = new DeliveryFleet({
+            lane: buildStreetLane(spec),
+            docks: spec.docks.map((x) => dockArcLength(spec, x)),
+            seed: hashSeed(spec.id),
+          });
+          this.deliveryFleetKey = key;
+        }
+        if (!input.reduceMotion) {
+          const localActors = this.deliveryActorsScratch;
+          localActors.length = tActors.length;
+          for (let i = 0; i < tActors.length; i++) {
+            const a = tActors[i];
+            const prev = localActors[i];
+            if (prev) {
+              prev.x = a.x - streetAnchorX;
+              prev.z = a.z;
+              prev.radius = a.radius;
+            } else {
+              localActors[i] = { x: a.x - streetAnchorX, z: a.z, radius: a.radius };
+            }
+          }
+          const vans = this.deliveryFleet.step(input.dt, localActors);
+          for (let i = 0; i < vans.length; i++) this.deliveryVans.push(vans[i]);
+        }
+      }
+
+      const merged = this.combinedCollidersScratch;
+      merged.length = 0;
+      for (let i = 0; i < sc.colliders.length; i++) merged.push(sc.colliders[i]);
+      for (let i = 0; i < streetCars.length; i++) {
+        const car = streetCars[i];
+        merged.push(car.collider);
+        if (car.headlightsOn && car.role === 'cruising') {
+          const beamInt = 1.25 * Math.max(nightLamps, input.isRaining ? 0.55 : 0);
+          if (beamInt > 0.05) {
+            carLights.push({
+              pos: [car.x + car.dir * (car.halfLength + 1.4), 0.72, car.z],
+              radius: 6.5,
+              color: [1.0, 0.95, 0.82],
+              intensity: beamInt,
+            });
+          }
+        }
+      }
+      for (let i = 0; i < this.deliveryVans.length; i++) {
+        const col = vehicleCollider(this.deliveryVans[i]);
+        merged.push({
+          minX: col.minX + streetAnchorX,
+          maxX: col.maxX + streetAnchorX,
+          minZ: col.minZ,
+          maxZ: col.maxZ,
+          tag: col.tag,
+          layer: col.layer,
+        });
+      }
+      activeColliders = merged;
+    }
+
+    // Step stateful 60Hz actor steering, furniture/vehicle AABB collisions, zero-slide gait & Verlet secondary springs!
+    const stepArr = this.actorStepScratch;
+    stepArr.length = actors.length;
+    for (let i = 0; i < actors.length; i++) {
+      const a = actors[i];
+      const dnaForCloth = resolveCharacterDna({
+        channelNumber: a.input.channelNumber,
+        idx: a.input.idx,
+        name: a.input.name,
+        traits: a.input.traits,
+      });
+      const sil = dnaForCloth.hairSilhouette;
+      const hasLongHair =
+        sil === 'wavy_lob' ||
+        sil === 'long_straight' ||
+        sil === 'long_wavy' ||
+        sil === 'ponytail' ||
+        sil === 'curly_coils';
+      const hasClothChain = Boolean(a.isApron || (sc.isOutdoor && (input.tempF ?? 65) < 48));
+      const prev = stepArr[i];
+      if (prev) {
+        prev.id = a.input.channelNumber || a.input.idx + 1;
+        prev.x = a.x;
+        prev.y = a.y;
+        prev.z = a.z;
+        prev.yaw = a.yaw;
+        prev.seated = a.seatHeight !== undefined;
+        prev.sleeping = Boolean(a.sleeping || a.readingInBed);
+        prev.radius = a.capsuleRadius;
+        prev.isMain = a.input.isMain;
+        prev.isTreadmill = a.pose === 'treadmill_run';
+        prev.energyPace = a.energyPace;
+        prev.hasLongHair = hasLongHair;
+        prev.hasHairChain = hasLongHair;
+        prev.hasApron = Boolean(a.isApron);
+        prev.hasApronChain = hasClothChain;
+      } else {
+        stepArr[i] = {
+          id: a.input.channelNumber || a.input.idx + 1,
+          x: a.x,
+          y: a.y,
+          z: a.z,
+          yaw: a.yaw,
+          seated: a.seatHeight !== undefined,
+          sleeping: Boolean(a.sleeping || a.readingInBed),
+          radius: a.capsuleRadius,
+          isMain: a.input.isMain,
+          isTreadmill: a.pose === 'treadmill_run',
+          energyPace: a.energyPace,
+          hasLongHair,
+          hasHairChain: hasLongHair,
+          hasApron: Boolean(a.isApron),
+          hasApronChain: hasClothChain,
+        };
+      }
+    }
     const physMap = this.physics.stepActors(
-      actors.map((a) => ({
-        id: a.input.channelNumber || a.input.idx + 1,
-        x: a.x,
-        y: a.y,
-        z: a.z,
-        yaw: a.yaw,
-        seated: a.seatHeight !== undefined,
-        sleeping: a.sleeping || a.readingInBed,
-        radius: a.capsuleRadius, // G2: capsule radius from build width
-        isMain: a.input.isMain, // G3: main resident 3× mass — incidental NPCs yield
-        isTreadmill: a.pose === 'treadmill_run',
-        energyPace: a.energyPace,
-      })),
-      sc.colliders,
+      stepArr,
+      activeColliders,
       sc.roomBounds,
       input.dt,
       input.windMph,
@@ -1012,8 +2172,64 @@ export class Stage3DRenderer {
 
     const baseTarget = sc.defaultCam.target;
     let desiredTarget: Vec3 = [baseTarget[0], baseTarget[1], baseTarget[2]];
-    if (sc.kind === 'street' && !this.userOrbited) {
-      const star = actors.find((a) => a.input.isMain);
+    // H6: framing distance override for cinema/close (null → keep the mode preset).
+    let framingDist: number | null = null;
+    // H6: star height via the same FaceDNA the mesh builder uses (cached lookup).
+    const framingStar = !this.userOrbited ? actors.find((a) => a.input.isMain) : undefined;
+    let starWorldPos: Vec3 = [baseTarget[0], baseTarget[1], baseTarget[2]];
+    let starHeight = 1.7;
+    if (framingStar) {
+      const fch = framingStar.input;
+      const fsp = physMap.get(fch.channelNumber || fch.idx + 1);
+      starWorldPos = [
+        fsp ? fsp.x : framingStar.x,
+        fsp ? fsp.y : framingStar.y,
+        fsp ? fsp.z : framingStar.z,
+      ];
+      starHeight = resolveCharacterDna({
+        channelNumber: fch.channelNumber,
+        idx: fch.idx,
+        name: fch.name,
+        traits: fch.traits,
+      }).heightM;
+    } else {
+      const mainAny = actors.find((a) => a.input.isMain);
+      if (mainAny) {
+        const msp = physMap.get(mainAny.input.channelNumber || mainAny.input.idx + 1);
+        starWorldPos = [msp ? msp.x : mainAny.x, msp ? msp.y : mainAny.y, msp ? msp.z : mainAny.z];
+      }
+    }
+
+    const manualRoam = this.hasManualRoamOffset;
+    const roamActive = manualRoam || (this.roamConfig.enabled && !this.userOrbited);
+    const groundFn =
+      (sc as BuiltScene3D & { groundYAt?: (x: number, z: number) => number }).groundYAt ?? sc.groundAt;
+    const eyeLift = Math.max(1.25, baseTarget[1] - sc.mainPos[1]);
+    let roamSample: RoamSample | null = null;
+    if (manualRoam) {
+      const [cx, cz] = clampRoamPosition(
+        baseTarget[0] + this.roamOffsetX,
+        baseTarget[2] + this.roamOffsetZ,
+        activeColliders,
+        sc.roomBounds,
+      );
+      this.roamOffsetX = cx - baseTarget[0];
+      this.roamOffsetZ = cz - baseTarget[2];
+      const gy = groundFn ? groundFn(cx, cz) : sc.mainPos[1];
+      desiredTarget = [cx, gy + eyeLift, cz];
+    } else if (roamActive) {
+      roamSample = sampleRoamPath(this.roamConfig.path, input.t, this.roamScratch);
+      const [cx, cz] = clampRoamPosition(
+        baseTarget[0] + roamSample.offsetX,
+        baseTarget[2] + roamSample.offsetZ,
+        activeColliders,
+        sc.roomBounds,
+      );
+      const gy = groundFn ? groundFn(cx, cz) : sc.mainPos[1];
+      desiredTarget = [cx, gy + eyeLift + 0.05, cz];
+      framingDist = roamSample.dist;
+    } else if (sc.kind === 'street' && !this.userOrbited) {
+      const star = framingStar;
       if (star) {
         const sp = physMap.get(star.input.channelNumber || star.input.idx + 1);
         const sx = sp ? sp.x : star.x;
@@ -1021,17 +2237,17 @@ export class Stage3DRenderer {
         const sz = sp ? sp.z : star.z;
         desiredTarget = [
           sx,
-          sy + (this.camMode === 'close' ? 1.32 : 1.38),
+          sy + (this.camMode === 'close' ? 1.32 : 1.52),
           this.camMode === 'close' ? clamp(sz, -2.2, 1.3) : baseTarget[2],
         ];
       }
-    } else if (this.camMode === 'close' && !this.userOrbited) {
-      const star = actors.find((a) => a.input.isMain);
-      if (star) {
-        const sp = physMap.get(star.input.channelNumber || star.input.idx + 1);
-        const sx = sp ? sp.x : star.x;
-        const sy = sp ? sp.y : star.y;
-        const sz = sp ? sp.z : star.z;
+    } else if (!this.userOrbited && framingStar) {
+      const star = framingStar;
+      const sp = physMap.get(star.input.channelNumber || star.input.idx + 1);
+      const sx = sp ? sp.x : star.x;
+      const sy = sp ? sp.y : star.y;
+      const sz = sp ? sp.z : star.z;
+      if (this.camMode === 'close') {
         if ((star.sleeping || star.readingInBed) && sc.sleepSpot) {
           desiredTarget = [
             clamp(sc.sleepSpot.x, -3.6, 3.6),
@@ -1039,19 +2255,46 @@ export class Stage3DRenderer {
             clamp(sc.sleepSpot.z, -2.0, 1.2),
           ];
         } else {
-          desiredTarget = [
-            clamp(sx, -3.8, 3.8),
-            sy + (star.seatHeight ? 1.04 : 1.32),
-            clamp(sz, -2.2, 1.3),
-          ];
+          // H6: Close frames head + shoulders — head height 25 % of frame (22–28 % band).
+          const f = cameraFramingGoal('close', starHeight, sy, star.seatHeight !== undefined);
+          desiredTarget = [clamp(sx, -3.8, 3.8), f.targetY, clamp(sz, -2.2, 1.3)];
+          framingDist = f.dist;
         }
+      } else if (this.camMode === 'cinema') {
+        // H6: Cinema frames the main actor at 45 % of frame height with 1.2 m headroom
+        // instead of parking the target at the static room preset.
+        const f = cameraFramingGoal('cinema', starHeight, sy, star.seatHeight !== undefined);
+        desiredTarget = [clamp(sx, -4.2, 4.2), f.targetY, clamp(sz, -2.6, 1.6)];
+        framingDist = f.dist;
       }
     }
 
-    const driftOn = this.camMode === 'cinema' && sc.kind !== 'street' && !this.userOrbited && !input.reduceMotion;
-    const goalAz = this.targetAz + (driftOn ? Math.sin(input.t * 0.24) * 0.11 : 0);
-    const goalEl = this.targetEl + (driftOn ? Math.sin(input.t * 0.17 + 1.1) * 0.022 : 0);
-    const goalDist = this.targetDist + (driftOn ? Math.sin(input.t * 0.19) * 0.22 : 0);
+    const driftOn =
+      !roamActive && this.camMode === 'cinema' && sc.kind !== 'street' && !this.userOrbited && !input.reduceMotion;
+    // H6: when the framing camera pulls in, raise the elevation so the lens stays
+    // above counter/furniture height (old wide preset looked over the room from ~2.5 m).
+    const framingEl =
+      !roamActive && !this.userOrbited && framingDist != null && this.camMode === 'cinema'
+        ? Math.max(this.targetEl, 0.3)
+        : null;
+    // H6: 0.3 % handheld noise on cinema + close follow, disabled under reduceMotion.
+    const handheldOn =
+      !roamActive &&
+      (this.camMode === 'cinema' || this.camMode === 'close') &&
+      sc.kind !== 'street' &&
+      !this.userOrbited &&
+      !input.reduceMotion;
+    const hh = handheldOn ? handheldNoise(input.t) : { az: 0, el: 0, distFrac: 0 };
+    const goalAz = roamSample
+      ? roamSample.az
+      : this.targetAz + (driftOn ? Math.sin(input.t * 0.24) * 0.11 : 0) + hh.az;
+    const goalEl = roamSample
+      ? roamSample.el
+      : (framingEl ?? this.targetEl) + (driftOn ? Math.sin(input.t * 0.17 + 1.1) * 0.022 : 0) + hh.el;
+    const baseGoalDist = !this.userOrbited && framingDist != null ? framingDist : this.targetDist;
+    const goalDist = roamSample
+      ? roamSample.dist
+      : baseGoalDist * (1 + hh.distFrac) + (driftOn ? Math.sin(input.t * 0.19) * 0.22 : 0);
 
     // Critically-damped 2nd-order spring camera + indoor room-wall clamping!
     const camStep = this.physics.stepCamera(
@@ -1059,7 +2302,7 @@ export class Stage3DRenderer {
       { az: goalAz, el: goalEl, dist: goalDist, target: desiredTarget },
       input.dt,
       sc.roomBounds,
-      sc.isOutdoor,
+      sc.isOutdoor || roamActive,
     );
     this.az = camStep.az;
     this.el = camStep.el;
@@ -1074,6 +2317,8 @@ export class Stage3DRenderer {
       aspect < 1.25
         ? Math.min((68 * Math.PI) / 180, 2 * Math.atan(Math.tan(baseFov * 0.5) * (1.25 / Math.max(aspect, 0.5))))
         : baseFov;
+    const halfFovTan = Math.tan(effFov * 0.5);
+    const camFwd = v3Norm([target[0] - camPos[0], target[1] - camPos[1], target[2] - camPos[2]]);
     const proj = mat4Perspective(effFov, aspect, 0.15, 95.0);
     const invProj = mat4Invert(proj) ?? mat4Identity();
     const view = mat4LookAt(camPos, target, [0, 1, 0]);
@@ -1082,20 +2327,68 @@ export class Stage3DRenderer {
     this.lastViewProj = viewProj;
     this.lastInvViewProj = invViewProj;
 
-    // Shadow Light View-Projection Matrix (anchored smoothly to camera X on long outdoor blocks)
+    // RS-112 (K4): Shadow Light View-Projection Matrix with actor-fit outdoor orthoSpan [8.5, 15.5]
+    // quantized to 0.5m steps to prevent shadow-edge shimmer!
     const shAnchorX = sc.isOutdoor ? Math.round(target[0] * 2) * 0.5 : 0;
     const lDir = v3Norm(sky.keyDir);
     const lEye = v3Add([shAnchorX, 1.0, -0.5], v3Scale(lDir, 14.0));
     const lView = mat4LookAt(lEye, [shAnchorX, 1.0, -0.5], [0, 1, 0]);
-    const orthoSpan = sc.isOutdoor ? 12.5 : 7.8;
+    let orthoSpan = 7.8;
+    if (sc.isOutdoor) {
+      let maxActorExtent = 0;
+      for (let i = 0; i < actors.length; i++) {
+        const a = actors[i];
+        const p = physMap.get(a.input.channelNumber || a.input.idx + 1);
+        const ax = p ? p.x : a.x;
+        const azPos = p ? p.z : a.z;
+        const ext = Math.max(Math.abs(ax - shAnchorX), Math.abs(azPos + 0.5));
+        if (ext > maxActorExtent) maxActorExtent = ext;
+      }
+      const desiredSpan = clamp(maxActorExtent + 3.5, 8.5, 15.5);
+      this.smoothOutdoorShadowSpan =
+        this.smoothOutdoorShadowSpan <= 0
+          ? desiredSpan
+          : this.smoothOutdoorShadowSpan +
+            (desiredSpan - this.smoothOutdoorShadowSpan) * Math.min(1, input.dt * 3.0);
+      orthoSpan = clamp(Math.round(this.smoothOutdoorShadowSpan * 2) * 0.5, 8.5, 15.5);
+    }
     const lProj = mat4Ortho(-orthoSpan, orthoSpan, -orthoSpan, orthoSpan, 1.0, 32.0);
     const lightVP = mat4Multiply(lProj, lView);
 
-    // --- Rebuild Dynamic Articulated 3D Characters via Autonomous Behavior Choreography ---
+    // --- Rebuild Dynamic Articulated 3D Characters + Street Vehicles via Autonomous Choreography ---
     const dyn = this.dynBuilder;
     dyn.clear();
+    const venueBrandHex = bp?.brand.primaryHex;
+    if (streetCars) {
+      for (let cIdx = 0; cIdx < streetCars.length; cIdx++) {
+        const car = streetCars[cIdx];
+        if (venueBrandHex && (car.variant === 'van' || car.variant === 'box_truck')) {
+          appendCar3D(dyn, { ...car, brandHex: venueBrandHex });
+        } else {
+          appendCar3D(dyn, car);
+        }
+      }
+    }
+    for (let vIdx = 0; vIdx < this.deliveryVans.length; vIdx++) {
+      const van = this.deliveryVans[vIdx];
+      appendCar3D(dyn, {
+        variant: 'van',
+        x: van.x + streetAnchorX,
+        y: 0,
+        z: van.z,
+        yaw: van.heading,
+        bodyHex: '#e7e1d3',
+        brandHex: venueBrandHex,
+        wheelSpin: van.wheelSpin,
+        headlightsOn: carHeadlights,
+        braking: van.braking,
+        wetness: this.wetness,
+        snowAccum: this.snowAccum,
+      });
+    }
     this.pickBoxes.length = 0;
     this.frameActorDraws.length = 0;
+    this.crowdInstancer.clear();
     this.frameNo++;
     this.frameRebuilds = 0;
     const overlays: ProjectedOverlayItem[] = [];
@@ -1119,12 +2412,13 @@ export class Stage3DRenderer {
           channelNumber: ch.channelNumber,
           name: ch.name,
           color: ch.color,
-          plumbob: ch.plumbob ?? '#5bc0eb',
+          plumbob: ch.plumbob ?? '',
           t: input.t,
           facingX: sc.sleepSpot.facingX,
           faceSlot: i < 12 ? this.assignFaceSlot(i, ch.channelNumber) : -1,
           pillow: sc.sleepSpot.pillow,
           blanketEdgeX: sc.sleepSpot.blanketEdgeX,
+          duvetHex: sc.sleepSpot.duvetHex,
         });
         const pr = projectPoint3D(headPos, viewProj, this.lastCssW, this.lastCssH);
         if (pr.visible) {
@@ -1151,7 +2445,7 @@ export class Stage3DRenderer {
           channelNumber: ch.channelNumber,
           name: ch.name,
           color: ch.color,
-          plumbob: ch.plumbob ?? '#d8ff3e',
+          plumbob: ch.plumbob ?? '',
           t: input.t,
           facingX: sc.sleepSpot.facingX,
           traits: ch.traits,
@@ -1162,10 +2456,66 @@ export class Stage3DRenderer {
 
       const isHovered = !ch.isMain && input.hoveredCh === ch.channelNumber;
       const phys = physMap.get(ch.channelNumber || ch.idx + 1);
+      // R1: while a scripted ragdoll owns this actor the rig supplies the silhouette.
+      const ragdoll = this.physics.ragdollFor(ch.channelNumber || ch.idx + 1);
       const drawX = phys ? phys.x : act.x;
       const drawY = phys ? phys.y : act.y;
       const drawZ = phys ? phys.z : act.z;
       const drawYaw = phys ? phys.yaw : act.yaw;
+
+      // RS-107 (N2) + RS-106 (N1) + US-009 (F2): camera-space depth, frustum/micro culling,
+      // 3-tier ActorLod (star always LOD0, crowd LOD1/LOD2), and camDistM facial readability.
+      const dxCam = drawX - camPos[0];
+      const dyCam = drawY + 0.85 - camPos[1];
+      const dzCam = drawZ - camPos[2];
+      const camDistM = Math.hypot(dxCam, dyCam, dzCam);
+      const camDepth = dxCam * camFwd[0] + dyCam * camFwd[1] + dzCam * camFwd[2];
+      const actorWorldH = act.seatHeight !== undefined ? 1.1 : 1.72;
+      const screenPxH =
+        camDepth > 0.25 && this.lastCssH >= 32
+          ? (actorWorldH / (2 * camDepth * halfFovTan)) * this.lastCssH
+          : 320;
+      if (!ch.isMain) {
+        if (camDepth < -12.0) continue;
+        if (camDepth > 0.5 && this.lastCssH >= 32 && screenPxH < 6.0) continue;
+      }
+      const lodTrans = computeActorLodTransition(camDistM, screenPxH, ch.isMain, Boolean(ch.incidental));
+      const actorLod: ActorLod = lodTrans.primaryLod;
+      const actorDna = resolveCharacterDna({
+        channelNumber: ch.channelNumber,
+        idx: ch.idx,
+        name: ch.name,
+        age: ch.age,
+        role: ch.role,
+        traits: ch.traits,
+      });
+
+      // RS-118 (O2): Route LOD2 distant crowd members into GPU instancer (zero dynGpu vertices)!
+      if (actorLod === 2 && !ch.isMain && lodTrans.secondaryLod === null) {
+        const hScale = (actorDna.heightM / 1.70) * 0.96;
+        const isWalking =
+          act.pose === 'walk' ||
+          act.pose === 'jog' ||
+          act.pose === 'treadmill_run' ||
+          (phys !== undefined && phys.speed > 0.06);
+        this.crowdInstancer.pushInstance(
+          crowdBucketForSomatotype(actorDna.somatotype),
+          drawX,
+          drawY,
+          drawZ,
+          drawYaw,
+          hScale,
+          ch.color || '#4a5568',
+          isWalking ? (phys?.gaitPhase ?? input.t * 6.4) : IDLE_WALK_PHASE,
+        );
+        this.pickBoxes.push({
+          minB: [drawX - 0.25 * hScale, drawY, drawZ - 0.25 * hScale],
+          maxB: [drawX + 0.25 * hScale, drawY + 1.72 * hScale, drawZ + 0.25 * hScale],
+          ch: ch.channelNumber,
+          name: ch.name,
+        });
+        continue;
+      }
       // H3: conversational gaze — the nearest chatting neighbour within 3 m becomes the
       // gaze target (their head); pre-quantized onto GAZE_BUCKETS (15° steps, inside the
       // 20°/frame snap budget) so the mesh cache key and the baked head turn agree and a
@@ -1188,7 +2538,8 @@ export class Stage3DRenderer {
           }
         }
       }
-      const actorT = input.t + (ch.isMain ? 0 : i * 1.15);
+      // A ragdolled body holds still: freeze the pose clock so limbs stop cycling.
+      const actorT = ragdoll ? 0 : input.t + (ch.isMain ? 0 : i * 1.15);
       // Story I1: build the body once in local space and place it with a model matrix.
       const spec: CharacterDrawSpec = {
         idx: ch.idx,
@@ -1197,7 +2548,8 @@ export class Stage3DRenderer {
         age: ch.age,
         role: ch.role,
         color: ch.color,
-        pose: act.pose,
+        pose: ragdoll ? RAGDOLL_POSE_FOR_KIND[ragdoll.kind] : act.pose,
+        poseBlend: (act as { poseBlend?: CharacterDrawSpec['poseBlend'] }).poseBlend,
         t: actorT,
         x: drawX,
         y: drawY,
@@ -1205,6 +2557,7 @@ export class Stage3DRenderer {
         yaw: drawYaw,
         scale: ch.isMain ? 1.02 : 0.96,
         isRaining: input.isRaining && sc.isOutdoor,
+        isOutdoor: sc.isOutdoor,
         tempF: input.tempF,
         windMph: input.windMph,
         isMain: ch.isMain,
@@ -1217,26 +2570,70 @@ export class Stage3DRenderer {
         cupColor: bp?.brand.cupHex,
         hasVenueLogo: Boolean(bp),
         energyPace: act.energyPace,
-        faceSlot: i < 12 ? this.assignFaceSlot(i, ch.channelNumber) : -1,
+        faceSlot: actorLod < 2 && i < 12 ? this.assignFaceSlot(i, ch.channelNumber) : -1,
         moodScore: ch.moodScore,
         isTalking: act.showBubble,
         gaitPhase: phys?.gaitPhase,
         moveSpeed: phys?.speed,
         leanAccel: phys?.leanAccel,
         bankRoll: phys?.bankRoll,
-        hairSway: phys ? [phys.hairSwayX, phys.hairSwayZ] : undefined,
-        apronSwing: phys?.apronSwing,
+        hairSway: actorLod < 2 && phys ? [phys.hairSwayX, phys.hairSwayZ] : undefined,
+        hairChain: actorLod < 2 ? phys?.hairChain : undefined,
+        hairChainOffsets: actorLod < 2 ? phys?.hairVerletOffsets : undefined,
+        apronSwing: actorLod < 2 ? phys?.apronSwing : undefined,
+        apronChainOffset: actorLod < 2 ? phys?.apronVerletOffset : undefined,
         chatGazeYaw,
+        lod: actorLod,
+        camDistM,
       };
-      const entry = this.actorMeshFor(spec, actorT);
-      const model = mat4TRS(drawX, drawY, drawZ, 0, drawYaw, 0);
+      const { entry, lerp: keyLerp } = this.actorMeshFor(spec, actorT);
+      const model = ragdoll
+        ? (() => {
+            const tilt = ragdollBodyTilt(ragdoll.up, drawYaw);
+            return mat4TRS(drawX, drawY, drawZ, tilt.pitch, drawYaw, tilt.roll);
+          })()
+        : mat4TRS(drawX, drawY, drawZ, 0, drawYaw, 0);
+      const normMat = mat3NormalFromMat4(model);
       const res = {
         headPos: transformPointMat4(model, entry.localHead),
         aabbMin: transformAabb(model, entry.localAabbMin, entry.localAabbMax).min,
         aabbMax: transformAabb(model, entry.localAabbMin, entry.localAabbMax).max,
       };
-      this.frameActorDraws.push({ gpu: entry.gpu, model, norm: mat3NormalFromMat4(model) });
+      this.frameActorDraws.push({
+        gpu: entry.gpu,
+        blendVao: keyLerp > 0 ? entry.blendVao : null,
+        keyLerp: keyLerp > 0 ? keyLerp : 0,
+        model,
+        norm: normMat,
+        x: drawX,
+        lod: actorLod,
+        lodDither: lodTrans.secondaryLod !== null ? lodTrans.alpha : 0,
+      });
+      if (lodTrans.secondaryLod !== null) {
+        const sec = this.actorMeshFor(
+          { ...spec, lod: lodTrans.secondaryLod, hairChain: undefined, hairChainOffsets: undefined, apronChainOffset: undefined },
+          actorT,
+        );
+        this.frameActorDraws.push({
+          gpu: sec.entry.gpu,
+          blendVao: sec.lerp > 0 ? sec.entry.blendVao : null,
+          keyLerp: sec.lerp > 0 ? sec.lerp : 0,
+          model,
+          norm: normMat,
+          x: drawX,
+          lod: lodTrans.secondaryLod,
+          lodDither: -lodTrans.alpha,
+        });
+      }
       if (entry.localSteam) dynamicSteams.push(transformPointMat4(model, entry.localSteam));
+      if (
+        sc.isOutdoor &&
+        (input.tempF ?? 65) < 45 &&
+        entry.localBreath &&
+        ((actorT + ch.idx * 0.91) % 3.6) < 0.75
+      ) {
+        dynamicSteams.push(transformPointMat4(model, entry.localBreath));
+      }
       // G6: two rim drips under the leaning umbrella of a walking actor in the rain.
       if (sc.isOutdoor && input.isRaining && act.pose === 'walk') {
         const h = entry.hScale;
@@ -1300,17 +2697,32 @@ export class Stage3DRenderer {
 
     const uploadT0 = nowMs();
     uploadGpuMesh(gl, this.dynGpu, dyn.build(), true);
+    this.crowdInstancer.upload();
     this.perf.uploadMs = nowMs() - uploadT0;
+    const frustumPlanes = extractFrustumPlanes(viewProj, this.frustumScratch);
 
     // Buildings and street geometry stay locked to fixed integer world-space grid cells (never sliding!)
     const tileW = sc.scrollTileWidth ?? 18.0;
-    const baseCell = sc.kind === 'street' ? Math.round(target[0] / tileW) : 0;
+    const baseCell = sc.kind === 'street' || roamActive ? Math.round(target[0] / tileW) : 0;
     const groundSnapX = sc.kind === 'street' ? Math.round(target[0] / 1.8) * 1.8 : 0;
     const idMat = mat4Identity();
     const groundMat = sc.kind === 'street' ? mat4TRS(groundSnapX, 0, 0) : idMat;
     const idNorm = mat3NormalFromMat4(idMat);
 
+    const pMs = this.passMsScratch;
+    pMs.shadow = 0;
+    pMs.sky = 0;
+    pMs.scene = 0;
+    pMs.volumetric = 0;
+    pMs.particles = 0;
+    pMs.ssao = 0;
+    pMs.bloom = 0;
+    pMs.composite = 0;
+    let drawCalls = 0;
+    let verts = 0;
+
     // ==================== PASS 1: SHADOW DEPTH MAP ====================
+    const shadowT0 = nowMs();
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
     gl.viewport(0, 0, this.shadowSize, this.shadowSize);
     gl.enable(gl.DEPTH_TEST);
@@ -1320,170 +2732,321 @@ export class Stage3DRenderer {
     gl.clear(gl.DEPTH_BUFFER_BIT);
 
     gl.useProgram(this.shadowProg);
-    gl.uniformMatrix4fv(gl.getUniformLocation(this.shadowProg, 'u_lightVP'), false, lightVP);
-    gl.uniform1f(gl.getUniformLocation(this.shadowProg, 'u_time'), input.t);
-    gl.uniform1f(gl.getUniformLocation(this.shadowProg, 'u_wind'), input.windMph);
-    const shModelLoc = gl.getUniformLocation(this.shadowProg, 'u_model');
+    gl.uniformMatrix4fv(this.uLoc(this.shadowProg, 'u_lightVP'), false, lightVP);
+    gl.uniform1f(this.uLoc(this.shadowProg, 'u_time'), input.t);
+    gl.uniform1f(this.uLoc(this.shadowProg, 'u_wind'), input.windMph);
+    const shModelLoc = this.uLoc(this.shadowProg, 'u_model');
+    const shInstLoc = this.uLoc(this.shadowProg, 'u_instanced');
+    gl.uniform1f(shInstLoc, 0.0);
 
     const drawShadowMesh = (gpu: GpuMesh, model: Mat4) => {
       if (gpu.indexCount <= 0) return;
       gl.uniformMatrix4fv(shModelLoc, false, model);
       gl.bindVertexArray(gpu.vao);
       gl.drawElements(gl.TRIANGLES, gpu.indexCount, gl.UNSIGNED_INT, 0);
+      drawCalls++;
+      verts += gpu.indexCount;
     };
 
     drawShadowMesh(this.staticGpu, groundMat);
     drawShadowMesh(this.dynGpu, idMat);
-    const drawT0 = nowMs();
-    for (const ad of this.frameActorDraws) drawShadowMesh(ad.gpu, ad.model);
+    for (const ad of this.frameActorDraws) {
+      if (ad.lod < 2 && ad.lodDither >= 0 && (!sc.isOutdoor || Math.abs(ad.x - shAnchorX) <= orthoSpan + 1.5)) {
+        drawShadowMesh(ad.gpu, ad.model);
+      }
+    }
+    const shInst = this.crowdInstancer.draw(gl, shInstLoc);
+    drawCalls += shInst.drawCalls;
+    verts += shInst.verts;
     if (this.scrollGpu.indexCount > 0) {
       for (const k of [-1, 0, 1]) {
-        drawShadowMesh(this.scrollGpu, mat4TRS((baseCell + k) * tileW, 0, 0));
+        const cellCenterX = (baseCell + k) * tileW;
+        if (Math.abs(cellCenterX - shAnchorX) <= tileW * 0.5 + orthoSpan - 1.6) {
+          drawShadowMesh(this.scrollGpu, mat4TRS(cellCenterX, 0, 0));
+        }
       }
     }
     gl.cullFace(gl.BACK);
+    pMs.shadow = nowMs() - shadowT0;
 
-    // ==================== PASS 2: HARDWARE 4x MSAA HDR SCENE RENDER ====================
+    // ==================== PASS 2: DIRECT MRT HDR SCENE RENDER ====================
+    const skyT0 = nowMs();
     const targetSceneFbo = this.fboReady ? (this.useMsaa && this.msaaSceneFbo ? this.msaaSceneFbo : this.sceneFbo) : null;
+    const mrtActive = Boolean(this.fboReady && this.hasSceneMrt && targetSceneFbo === this.sceneFbo);
     gl.bindFramebuffer(gl.FRAMEBUFFER, targetSceneFbo);
     gl.viewport(0, 0, this.width, this.height);
-    gl.clearColor(0.03, 0.035, 0.05, 1.0);
-    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    if (mrtActive) {
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+      gl.clearBufferfv(gl.COLOR, 0, this.clearColorVec);
+      gl.clearBufferfv(gl.COLOR, 1, this.clearNormRoughVec);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    } else {
+      gl.clearColor(0.03, 0.035, 0.05, 1.0);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    }
 
-    // Resolve cached GPU textures for the current venue's RGBD exterior/interior & framed-art photography
+    // W-S9: Track active scene textures and enforce <= 64 MB LRU GPU texture budget
     const extTexPath = bp?.interior.exteriorRgbdPath || input.realLoc?.primaryPhoto?.path;
     const intTexPath = bp?.interior.interiorRgbdPath || null;
+    const artTexPath = input.realLoc?.artPhoto?.path || null;
+    const activeUrls = this.activeTexUrlsScratch;
+    activeUrls.clear();
+    if (extTexPath) activeUrls.add(extTexPath);
+    if (intTexPath) activeUrls.add(intTexPath);
+    if (artTexPath) activeUrls.add(artTexPath);
     const realMainTex = this.getRealPhotoTexture(extTexPath);
     const realIntTex = this.getRealPhotoTexture(intTexPath);
-    const realArtTex = this.getRealPhotoTexture(input.realLoc?.artPhoto?.path);
+    const realArtTex = this.getRealPhotoTexture(artTexPath);
+    this.evictRealTexturesIfNeeded();
 
     // --- 2a. Physical Atmospheric Sky Dome (+ Real-World Carolina Horizon Backdrop) ---
     gl.disable(gl.CULL_FACE);
     gl.depthFunc(gl.LEQUAL);
     gl.depthMask(false);
     gl.useProgram(this.skyProg);
-    gl.uniformMatrix4fv(gl.getUniformLocation(this.skyProg, 'u_invViewProj'), false, invViewProj);
-    gl.uniform3fv(gl.getUniformLocation(this.skyProg, 'u_camPos'), camPos);
-    gl.uniform3fv(gl.getUniformLocation(this.skyProg, 'u_sunDir'), sky.sunDir);
-    gl.uniform3fv(gl.getUniformLocation(this.skyProg, 'u_skyTop'), sky.skyTop);
-    gl.uniform3fv(gl.getUniformLocation(this.skyProg, 'u_skyBot'), sky.skyBot);
-    gl.uniform3fv(gl.getUniformLocation(this.skyProg, 'u_horizonTint'), sky.horizonTint);
-    gl.uniform1f(gl.getUniformLocation(this.skyProg, 'u_daylight'), sky.daylight);
-    gl.uniform1f(gl.getUniformLocation(this.skyProg, 'u_dusk'), sky.dusk);
-    gl.uniform1f(gl.getUniformLocation(this.skyProg, 'u_rain'), input.isRaining ? 1.0 : 0.0);
-    gl.uniform1f(gl.getUniformLocation(this.skyProg, 'u_time'), input.t);
-    gl.uniform1f(gl.getUniformLocation(this.skyProg, 'u_wind'), input.windMph);
-    gl.uniform1f(gl.getUniformLocation(this.skyProg, 'u_region'), sc.region);
-    gl.uniform1f(gl.getUniformLocation(this.skyProg, 'u_isOutdoor'), sc.isOutdoor ? 1.0 : 0.0);
+    gl.uniformMatrix4fv(this.uLoc(this.skyProg, 'u_invViewProj'), false, invViewProj);
+    gl.uniform3fv(this.uLoc(this.skyProg, 'u_camPos'), camPos);
+    gl.uniform3fv(this.uLoc(this.skyProg, 'u_sunDir'), sky.sunDir);
+    gl.uniform3fv(this.uLoc(this.skyProg, 'u_skyTop'), sky.skyTop);
+    gl.uniform3fv(this.uLoc(this.skyProg, 'u_skyBot'), sky.skyBot);
+    gl.uniform3fv(this.uLoc(this.skyProg, 'u_horizonTint'), sky.horizonTint);
+    gl.uniform1f(this.uLoc(this.skyProg, 'u_daylight'), sky.daylight);
+    gl.uniform1f(this.uLoc(this.skyProg, 'u_dusk'), sky.dusk);
+    gl.uniform1f(this.uLoc(this.skyProg, 'u_rain'), input.isRaining ? 1.0 : 0.0);
+    gl.uniform1f(this.uLoc(this.skyProg, 'u_time'), input.t);
+    gl.uniform1f(this.uLoc(this.skyProg, 'u_wind'), input.windMph);
+    gl.uniform1f(this.uLoc(this.skyProg, 'u_region'), sc.region);
+    gl.uniform1f(this.uLoc(this.skyProg, 'u_isOutdoor'), sc.isOutdoor ? 1.0 : 0.0);
+    gl.uniform1f(this.uLoc(this.skyProg, 'u_moonBrightness'), sky.moonBrightness);
+    gl.uniform1f(this.uLoc(this.skyProg, 'u_starAlpha'), sky.starAlpha);
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, realMainTex ?? this.dummyTex);
-    gl.uniform1i(gl.getUniformLocation(this.skyProg, 'u_realTex'), 2);
-    gl.uniform1f(gl.getUniformLocation(this.skyProg, 'u_hasRealTex'), realMainTex ? 1.0 : 0.0);
+    gl.uniform1i(this.uLoc(this.skyProg, 'u_realTex'), 2);
+    gl.uniform1f(this.uLoc(this.skyProg, 'u_hasRealTex'), realMainTex ? 1.0 : 0.0);
     gl.bindVertexArray(this.emptyVao);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    drawCalls++;
+    verts += 3;
+    pMs.sky = nowMs() - skyT0;
 
-    // --- 2b. Main PBR + Procedural GLSL Materials + Soft Shadows ---
+    // --- 2b. Main PBR + Procedural GLSL Materials + CC0 Normal Maps + Soft Shadows ---
+    const sceneT0 = nowMs();
+    const drawT0 = sceneT0;
+    if (mrtActive) {
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
+    }
     gl.depthFunc(gl.LESS);
     gl.depthMask(true);
     gl.enable(gl.CULL_FACE);
     gl.useProgram(this.sceneProg);
 
-    gl.uniformMatrix4fv(gl.getUniformLocation(this.sceneProg, 'u_viewProj'), false, viewProj);
-    gl.uniformMatrix4fv(gl.getUniformLocation(this.sceneProg, 'u_lightVP'), false, lightVP);
-    gl.uniform3fv(gl.getUniformLocation(this.sceneProg, 'u_camPos'), camPos);
-    gl.uniform1f(gl.getUniformLocation(this.sceneProg, 'u_time'), input.t);
-    gl.uniform1f(gl.getUniformLocation(this.sceneProg, 'u_minOfDay'), input.minOfDay);
-    gl.uniform1f(gl.getUniformLocation(this.sceneProg, 'u_daylight'), sky.daylight);
-    gl.uniform1f(gl.getUniformLocation(this.sceneProg, 'u_dusk'), sky.dusk);
-    gl.uniform1f(gl.getUniformLocation(this.sceneProg, 'u_rain'), input.isRaining ? 1.0 : 0.0);
-    gl.uniform1f(gl.getUniformLocation(this.sceneProg, 'u_wind'), input.windMph);
-    gl.uniform1f(gl.getUniformLocation(this.sceneProg, 'u_isOutdoor'), sc.isOutdoor ? 1.0 : 0.0);
-    gl.uniform1f(gl.getUniformLocation(this.sceneProg, 'u_region'), sc.region);
+    gl.uniformMatrix4fv(this.uLoc(this.sceneProg, 'u_viewProj'), false, viewProj);
+    gl.uniformMatrix4fv(this.uLoc(this.sceneProg, 'u_lightVP'), false, lightVP);
+    gl.uniform3fv(this.uLoc(this.sceneProg, 'u_camPos'), camPos);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_time'), input.t);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_minOfDay'), input.minOfDay);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_daylight'), sky.daylight);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_dusk'), sky.dusk);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_rain'), input.isRaining ? 1.0 : 0.0);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_wetness'), this.wetness);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_snowAccum'), this.snowAccum);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_nightLamps'), nightLamps);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_shadowTexel'), 1 / this.shadowSize);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_wind'), input.windMph);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_isOutdoor'), sc.isOutdoor ? 1.0 : 0.0);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_region'), sc.region);
 
-    const homeDimKey =
-      sc.kind === 'home' && roomLighting === 'lights_out'
-        ? 0.42
-        : sc.kind === 'home' && roomLighting === 'bedside'
-          ? 0.68
-          : 1.0;
-    const effKeyColor: Vec3 = [sky.keyColor[0] * homeDimKey, sky.keyColor[1] * homeDimKey, sky.keyColor[2] * homeDimKey];
-    const effHemiSky: Vec3 = [sky.hemiSky[0] * (0.5 + 0.5 * homeDimKey), sky.hemiSky[1] * (0.5 + 0.5 * homeDimKey), sky.hemiSky[2] * (0.55 + 0.45 * homeDimKey)];
+    // RS-113 (L2 + EN3): True dark lights_out bedroom with cool moonlight hemiSky spill!
+    const isLightsOut = sc.kind === 'home' && roomLighting === 'lights_out';
+    const isBedside = sc.kind === 'home' && roomLighting === 'bedside';
+    const effKeyColor: Vec3 = isLightsOut
+      ? [sky.keyColor[0] * 0.14, sky.keyColor[1] * 0.18, sky.keyColor[2] * 0.28]
+      : isBedside
+        ? [sky.keyColor[0] * 0.65, sky.keyColor[1] * 0.65, sky.keyColor[2] * 0.68]
+        : sky.keyColor;
+    const effHemiSky: Vec3 = isLightsOut
+      ? [
+          Math.min(sky.hemiSky[0] * 0.20, 0.026),
+          Math.min(sky.hemiSky[1] * 0.26, 0.038),
+          Math.max(sky.hemiSky[2] * 0.42, 0.052),
+        ]
+      : isBedside
+        ? [sky.hemiSky[0] * 0.82, sky.hemiSky[1] * 0.82, sky.hemiSky[2] * 0.86]
+        : sky.hemiSky;
+    const effHemiGround: Vec3 = isLightsOut
+      ? [sky.hemiGround[0] * 0.16, sky.hemiGround[1] * 0.18, sky.hemiGround[2] * 0.24]
+      : sky.hemiGround;
 
-    gl.uniform3fv(gl.getUniformLocation(this.sceneProg, 'u_keyDir'), sky.keyDir);
-    gl.uniform3fv(gl.getUniformLocation(this.sceneProg, 'u_keyColor'), effKeyColor);
-    gl.uniform3fv(gl.getUniformLocation(this.sceneProg, 'u_hemiSky'), effHemiSky);
-    gl.uniform3fv(gl.getUniformLocation(this.sceneProg, 'u_hemiGround'), sky.hemiGround);
-    gl.uniform3fv(gl.getUniformLocation(this.sceneProg, 'u_fogColor'), sky.fogColor);
-    gl.uniform1f(gl.getUniformLocation(this.sceneProg, 'u_fogDensity'), sc.fogDensity);
+    const giCoolWindow: Vec3 = isLightsOut
+      ? [0.008, 0.014, 0.028]
+      : sc.isOutdoor
+        ? [sky.horizonTint[0] * 0.06, sky.horizonTint[1] * 0.06, sky.horizonTint[2] * 0.06]
+        : [effHemiSky[0] * 0.24, effHemiSky[1] * 0.28, effHemiSky[2] * 0.34];
+    const giWarmBounce: Vec3 = isLightsOut
+      ? [0.0, 0.0, 0.0]
+      : sc.isOutdoor
+        ? [effHemiGround[0] * 0.14 + nightLamps * 0.03, effHemiGround[1] * 0.12 + nightLamps * 0.02, effHemiGround[2] * 0.08]
+        : [0.038, 0.026, 0.015];
 
-    // Upload up to 8 dynamic 3D point lights (dimming ceiling lamps when home resident is in bedtime/sleep!)
-    const lCount = Math.min(8, sc.lights.length);
-    const lPosArr = new Float32Array(32);
-    const lColArr = new Float32Array(32);
-    for (let i = 0; i < lCount; i++) {
-      const lt = sc.lights[i];
-      let ltMult = 1.0;
-      if (sc.kind === 'home') {
-        const isCeiling = lt.pos[1] > 2.2;
-        if (roomLighting === 'lights_out') ltMult = isCeiling ? 0.08 : 0.28;
-        else if (roomLighting === 'bedside') ltMult = isCeiling ? 0.25 : 1.15;
+    // EW1: Coastal & mountain morning valley radiation fog (gentle mist burning off after sunrise)
+    const fogLevel = sc.isOutdoor
+      ? computeFogLevel({
+          hubSlug: input.hubSlug,
+          minOfDay: input.minOfDay,
+          tempF: input.tempF,
+          isRaining: input.isRaining,
+          windMph: input.windMph,
+        })
+      : 0;
+    const effFogColor: Vec3 =
+      fogLevel > 0.005
+        ? [
+            sky.fogColor[0] + (sky.skyBot[0] * 0.92 + 0.08 - sky.fogColor[0]) * fogLevel * 0.55,
+            sky.fogColor[1] + (sky.skyBot[1] * 0.94 + 0.08 - sky.fogColor[1]) * fogLevel * 0.55,
+            sky.fogColor[2] + (sky.skyBot[2] * 0.96 + 0.09 - sky.fogColor[2]) * fogLevel * 0.55,
+          ]
+        : sky.fogColor;
+    const effFogDensity = sc.fogDensity * (1 + fogLevel * 1.45);
+    const venueRegime =
+      !sc.isOutdoor && sc.kind !== 'home'
+        ? venueLightingRegime({
+            kind: sc.kind,
+            placeId: input.realLoc?.place?.id,
+            minOfDay: input.minOfDay,
+          })
+        : null;
+    const closedVenueGain = venueRegime
+      ? Math.max(venueRegime.interiorGain, actors.length > 0 ? 0.65 : 0.08)
+      : 1.0;
+
+    gl.uniform3fv(this.uLoc(this.sceneProg, 'u_keyDir'), sky.keyDir);
+    gl.uniform3fv(this.uLoc(this.sceneProg, 'u_keyColor'), effKeyColor);
+    gl.uniform3fv(this.uLoc(this.sceneProg, 'u_hemiSky'), effHemiSky);
+    gl.uniform3fv(this.uLoc(this.sceneProg, 'u_hemiGround'), effHemiGround);
+    gl.uniform3fv(this.uLoc(this.sceneProg, 'u_giWarmBounce'), giWarmBounce);
+    gl.uniform3fv(this.uLoc(this.sceneProg, 'u_giCoolWindow'), giCoolWindow);
+    gl.uniform3fv(this.uLoc(this.sceneProg, 'u_fogColor'), effFogColor);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_fogDensity'), effFogDensity);
+
+    // RS-105 (K2) + RS-113 (L2): Nearest-8 Lights prioritized within 2 m of star,
+    // or true-dark lights_out dropping ceiling/table lamps to 0.0 and leaving a 0.12 bedside glow.
+    const lPosArr = this.lPosScratch;
+    const lColArr = this.lColScratch;
+    let lCount = 0;
+    if (isLightsOut) {
+      const nightX = sc.sleepSpot ? sc.sleepSpot.x + (sc.sleepSpot.facingX ?? 1) * 0.52 : 0;
+      const nightY = sc.sleepSpot ? sc.sleepSpot.bedTopY + 0.28 : 0.72;
+      const nightZ = sc.sleepSpot ? sc.sleepSpot.z - 0.52 : -1.2;
+      lPosArr[0] = nightX;
+      lPosArr[1] = nightY;
+      lPosArr[2] = nightZ;
+      lPosArr[3] = 2.4;
+      lColArr[0] = 0.72;
+      lColArr[1] = 0.80;
+      lColArr[2] = 1.0;
+      lColArr[3] = 0.12;
+      lCount = 1;
+    } else if (sc.lights.length > 0 || carLights.length > 0) {
+      const streetShiftX = sc.kind === 'street' ? baseCell * tileW : 0;
+      const totalLights = sc.lights.length + carLights.length;
+      const order = this.lightOrderScratch;
+      const scores = this.lightScoreScratch;
+      order.length = totalLights;
+      scores.length = totalLights;
+      for (let i = 0; i < totalLights; i++) {
+        order[i] = i;
+        if (totalLights > BUDGET.maxLights) {
+          const isStatic = i < sc.lights.length;
+          const lt = isStatic ? sc.lights[i] : carLights[i - sc.lights.length];
+          const lx = lt.pos[0] + (isStatic ? streetShiftX : 0);
+          const ly = lt.pos[1];
+          const lz = lt.pos[2];
+          const dsx = lx - starWorldPos[0];
+          const dsy = ly - starWorldPos[1];
+          const dsz = lz - starWorldPos[2];
+          const dStarSq = dsx * dsx + dsy * dsy + dsz * dsz;
+          const dtx = lx - target[0];
+          const dty = ly - target[1];
+          const dtz = lz - target[2];
+          const dTargetSq = dtx * dtx + dty * dty + dtz * dtz;
+          scores[i] = dStarSq <= 4.0 ? dStarSq - 1_000_000 : dTargetSq;
+        }
       }
-      lPosArr[i * 4] = lt.pos[0] + (sc.kind === 'street' ? baseCell * tileW : 0);
-      lPosArr[i * 4 + 1] = lt.pos[1];
-      lPosArr[i * 4 + 2] = lt.pos[2];
-      lPosArr[i * 4 + 3] = lt.radius;
-      lColArr[i * 4] = lt.color[0];
-      lColArr[i * 4 + 1] = lt.color[1];
-      lColArr[i * 4 + 2] = lt.color[2];
-      lColArr[i * 4 + 3] = lt.intensity * ltMult;
+      if (totalLights > BUDGET.maxLights) {
+        order.sort((a, b) => scores[a] - scores[b]);
+      }
+      const cap = Math.min(BUDGET.maxLights, order.length);
+      for (let k = 0; k < cap; k++) {
+        const idx = order[k];
+        const isStatic = idx < sc.lights.length;
+        const lt = isStatic ? sc.lights[idx] : carLights[idx - sc.lights.length];
+        let ltMult = isStatic ? (sc.isOutdoor ? nightLamps : closedVenueGain) : 1.0;
+        if (isBedside && isStatic) {
+          ltMult *= lt.pos[1] > 2.2 ? 0.25 : 1.15;
+        }
+        const effInt = lt.intensity * ltMult;
+        if (effInt <= 0.0005) continue;
+        lPosArr[lCount * 4] = lt.pos[0] + (isStatic ? streetShiftX : 0);
+        lPosArr[lCount * 4 + 1] = lt.pos[1];
+        lPosArr[lCount * 4 + 2] = lt.pos[2];
+        lPosArr[lCount * 4 + 3] = lt.radius;
+        lColArr[lCount * 4] = lt.color[0];
+        lColArr[lCount * 4 + 1] = lt.color[1];
+        lColArr[lCount * 4 + 2] = lt.color[2];
+        lColArr[lCount * 4 + 3] = effInt;
+        lCount++;
+      }
     }
-    gl.uniform1i(gl.getUniformLocation(this.sceneProg, 'u_lightCount'), lCount);
-    const lPosLoc = gl.getUniformLocation(this.sceneProg, 'u_lightPos[0]') ?? gl.getUniformLocation(this.sceneProg, 'u_lightPos');
-    const lColLoc = gl.getUniformLocation(this.sceneProg, 'u_lightCol[0]') ?? gl.getUniformLocation(this.sceneProg, 'u_lightCol');
-    gl.uniform4fv(lPosLoc, lPosArr);
-    gl.uniform4fv(lColLoc, lColArr);
+    gl.uniform1i(this.uLoc(this.sceneProg, 'u_lightCount'), lCount);
+    const lPosLoc = this.uLoc(this.sceneProg, 'u_lightPos[0]') ?? this.uLoc(this.sceneProg, 'u_lightPos');
+    const lColLoc = this.uLoc(this.sceneProg, 'u_lightCol[0]') ?? this.uLoc(this.sceneProg, 'u_lightCol');
+    gl.uniform4fv(lPosLoc, lPosArr, 0, 32);
+    gl.uniform4fv(lColLoc, lColArr, 0, 32);
 
-    // Grounded Floor Contact Shadow Anchors for all active characters (plus scene furniture bases)
-    // Story F6: soft elliptical contact shadow, peak alpha 0.30 standing, faded
-    // (not removed) when seated or lying, at the actor's ground point.
-    const contactArr = new Float32Array(48);
-    const contactAlphaArr = new Float32Array(12);
+    // US-016 (F6): Soft elliptical contact shadows anchored directly under physics-stepped actor feet!
+    const contactArr = this.contactPosScratch;
+    const contactAlphaArr = this.contactAlphaScratch;
     let cCount = 0;
     for (let i = 0; i < actors.length && cCount < 12; i++) {
       const a = actors[i];
       const lying = Boolean(a.sleeping || a.readingInBed);
       const seated = Boolean(a.seatHeight);
-      contactArr[cCount * 4] = a.x;
-      contactArr[cCount * 4 + 1] = a.y;
-      contactArr[cCount * 4 + 2] = a.z;
-      contactArr[cCount * 4 + 3] = lying ? 0.52 : seated ? 0.34 : 0.38;
-      contactAlphaArr[cCount] = lying ? 0.12 : seated ? 0.2 : 0.3;
+      const phys = physMap.get(a.input.channelNumber || a.input.idx + 1);
+      const cx = lying && sc.sleepSpot ? sc.sleepSpot.x : phys ? phys.x : a.x;
+      const cy = lying && sc.sleepSpot ? sc.sleepSpot.bedTopY : phys ? phys.y : a.y;
+      const cz = lying && sc.sleepSpot ? sc.sleepSpot.z : phys ? phys.z : a.z;
+      contactArr[cCount * 4] = cx;
+      contactArr[cCount * 4 + 1] = cy;
+      contactArr[cCount * 4 + 2] = cz;
+      contactArr[cCount * 4 + 3] = lying ? 0.52 : seated ? 0.34 : 0.39;
+      contactAlphaArr[cCount] = lying ? 0.12 : seated ? 0.22 : 0.38;
       cCount++;
     }
-    gl.uniform1i(gl.getUniformLocation(this.sceneProg, 'u_contactCount'), cCount);
-    const cPosLoc = gl.getUniformLocation(this.sceneProg, 'u_contactPos[0]') ?? gl.getUniformLocation(this.sceneProg, 'u_contactPos');
-    gl.uniform4fv(cPosLoc, contactArr);
-    const cAlphaLoc = gl.getUniformLocation(this.sceneProg, 'u_contactAlpha[0]') ?? gl.getUniformLocation(this.sceneProg, 'u_contactAlpha');
-    gl.uniform1fv(cAlphaLoc, contactAlphaArr);
+    gl.uniform1i(this.uLoc(this.sceneProg, 'u_contactCount'), cCount);
+    const cPosLoc = this.uLoc(this.sceneProg, 'u_contactPos[0]') ?? this.uLoc(this.sceneProg, 'u_contactPos');
+    gl.uniform4fv(cPosLoc, contactArr, 0, 48);
+    const cAlphaLoc = this.uLoc(this.sceneProg, 'u_contactAlpha[0]') ?? this.uLoc(this.sceneProg, 'u_contactAlpha');
+    gl.uniform1fv(cAlphaLoc, contactAlphaArr, 0, 12);
 
-    // Bind shadow map (unit 0) + signboard texture (unit 1) + real-world street/window & framed-art photos (units 2 & 3)
+    // Bind shadow map (0), signboard (1), real RGBD/art (2, 3, 5), Face DNA array (4), CC0 PBR normals (6, 7)
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
-    gl.uniform1i(gl.getUniformLocation(this.sceneProg, 'u_shadowMap'), 0);
+    gl.uniform1i(this.uLoc(this.sceneProg, 'u_shadowMap'), 0);
 
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.signTex);
-    gl.uniform1i(gl.getUniformLocation(this.sceneProg, 'u_signTex'), 1);
+    gl.uniform1i(this.uLoc(this.sceneProg, 'u_signTex'), 1);
 
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, realMainTex ?? this.dummyTex);
-    gl.uniform1i(gl.getUniformLocation(this.sceneProg, 'u_realTex'), 2);
-    gl.uniform1f(gl.getUniformLocation(this.sceneProg, 'u_hasRealTex'), realMainTex ? 1.0 : 0.0);
+    gl.uniform1i(this.uLoc(this.sceneProg, 'u_realTex'), 2);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_hasRealTex'), realMainTex ? 1.0 : 0.0);
 
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, realArtTex ?? this.dummyTex);
-    gl.uniform1i(gl.getUniformLocation(this.sceneProg, 'u_realArtTex'), 3);
-    gl.uniform1f(gl.getUniformLocation(this.sceneProg, 'u_hasRealArtTex'), realArtTex ? 1.0 : 0.0);
+    gl.uniform1i(this.uLoc(this.sceneProg, 'u_realArtTex'), 3);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_hasRealArtTex'), realArtTex ? 1.0 : 0.0);
 
     if (this.faceMipDirty) {
       this.faceMipDirty = false;
@@ -1492,38 +3055,146 @@ export class Stage3DRenderer {
     }
     gl.activeTexture(gl.TEXTURE4);
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.faceArrayTex);
-    gl.uniform1i(gl.getUniformLocation(this.sceneProg, 'u_faceArray'), 4);
-    gl.uniform1f(gl.getUniformLocation(this.sceneProg, 'u_hasFaceArray'), this.faceLayerReady ? 1.0 : 0.0);
+    gl.uniform1i(this.uLoc(this.sceneProg, 'u_faceArray'), 4);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_hasFaceArray'), this.faceLayerReady ? 1.0 : 0.0);
 
     gl.activeTexture(gl.TEXTURE5);
     gl.bindTexture(gl.TEXTURE_2D, realIntTex ?? this.dummyTex);
-    gl.uniform1i(gl.getUniformLocation(this.sceneProg, 'u_realIntTex'), 5);
-    gl.uniform1f(gl.getUniformLocation(this.sceneProg, 'u_hasRealIntTex'), realIntTex ? 1.0 : 0.0);
+    gl.uniform1i(this.uLoc(this.sceneProg, 'u_realIntTex'), 5);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_hasRealIntTex'), realIntTex ? 1.0 : 0.0);
 
-    const scModelLoc = gl.getUniformLocation(this.sceneProg, 'u_model');
-    const scNormLoc = gl.getUniformLocation(this.sceneProg, 'u_normalMat');
+    gl.activeTexture(gl.TEXTURE6);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.pbrDiffArrayTex);
+    gl.uniform1i(this.uLoc(this.sceneProg, 'u_pbrDiffArray'), 6);
+    gl.uniform1i(this.uLoc(this.sceneProg, 'u_pbrDiffMask'), this.pbrDiffMask);
 
-    const drawSceneMesh = (gpu: GpuMesh, model: Mat4, nMat: Float32Array) => {
+    gl.activeTexture(gl.TEXTURE7);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.pbrNorArrayTex);
+    gl.uniform1i(this.uLoc(this.sceneProg, 'u_pbrNorArray'), 7);
+    gl.uniform1i(this.uLoc(this.sceneProg, 'u_pbrNorMask'), this.pbrNorMask);
+
+    gl.activeTexture(gl.TEXTURE8);
+    gl.bindTexture(gl.TEXTURE_2D, this.envHdriTex ?? this.dummyTex);
+    gl.uniform1i(this.uLoc(this.sceneProg, 'u_envHdri'), 8);
+    gl.uniform1f(this.uLoc(this.sceneProg, 'u_hasEnvHdri'), this.hasEnvHdri && this.envHdriTex ? 1.0 : 0.0);
+
+    const scModelLoc = this.uLoc(this.sceneProg, 'u_model');
+    const scNormLoc = this.uLoc(this.sceneProg, 'u_normalMat');
+    const scInstLoc = this.uLoc(this.sceneProg, 'u_instanced');
+    const scDitherLoc = this.uLoc(this.sceneProg, 'u_lodDither');
+    const scKeyLoc = this.uLoc(this.sceneProg, 'u_keyLerp');
+    gl.uniform1f(scInstLoc, 0.0);
+    gl.uniform1f(scDitherLoc, 0.0);
+    gl.uniform1f(scKeyLoc, 0.0);
+
+    const drawSceneMesh = (
+      gpu: GpuMesh,
+      model: Mat4,
+      nMat: Float32Array,
+      offsetX = 0,
+      vao?: WebGLVertexArrayObject,
+    ) => {
       if (gpu.indexCount <= 0) return;
       gl.uniformMatrix4fv(scModelLoc, false, model);
       gl.uniformMatrix3fv(scNormLoc, false, nMat);
-      gl.bindVertexArray(gpu.vao);
-      gl.drawElements(gl.TRIANGLES, gpu.indexCount, gl.UNSIGNED_INT, 0);
+      gl.bindVertexArray(vao ?? gpu.vao);
+      const chunks = gpu.chunks;
+      if (!sc.isOutdoor || !chunks || chunks.length <= 1) {
+        gl.drawElements(gl.TRIANGLES, gpu.indexCount, gl.UNSIGNED_INT, 0);
+        drawCalls++;
+        verts += gpu.indexCount;
+        return;
+      }
+      // RS-120 (N3): Frustum-test each spatial chunk (with 2.5m guard margin) and coalesce contiguous visible ranges!
+      let runStartByte = -1;
+      let runCount = 0;
+      const wMin: Vec3 = [0, 0, 0];
+      const wMax: Vec3 = [0, 0, 0];
+      for (let ci = 0; ci < chunks.length; ci++) {
+        const ch = chunks[ci];
+        const cMin = ch.min ?? ch.aabbMin;
+        const cMax = ch.max ?? ch.aabbMax;
+        wMin[0] = cMin[0] + offsetX;
+        wMin[1] = cMin[1];
+        wMin[2] = cMin[2];
+        wMax[0] = cMax[0] + offsetX;
+        wMax[1] = cMax[1];
+        wMax[2] = cMax[2];
+        const byteOff = ch.indexByteOffset ?? ch.indexOffset * 4;
+        if (aabbIntersectsFrustum(wMin, wMax, frustumPlanes, 2.5) || isAabbInFrustum(cMin, cMax, frustumPlanes, offsetX)) {
+          if (runStartByte < 0) {
+            runStartByte = byteOff;
+            runCount = ch.indexCount;
+          } else if (runStartByte + runCount * 4 === byteOff) {
+            runCount += ch.indexCount;
+          } else {
+            gl.drawElements(gl.TRIANGLES, runCount, gl.UNSIGNED_INT, runStartByte);
+            drawCalls++;
+            verts += runCount;
+            runStartByte = byteOff;
+            runCount = ch.indexCount;
+          }
+        } else if (runCount > 0) {
+          gl.drawElements(gl.TRIANGLES, runCount, gl.UNSIGNED_INT, runStartByte);
+          drawCalls++;
+          verts += runCount;
+          runStartByte = -1;
+          runCount = 0;
+        }
+      }
+      if (runCount > 0) {
+        gl.drawElements(gl.TRIANGLES, runCount, gl.UNSIGNED_INT, runStartByte);
+        drawCalls++;
+        verts += runCount;
+      }
     };
 
-    drawSceneMesh(this.staticGpu, groundMat, idNorm);
+    drawSceneMesh(this.staticGpu, groundMat, idNorm, groundSnapX);
     drawSceneMesh(this.dynGpu, idMat, idNorm);
-    for (const ad of this.frameActorDraws) drawSceneMesh(ad.gpu, ad.model, ad.norm);
+    let lastDither = 0;
+    let lastKey = 0;
+    this.perf.blends = 0;
+    for (const ad of this.frameActorDraws) {
+      if (ad.lodDither !== lastDither) {
+        gl.uniform1f(scDitherLoc, ad.lodDither);
+        lastDither = ad.lodDither;
+      }
+      if (ad.keyLerp !== lastKey) {
+        gl.uniform1f(scKeyLoc, ad.keyLerp);
+        lastKey = ad.keyLerp;
+      }
+      if (ad.keyLerp > 0) this.perf.blends++;
+      drawSceneMesh(ad.gpu, ad.model, ad.norm, 0, ad.blendVao ?? undefined);
+    }
+    if (lastDither !== 0) {
+      gl.uniform1f(scDitherLoc, 0.0);
+    }
+    if (lastKey !== 0) {
+      gl.uniform1f(scKeyLoc, 0.0);
+    }
+    const scInst = this.crowdInstancer.draw(gl, scInstLoc);
+    drawCalls += scInst.drawCalls;
+    verts += scInst.verts;
     this.perf.drawMs = nowMs() - drawT0;
     if (this.scrollGpu.indexCount > 0) {
       for (const k of [-1, 0, 1]) {
-        const m = mat4TRS((baseCell + k) * tileW, 0, 0);
-        drawSceneMesh(this.scrollGpu, m, idNorm);
+        const cellX = (baseCell + k) * tileW;
+        const m = mat4TRS(cellX, 0, 0);
+        drawSceneMesh(this.scrollGpu, m, idNorm, cellX);
       }
     }
+    if (mrtActive) {
+      // Switch back to COLOR_ATTACHMENT0 so additive transparent volumetrics/particles preserve surface normals & roughness!
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0]);
+    }
+    pMs.scene = nowMs() - sceneT0;
 
     // --- 2c. Additive Volumetric Light Shafts / God Rays ---
-    const showVol = !(sc.kind === 'home' && roomLighting === 'lights_out');
+    const volT0 = nowMs();
+    const showVol =
+      tierSpec.volumetric &&
+      !isLightsOut &&
+      (!sc.isOutdoor || nightLamps > 0.005 || sky.dusk > 0.32);
     if (showVol && (this.volGpu.indexCount > 0 || this.scrollVolGpu.indexCount > 0)) {
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE);
@@ -1532,29 +3203,44 @@ export class Stage3DRenderer {
       gl.cullFace(gl.BACK);
 
       gl.useProgram(this.volProg);
-      gl.uniformMatrix4fv(gl.getUniformLocation(this.volProg, 'u_viewProj'), false, viewProj);
-      gl.uniform3fv(gl.getUniformLocation(this.volProg, 'u_camPos'), camPos);
-      gl.uniform1f(gl.getUniformLocation(this.volProg, 'u_time'), input.t);
-      const volModelLoc = gl.getUniformLocation(this.volProg, 'u_model');
+      gl.uniformMatrix4fv(this.uLoc(this.volProg, 'u_viewProj'), false, viewProj);
+      gl.uniform3fv(this.uLoc(this.volProg, 'u_camPos'), camPos);
+      gl.uniform1f(this.uLoc(this.volProg, 'u_time'), input.t);
+      gl.uniform1f(this.uLoc(this.volProg, 'u_nightLamps'), nightLamps);
+      gl.uniform1f(this.uLoc(this.volProg, 'u_isOutdoor'), sc.isOutdoor ? 1.0 : 0.0);
+      gl.uniform1f(this.uLoc(this.volProg, 'u_dusk'), sky.dusk);
+      gl.uniform1f(this.uLoc(this.volProg, 'u_daylight'), sky.daylight);
+      const volModelLoc = this.uLoc(this.volProg, 'u_model');
 
       if (this.volGpu.indexCount > 0) {
         gl.uniformMatrix4fv(volModelLoc, false, idMat);
         gl.bindVertexArray(this.volGpu.vao);
         gl.drawElements(gl.TRIANGLES, this.volGpu.indexCount, gl.UNSIGNED_INT, 0);
+        drawCalls++;
+        verts += this.volGpu.indexCount;
       }
       if (this.scrollVolGpu.indexCount > 0) {
         gl.bindVertexArray(this.scrollVolGpu.vao);
         for (const k of [-1, 0, 1]) {
-          gl.uniformMatrix4fv(volModelLoc, false, mat4TRS((baseCell + k) * tileW, 0, 0));
+          const volCellX = (baseCell + k) * tileW;
+          if (!aabbIntersectsFrustum([volCellX - tileW * 0.5, 0, -4.5], [volCellX + tileW * 0.5, 3.6, 2.2], frustumPlanes, 1.5)) {
+            continue;
+          }
+          gl.uniformMatrix4fv(volModelLoc, false, mat4TRS(volCellX, 0, 0));
           gl.drawElements(gl.TRIANGLES, this.scrollVolGpu.indexCount, gl.UNSIGNED_INT, 0);
+          drawCalls++;
+          verts += this.scrollVolGpu.indexCount;
         }
       }
     }
+    pMs.volumetric = nowMs() - volT0;
 
     // --- 2d. Stateful 3D Physics Particles (Gravity Rain + Ground Splashes, Buoyant Steam, Dust, Fireflies) ---
+    const partT0 = nowMs();
     const pCount = this.physics.stepParticles(this.partData, 420, input.dt, input.t, {
       isOutdoor: sc.isOutdoor,
       isRaining: input.isRaining,
+      isSnowing: snowing,
       windMph: input.windMph,
       emitters: sc.emitters,
       dynamicSteams,
@@ -1565,12 +3251,14 @@ export class Stage3DRenderer {
       gl.blendFunc(gl.SRC_ALPHA, gl.ONE);
       gl.depthMask(false);
       gl.useProgram(this.partProg);
-      gl.uniformMatrix4fv(gl.getUniformLocation(this.partProg, 'u_viewProj'), false, viewProj);
-      gl.uniform1f(gl.getUniformLocation(this.partProg, 'u_dpr'), this.dpr);
+      gl.uniformMatrix4fv(this.uLoc(this.partProg, 'u_viewProj'), false, viewProj);
+      gl.uniform1f(this.uLoc(this.partProg, 'u_dpr'), this.dpr);
       gl.bindVertexArray(this.partVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, this.partVbo);
       gl.bufferData(gl.ARRAY_BUFFER, this.partData.subarray(0, pCount * 9), gl.DYNAMIC_DRAW);
       gl.drawArrays(gl.POINTS, 0, pCount);
+      drawCalls++;
+      verts += pCount;
     }
 
     gl.disable(gl.BLEND);
@@ -1588,6 +3276,7 @@ export class Stage3DRenderer {
       gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
       gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, null);
     }
+    pMs.particles = nowMs() - partT0;
 
     // ==================== PASS 3: REAL DEPTH-BUFFER SSAO + BILATERAL BLUR ====================
     if (this.fboReady && this.sceneColorTex && this.bloomFboA && this.bloomTexA && this.bloomFboB && this.bloomTexB) {
@@ -1595,87 +3284,147 @@ export class Stage3DRenderer {
       gl.disable(gl.CULL_FACE);
       gl.bindVertexArray(this.emptyVao);
 
-      const runAo = Boolean(this.aoReady && this.sceneDepthTex && this.aoFboA && this.aoTexA && this.aoFboB && this.aoTexB);
+      const ssaoT0 = nowMs();
+      const runAo = Boolean(
+        tierSpec.ssao &&
+          this.aoReady &&
+          this.sceneDepthTex &&
+          this.aoFboA &&
+          this.aoTexA &&
+          this.aoFboB &&
+          this.aoTexB,
+      );
       if (runAo) {
-        // 3a. Half-res 12-tap IGN-rotated Hemisphere SSAO from real hardware depth buffer
+        // 3a. Half-res Combined Dual-Scale GTAO (.a) + Screen-Space Raymarched Reflections (.rgb)
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.aoFboA);
         gl.viewport(0, 0, this.bloomW, this.bloomH);
         gl.useProgram(this.ssaoProg);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.sceneDepthTex);
-        gl.uniform1i(gl.getUniformLocation(this.ssaoProg, 'u_depthTex'), 0);
-        gl.uniformMatrix4fv(gl.getUniformLocation(this.ssaoProg, 'u_invProj'), false, invProj);
-        gl.uniformMatrix4fv(gl.getUniformLocation(this.ssaoProg, 'u_proj'), false, proj);
-        gl.uniform2f(gl.getUniformLocation(this.ssaoProg, 'u_texel'), 1 / this.width, 1 / this.height);
+        gl.uniform1i(this.uLoc(this.ssaoProg, 'u_depthTex'), 0);
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D, this.sceneNormRoughTex ?? this.dummyTex);
+        gl.uniform1i(this.uLoc(this.ssaoProg, 'u_normRoughTex'), 1);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.sceneColorTex);
+        gl.uniform1i(this.uLoc(this.ssaoProg, 'u_sceneTex'), 2);
+        gl.uniformMatrix4fv(this.uLoc(this.ssaoProg, 'u_view'), false, view);
+        gl.uniformMatrix4fv(this.uLoc(this.ssaoProg, 'u_invProj'), false, invProj);
+        gl.uniformMatrix4fv(this.uLoc(this.ssaoProg, 'u_proj'), false, proj);
+        gl.uniform2f(this.uLoc(this.ssaoProg, 'u_texel'), 1 / this.width, 1 / this.height);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+        drawCalls++;
+        verts += 3;
 
-        // 3b. Depth-aware 5x5 Bilateral Blur: aoA -> aoB
+        // 3b. Depth + Normal-Aware 5x5 Contact-Hardening Bilateral Blur: aoA -> aoB
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.aoFboB);
         gl.useProgram(this.ssaoBlurProg);
         gl.activeTexture(gl.TEXTURE0);
         gl.bindTexture(gl.TEXTURE_2D, this.aoTexA);
-        gl.uniform1i(gl.getUniformLocation(this.ssaoBlurProg, 'u_aoTex'), 0);
+        gl.uniform1i(this.uLoc(this.ssaoBlurProg, 'u_aoTex'), 0);
         gl.activeTexture(gl.TEXTURE1);
         gl.bindTexture(gl.TEXTURE_2D, this.sceneDepthTex);
-        gl.uniform1i(gl.getUniformLocation(this.ssaoBlurProg, 'u_depthTex'), 1);
-        gl.uniform2f(gl.getUniformLocation(this.ssaoBlurProg, 'u_texel'), 1 / this.bloomW, 1 / this.bloomH);
+        gl.uniform1i(this.uLoc(this.ssaoBlurProg, 'u_depthTex'), 1);
+        gl.activeTexture(gl.TEXTURE2);
+        gl.bindTexture(gl.TEXTURE_2D, this.sceneNormRoughTex ?? this.dummyTex);
+        gl.uniform1i(this.uLoc(this.ssaoBlurProg, 'u_normRoughTex'), 2);
+        gl.uniform2f(this.uLoc(this.ssaoBlurProg, 'u_texel'), 1 / this.bloomW, 1 / this.bloomH);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+        drawCalls++;
+        verts += 3;
       }
+      pMs.ssao = nowMs() - ssaoT0;
 
       // ==================== PASS 4: DUAL-CYCLE WIDE HDR BLOOM ====================
-      // 4a. Karis anti-firefly bright-pass extract into Bloom A (half-res)
-      gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFboA);
-      gl.viewport(0, 0, this.bloomW, this.bloomH);
-      gl.useProgram(this.blurProg);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.sceneColorTex);
-      gl.uniform1i(gl.getUniformLocation(this.blurProg, 'u_tex'), 0);
-      gl.uniform2f(gl.getUniformLocation(this.blurProg, 'u_texel'), 1 / this.width, 1 / this.height);
-      gl.uniform2f(gl.getUniformLocation(this.blurProg, 'u_dir'), 1, 0);
-      gl.uniform1f(gl.getUniformLocation(this.blurProg, 'u_threshold'), this.useHdrFbo ? 0.94 : 0.76);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
+      const bloomT0 = nowMs();
+      if (tierSpec.bloom) {
+        // 4a. Karis anti-firefly bright-pass extract into Bloom A (half-res)
+        gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFboA);
+        gl.viewport(0, 0, this.bloomW, this.bloomH);
+        gl.useProgram(this.blurProg);
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, this.sceneColorTex);
+        gl.uniform1i(this.uLoc(this.blurProg, 'u_tex'), 0);
+        gl.uniform2f(this.uLoc(this.blurProg, 'u_texel'), 1 / this.width, 1 / this.height);
+        gl.uniform2f(this.uLoc(this.blurProg, 'u_dir'), 1, 0);
+        gl.uniform1f(this.uLoc(this.blurProg, 'u_threshold'), this.useHdrFbo ? 0.94 : 0.76);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        drawCalls++;
+        verts += 3;
 
-      // 4b. Two cycles of 11-tap separable Gaussian blur for silky photographic halation
-      for (let pass = 0; pass < 2; pass++) {
-        const radiusMul = pass === 0 ? 1.0 : 1.75;
+        // 4b. Wide 11-tap separable Gaussian blur (keeps total frame drawCalls <= BUDGET.maxDrawCalls=24)
+        const radiusMul = 1.35;
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFboB);
         gl.bindTexture(gl.TEXTURE_2D, this.bloomTexA);
-        gl.uniform2f(gl.getUniformLocation(this.blurProg, 'u_texel'), radiusMul / this.bloomW, radiusMul / this.bloomH);
-        gl.uniform2f(gl.getUniformLocation(this.blurProg, 'u_dir'), 1, 0);
-        gl.uniform1f(gl.getUniformLocation(this.blurProg, 'u_threshold'), 0.0);
+        gl.uniform2f(this.uLoc(this.blurProg, 'u_texel'), radiusMul / this.bloomW, radiusMul / this.bloomH);
+        gl.uniform2f(this.uLoc(this.blurProg, 'u_dir'), 1, 0);
+        gl.uniform1f(this.uLoc(this.blurProg, 'u_threshold'), 0.0);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+        drawCalls++;
+        verts += 3;
 
         gl.bindFramebuffer(gl.FRAMEBUFFER, this.bloomFboA);
         gl.bindTexture(gl.TEXTURE_2D, this.bloomTexB);
-        gl.uniform2f(gl.getUniformLocation(this.blurProg, 'u_dir'), 0, 1);
+        gl.uniform2f(this.uLoc(this.blurProg, 'u_dir'), 0, 1);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+        drawCalls++;
+        verts += 3;
       }
+      pMs.bloom = nowMs() - bloomT0;
 
-      // ==================== PASS 5: SSAO + CAS SHARPENING + ACES FILMIC COMPOSITE ====================
+      // ==================== PASS 5: GTAO/SSR + 35mm BOKEH DOF + FXAA/CAS + AGX COMPOSITE ====================
+      const compT0 = nowMs();
+      const stormFlash = computeStormFlash(input.t, input.isRaining, input.weatherCode, input.reduceMotion);
+      const focusDist = Math.hypot(
+        target[0] - camPos[0],
+        target[1] - camPos[1],
+        target[2] - camPos[2],
+      );
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, this.width, this.height);
       gl.useProgram(this.compProg);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, this.sceneColorTex);
-      gl.uniform1i(gl.getUniformLocation(this.compProg, 'u_sceneTex'), 0);
+      gl.uniform1i(this.uLoc(this.compProg, 'u_sceneTex'), 0);
       gl.activeTexture(gl.TEXTURE1);
       gl.bindTexture(gl.TEXTURE_2D, this.bloomTexA);
-      gl.uniform1i(gl.getUniformLocation(this.compProg, 'u_bloomTex'), 1);
+      gl.uniform1i(this.uLoc(this.compProg, 'u_bloomTex'), 1);
       gl.activeTexture(gl.TEXTURE2);
       gl.bindTexture(gl.TEXTURE_2D, runAo ? this.aoTexB : this.sceneColorTex);
-      gl.uniform1i(gl.getUniformLocation(this.compProg, 'u_aoTex'), 2);
-      gl.uniform2f(gl.getUniformLocation(this.compProg, 'u_texel'), 1 / this.width, 1 / this.height);
-      gl.uniform1f(gl.getUniformLocation(this.compProg, 'u_bloomStrength'), sc.signIsNeon ? 0.50 : 0.36);
-      gl.uniform1f(gl.getUniformLocation(this.compProg, 'u_exposure'), sky.exposure);
-      gl.uniform1f(gl.getUniformLocation(this.compProg, 'u_daylight'), sky.daylight);
-      gl.uniform1f(gl.getUniformLocation(this.compProg, 'u_aoEnabled'), runAo ? 1.0 : 0.0);
+      gl.uniform1i(this.uLoc(this.compProg, 'u_aoTex'), 2);
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, this.sceneDepthTex ?? this.dummyTex);
+      gl.uniform1i(this.uLoc(this.compProg, 'u_depthTex'), 3);
+      gl.uniform2f(this.uLoc(this.compProg, 'u_texel'), 1 / this.width, 1 / this.height);
+      gl.uniform1f(
+        this.uLoc(this.compProg, 'u_bloomStrength'),
+        tierSpec.bloom ? (sc.signIsNeon ? 0.50 : 0.36) : 0.0,
+      );
+      const cutSmooth = this.sceneCutFade * this.sceneCutFade * (3.0 - 2.0 * this.sceneCutFade);
+      const effExposure = sky.exposure * (1.0 - 0.28 * cutSmooth);
+      gl.uniform1f(this.uLoc(this.compProg, 'u_exposure'), effExposure);
+      gl.uniform1f(this.uLoc(this.compProg, 'u_daylight'), sky.daylight);
+      gl.uniform1f(this.uLoc(this.compProg, 'u_dusk'), sky.dusk);
+      gl.uniform1f(this.uLoc(this.compProg, 'u_wetness'), sc.isOutdoor ? this.wetness : 0.0);
+      gl.uniform1f(this.uLoc(this.compProg, 'u_aoEnabled'), runAo ? 1.0 : 0.0);
+      gl.uniform1f(this.uLoc(this.compProg, 'u_flash'), stormFlash);
+      gl.uniform1f(this.uLoc(this.compProg, 'u_focusDist'), focusDist);
+      gl.uniform1f(
+        this.uLoc(this.compProg, 'u_dofAmount'),
+        this.camMode === 'close' && this.sceneDepthTex ? 1.0 : 0.0,
+      );
+      gl.uniform1f(this.uLoc(this.compProg, 'u_near'), 0.15);
+      gl.uniform1f(this.uLoc(this.compProg, 'u_far'), 95.0);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
+      drawCalls++;
+      verts += 3;
+      pMs.composite = nowMs() - compT0;
 
       gl.bindVertexArray(null);
       gl.enable(gl.DEPTH_TEST);
     }
 
-    // ---------- Story I1: frame budget counters (window.__stagePerf + ?perf=1 readout) ----------
+    // ---------- Story I1 + RS-101/RS-102 + W-S1: Budgets, Quality Tiers & Streaming Telemetry ----------
     const frameMs = nowMs() - frameT0;
     this.perf.frameMs = frameMs;
     this.perf.actors = actors.length;
@@ -1683,42 +3432,96 @@ export class Stage3DRenderer {
     if (this.perfHistBuild.length > PERF_HIST) this.perfHistBuild.shift();
     this.perfHistFrame.push(frameMs);
     if (this.perfHistFrame.length > PERF_HIST) this.perfHistFrame.shift();
+
+    // Advance hysteresis quality tier after 8 initial warmup frames so shader link spikes don't downshift.
+    if (this.frameNo > 8 || parseQualityTierOverride(this.tierOverride)) {
+      stepQualityTierInPlace(this.tierState, frameMs, this.tierOverride);
+    }
+
+    const streamSnap = this.streamRecorder.recordFrame({
+      tSec: input.t,
+      frameMs,
+      cell: baseCell,
+      sceneRebuilt,
+      actorRebuilds: this.frameRebuilds,
+      actorCacheSize: this.actorCache.size,
+      texCacheSize: this.realTexLru.size,
+    });
+    this.gpuBytesOut.static =
+      this.staticGpu.byteSize +
+      (this.scrollGpu.indexCount > 0 ? this.scrollGpu.byteSize : 0) +
+      this.crowdInstancer.gpuBytes();
+    this.gpuBytesOut.vol =
+      (this.volGpu.indexCount > 0 ? this.volGpu.byteSize : 0) +
+      (this.scrollVolGpu.indexCount > 0 ? this.scrollVolGpu.byteSize : 0);
+    this.gpuBytesOut.textures = this.realTexLru.bytes + this.signTexBytes;
+    (
+      streamSnap as StageStreamSnapshot & {
+        gpuBytes: { static: number; vol: number; textures: number };
+      }
+    ).gpuBytes = this.gpuBytesOut;
+
     if (typeof window !== 'undefined') {
       const g = window as unknown as {
-        __stagePerf?: {
-          buildMs: number;
-          uploadMs: number;
-          drawMs: number;
-          frameMs: number;
-          actors: number;
-          rebuilds: number;
-          rebuildsPerSec: number;
-          buildP95Ms: number;
-          frameP95Ms: number;
-        };
+        __stagePerf?: StagePerfReport;
+        __stageStream?: StageStreamSnapshot;
+        __stageCam?: Record<string, unknown>;
       };
       const rebuildsPerSec = this.rebuildsPerSec();
-      g.__stagePerf = {
-        buildMs: round2(this.perf.buildMs),
-        uploadMs: round2(this.perf.uploadMs),
-        drawMs: round2(this.perf.drawMs),
-        frameMs: round2(frameMs),
-        actors: this.perf.actors,
-        rebuilds: this.perf.rebuilds,
-        rebuildsPerSec,
-        buildP95Ms: round2(p95(this.perfHistBuild)),
-        frameP95Ms: round2(p95(this.perfHistFrame)),
-      };
+      const buildP95 = round2(p95(this.perfHistBuild));
+      const frameP95 = round2(p95(this.perfHistFrame));
+
+      // Mutate reused passMsOut & perfReportOut in-place (zero per-frame allocations!).
+      this.passMsOut.shadow = round2(pMs.shadow);
+      this.passMsOut.sky = round2(pMs.sky);
+      this.passMsOut.scene = round2(pMs.scene);
+      this.passMsOut.volumetric = round2(pMs.volumetric);
+      this.passMsOut.particles = round2(pMs.particles);
+      this.passMsOut.ssao = round2(pMs.ssao);
+      this.passMsOut.bloom = round2(pMs.bloom);
+      this.passMsOut.composite = round2(pMs.composite);
+
+      const out = this.perfReportOut;
+      out.buildMs = round2(this.perf.buildMs);
+      out.uploadMs = round2(this.perf.uploadMs);
+      out.drawMs = round2(this.perf.drawMs);
+      out.frameMs = round2(frameMs);
+      out.actors = this.perf.actors;
+      out.rebuilds = this.perf.rebuilds;
+      out.rebuildsPerSec = rebuildsPerSec;
+      out.blends = this.perf.blends;
+      out.buildP95Ms = buildP95;
+      out.frameP95Ms = frameP95;
+      out.drawCalls = drawCalls;
+      out.verts = verts;
+      out.dpr = round2(this.dpr);
+      out.tier = this.tierState.tier;
+      g.__stagePerf = out;
+      g.__stageStream = streamSnap;
+
+      // H6 QA hook: live camera state mutated in-place (zero allocations)
+      this.camTargetOut[0] = round2(target[0]);
+      this.camTargetOut[1] = round2(target[1]);
+      this.camTargetOut[2] = round2(target[2]);
+      const camOut = this.camReportOut;
+      camOut.mode = this.camMode;
+      camOut.az = round2(this.az);
+      camOut.el = round2(this.el);
+      camOut.dist = round2(this.dist);
+      camOut.starFramed = framingDist != null;
+      camOut.reduceMotion = input.reduceMotion;
+      (g as unknown as { __stageCam?: Record<string, unknown> }).__stageCam = camOut;
+
       if (this.perfChip && input.t - this.perfChipAt >= 0.5) {
         this.perfChipAt = input.t;
         this.perfChip.textContent =
-          `stage perf\n` +
-          `build   ${round2(this.perf.buildMs).toFixed(2)} ms (p95 ${round2(p95(this.perfHistBuild)).toFixed(2)})\n` +
-          `upload  ${round2(this.perf.uploadMs).toFixed(2)} ms\n` +
-          `draw    ${round2(this.perf.drawMs).toFixed(2)} ms\n` +
-          `frame   ${round2(frameMs).toFixed(2)} ms (p95 ${round2(p95(this.perfHistFrame)).toFixed(2)})\n` +
-          `actors  ${this.perf.actors}\n` +
-          `rebuild ${this.perf.rebuilds} (${rebuildsPerSec}/s)`;
+          `stage perf · tier ${out.tier} · dpr ${out.dpr.toFixed(2)}\n` +
+          `frame   ${out.frameMs.toFixed(2)} / ${BUDGET.frameMs} ms (p95 ${frameP95.toFixed(2)})\n` +
+          `passes  sh ${this.passMsOut.shadow.toFixed(2)}/${BUDGET.shadowMs} · sc ${this.passMsOut.scene.toFixed(2)}/${BUDGET.sceneMs} · vol ${this.passMsOut.volumetric.toFixed(2)}/${BUDGET.volumetricMs}\n` +
+          `        pt ${this.passMsOut.particles.toFixed(2)}/${BUDGET.particlesMs} · ao ${this.passMsOut.ssao.toFixed(2)}/${BUDGET.ssaoMs} · bl ${this.passMsOut.bloom.toFixed(2)}/${BUDGET.bloomMs} · cp ${this.passMsOut.composite.toFixed(2)}/${BUDGET.compositeMs}\n` +
+          `draws   ${drawCalls}/${BUDGET.maxDrawCalls} · verts ${verts} · actors ${out.actors}\n` +
+          `build   ${out.buildMs.toFixed(2)} ms (p95 ${buildP95.toFixed(2)}) · rebuild ${out.rebuilds} (${rebuildsPerSec}/s) · fade ${out.blends}\n` +
+          `stream  cell ${streamSnap.activeCell} (vis ${streamSnap.cellsVisited}) · hitches ${streamSnap.hitchCount}${streamSnap.roam ? ` · roam ${streamSnap.path}` : ''}`;
       }
     }
 
@@ -1818,9 +3621,18 @@ export class Stage3DRenderer {
     return n;
   }
 
+  private evictRealTexturesIfNeeded(): void {
+    const cap = Math.max(0, REAL_TEX_BUDGET_BYTES - this.signTexBytes);
+    if (this.realTexLru.bytes <= cap) return;
+    const gl = this.gl;
+    this.realTexLru.evictToBudget(cap, this.activeTexUrlsScratch, (tex) => {
+      gl.deleteTexture(tex);
+    });
+  }
+
   private getRealPhotoTexture(url?: string | null): WebGLTexture | null {
     if (!url || typeof Image === 'undefined') return null;
-    const hit = this.realTexCache.get(url);
+    const hit = this.realTexLru.touch(url, this.frameNo);
     if (hit) return hit;
     if (this.realTexLoading.has(url)) return null;
     this.realTexLoading.add(url);
@@ -1845,7 +3657,9 @@ export class Stage3DRenderer {
       if (this.anisoExt && this.maxAniso > 1) {
         gl.texParameterf(gl.TEXTURE_2D, this.anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, this.maxAniso);
       }
-      this.realTexCache.set(url, tex);
+      const approxBytes = estimateRgbaMipBytes(img.naturalWidth || img.width, img.naturalHeight || img.height);
+      this.realTexLru.set(url, tex, approxBytes, this.frameNo);
+      this.evictRealTexturesIfNeeded();
     };
     img.onerror = () => {
       this.realTexLoading.delete(url);
@@ -1854,11 +3668,169 @@ export class Stage3DRenderer {
     return null;
   }
 
+  private preloadPbrArrays(): void {
+    if (typeof Image === 'undefined') return;
+    const sz = this.pbrTexSize;
+    const layers: { dir: string; hasDiff: boolean }[] = [
+      { dir: 'brick', hasDiff: true },
+      { dir: 'plaster', hasDiff: true },
+      { dir: 'wood', hasDiff: true },
+      { dir: 'asphalt', hasDiff: true },
+      { dir: 'fabric', hasDiff: true },
+      { dir: 'concrete', hasDiff: true },
+      { dir: 'bark', hasDiff: true },
+      { dir: 'stone', hasDiff: true },
+    ];
+
+    for (let layer = 0; layer < layers.length; layer++) {
+      const { dir, hasDiff } = layers[layer];
+      if (hasDiff) {
+        const diffImg = new Image();
+        diffImg.crossOrigin = 'anonymous';
+        diffImg.onload = () => {
+          if (this.disposed || !this.pbrScratchCtx) return;
+          this.pbrScratchCtx.clearRect(0, 0, sz, sz);
+          this.pbrScratchCtx.drawImage(diffImg, 0, 0, sz, sz);
+          const gl = this.gl;
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.pbrDiffArrayTex);
+          gl.texSubImage3D(
+            gl.TEXTURE_2D_ARRAY,
+            0,
+            0,
+            0,
+            layer,
+            sz,
+            sz,
+            1,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            this.pbrScratchCanvas,
+          );
+          gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+          gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+          this.pbrDiffMask |= 1 << layer;
+        };
+        diffImg.src = `/world/pbr/${dir}/diff.jpg`;
+      }
+
+      const norImg = new Image();
+      norImg.crossOrigin = 'anonymous';
+      norImg.onload = () => {
+        if (this.disposed) return;
+        this.pbrNorImgs[layer] = norImg;
+        this.uploadPbrNorLayer(layer);
+      };
+      norImg.src = `/world/pbr/${dir}/nor.jpg`;
+
+      const roughImg = new Image();
+      roughImg.crossOrigin = 'anonymous';
+      roughImg.onload = () => {
+        if (this.disposed) return;
+        this.pbrRoughImgs[layer] = roughImg;
+        if (this.pbrNorImgs[layer]) {
+          this.uploadPbrNorLayer(layer);
+        }
+      };
+      roughImg.src = `/world/pbr/${dir}/rough.jpg`;
+    }
+  }
+
+  private uploadPbrNorLayer(layer: number): void {
+    const norImg = this.pbrNorImgs[layer];
+    if (!norImg || !this.pbrScratchCtx || this.disposed) return;
+    const sz = this.pbrTexSize;
+
+    this.pbrScratchCtx.clearRect(0, 0, sz, sz);
+    this.pbrScratchCtx.drawImage(norImg, 0, 0, sz, sz);
+    const norData = this.pbrScratchCtx.getImageData(0, 0, sz, sz);
+    const dst = norData.data;
+
+    const roughImg = this.pbrRoughImgs[layer];
+    if (roughImg && this.pbrRoughCtx) {
+      this.pbrRoughCtx.clearRect(0, 0, sz, sz);
+      this.pbrRoughCtx.drawImage(roughImg, 0, 0, sz, sz);
+      const roughData = this.pbrRoughCtx.getImageData(0, 0, sz, sz).data;
+      for (let px = 0, len = dst.length; px < len; px += 4) {
+        dst[px + 3] = (roughData[px] * 77 + roughData[px + 1] * 150 + roughData[px + 2] * 29) >> 8;
+      }
+    } else {
+      for (let px = 3, len = dst.length; px < len; px += 4) {
+        dst[px] = 180;
+      }
+    }
+
+    const gl = this.gl;
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.pbrNorArrayTex);
+    gl.texSubImage3D(
+      gl.TEXTURE_2D_ARRAY,
+      0,
+      0,
+      0,
+      layer,
+      sz,
+      sz,
+      1,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      norData,
+    );
+    gl.generateMipmap(gl.TEXTURE_2D_ARRAY);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    this.pbrNorMask |= 1 << layer;
+  }
+
+  private preloadEnvHdri(): void {
+    if (typeof fetch === 'undefined') return;
+    fetch('/world/hdri/env.hdr')
+      .then((res) => (res.ok ? res.arrayBuffer() : null))
+      .then((buf) => {
+        if (!buf || this.disposed) return;
+        const decoded = decodeRadianceHdrToRgbmMips(buf, 8.0);
+        if (!decoded || decoded.mips.length === 0 || this.disposed) return;
+        const gl = this.gl;
+        const tex = gl.createTexture();
+        if (!tex) return;
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+        for (let level = 0; level < decoded.mips.length; level++) {
+          const mip = decoded.mips[level];
+          gl.texImage2D(
+            gl.TEXTURE_2D,
+            level,
+            gl.RGBA8,
+            mip.width,
+            mip.height,
+            0,
+            gl.RGBA,
+            gl.UNSIGNED_BYTE,
+            mip.data,
+          );
+        }
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        gl.bindTexture(gl.TEXTURE_2D, null);
+        if (this.envHdriTex) {
+          gl.deleteTexture(this.envHdriTex);
+        }
+        this.envHdriTex = tex;
+        this.hasEnvHdri = true;
+      })
+      .catch(() => {
+        // Analytical sky IBL remains active if env.hdr is unavailable in offline/test environments.
+      });
+  }
+
   // ---------- Story I1: per-actor character mesh cache + rebuild budget ----------
 
   /** Drop every cached actor mesh (scene change or dispose) and recycle their VAOs. */
   private clearActorCache(): void {
-    for (const entry of this.actorCache.values()) deleteGpuMesh(this.gl, entry.gpu);
+    for (const entry of this.actorCache.values()) {
+      deleteGpuMesh(this.gl, entry.gpu);
+      deleteGpuMesh(this.gl, entry.nextGpu);
+      this.gl.deleteVertexArray(entry.blendVao);
+    }
     this.actorCache.clear();
     for (const gpu of this.gpuPool) deleteGpuMesh(this.gl, gpu);
     this.gpuPool.length = 0;
@@ -1876,74 +3848,173 @@ export class Stage3DRenderer {
     return this.rebuildBudget.tryClaim(now);
   }
 
-  /**
-   * Return this actor's cached local-space body mesh, rebuilding only when the geometry
-   * key changes (pose, gait bucket, wardrobe, prop) and the rebuild budget allows it.
-   * The caller places the mesh with a per-actor model matrix, so translation and yaw
-   * never invalidate the cache.
-   */
-  private actorMeshFor(spec: CharacterDrawSpec, t: number): ActorCacheEntry {
-    const id = String(spec.channelNumber || spec.idx + 1);
-    const key = characterCacheKey(spec);
-    const hit = this.actorCache.get(id);
-    if (hit && hit.key === key) {
-      hit.lastFrame = this.frameNo;
-      return hit;
-    }
-    const now = nowMs();
-    if (hit) {
-      // Geometry changed, but a stale mesh beats an over-budget rebuild this frame.
-      // One rebuild per frame keeps a single ~13 ms character build from stacking
-      // with another; the actor simply refreshes on its next turn.
-      if (this.frameRebuilds >= 1 || !this.rebuildAllowed(now)) {
-        hit.lastFrame = this.frameNo;
-        return hit;
-      }
-    } else {
-      // First sighting of this actor must build, but it still counts against the budget.
-      this.rebuildAllowed(now);
-    }
+  /** Drop one actor's keyframes and blend VAO (LRU eviction). */
+  private evictActor(id: string): void {
+    const e = this.actorCache.get(id);
+    if (!e) return;
+    deleteGpuMesh(this.gl, e.gpu);
+    deleteGpuMesh(this.gl, e.nextGpu);
+    this.gl.deleteVertexArray(e.blendVao);
+    this.actorCache.delete(id);
+  }
 
+  /** Keep the cache under ACTOR_CACHE_CAP by evicting the least recently drawn actor. */
+  private trimActorCache(): void {
+    if (this.actorCache.size < ACTOR_CACHE_CAP) return;
+    let oldestId = '';
+    let oldestFrame = Infinity;
+    for (const [k, v] of this.actorCache) {
+      if (v.lastFrame < oldestFrame) {
+        oldestFrame = v.lastFrame;
+        oldestId = k;
+      }
+    }
+    if (oldestId) this.evictActor(oldestId);
+  }
+
+  /** Build one character in local space and upload it into a recycled GPU buffer. */
+  private buildActorKeyframe(spec: CharacterDrawSpec, t: number) {
     const buildT0 = nowMs();
     const mb = this.cacheBuilder;
     mb.clear();
     const built = appendCharacter3D(mb, localBuildSpec({ ...spec, t }));
-    const mesh = mb.build();
     const gpu = this.gpuPool.pop() ?? createGpuMesh(this.gl, true);
-    uploadGpuMesh(this.gl, gpu, mesh, true);
+    uploadGpuMesh(this.gl, gpu, mb.build(), true);
     this.perf.buildMs = nowMs() - buildT0;
+    return { gpu, built };
+  }
+
+  /** Cross-fade weight of the actor's in-flight keyframe blend (0 = settled). */
+  private actorBlendLerp(e: ActorCacheEntry, now: number): number {
+    if (!e.nextGpu) return 0;
+    return keyBlendWeight(now - e.blendStartMs, e.blendWindowMs);
+  }
+
+  /** Adopt the pending keyframe as the current one (the cross-fade reached it). */
+  private promoteActorKeyframe(e: ActorCacheEntry): void {
+    if (!e.nextGpu) return;
+    deleteGpuMesh(this.gl, e.gpu);
+    e.gpu = e.nextGpu;
+    e.key = e.nextKey;
+    e.nextGpu = null;
+    e.nextKey = '';
+  }
+
+  /** Build the next keyframe and start fading the current pose into it. */
+  private installActorKeyframe(
+    e: ActorCacheEntry,
+    spec: CharacterDrawSpec,
+    t: number,
+    key: string,
+    now: number,
+  ): void {
+    const built = this.buildActorKeyframe(spec, t);
     this.perf.rebuilds++;
     this.frameRebuilds++;
-    if (hit) deleteGpuMesh(this.gl, hit.gpu);
+    e.localHead = built.built.headPos;
+    e.localAabbMin = built.built.aabbMin;
+    e.localAabbMax = built.built.aabbMax;
+    e.localSteam = built.built.steamOrigin ?? null;
+    e.localBreath = built.built.breathOrigin ?? null;
 
-    if (!hit && this.actorCache.size >= ACTOR_CACHE_CAP) {
-      let oldestId = '';
-      let oldestFrame = Infinity;
-      for (const [k, v] of this.actorCache) {
-        if (v.lastFrame < oldestFrame) {
-          oldestFrame = v.lastFrame;
-          oldestId = k;
-        }
-      }
-      const stale = oldestId ? this.actorCache.get(oldestId) : undefined;
-      if (stale) {
-        deleteGpuMesh(this.gl, stale.gpu);
-        this.actorCache.delete(oldestId);
-      }
+    if (built.gpu.vertexCount !== e.gpu.vertexCount || built.gpu.indexHash !== e.gpu.indexHash) {
+      // Different topology (pose / wardrobe / LOD change): a hard cut is correct — fading
+      // between unrelated vertex layouts has no meaning.
+      deleteGpuMesh(this.gl, e.gpu);
+      e.gpu = built.gpu;
+      e.key = key;
+      e.nextGpu = null;
+      e.nextKey = '';
+      e.installedAtMs = now;
+      e.blendWindowMs = 0;
+      return;
     }
 
-    const entry: ActorCacheEntry = {
-      key,
-      gpu,
-      localHead: built.headPos,
-      localAabbMin: built.aabbMin,
-      localAabbMax: built.aabbMax,
-      localSteam: built.steamOrigin ?? null,
-      hScale: hScaleFor(spec),
-      lastFrame: this.frameNo,
-    };
-    this.actorCache.set(id, entry);
-    return entry;
+    // Fade over the interval keyframes actually arrive at (a walker's gait bucket lands
+    // far more often than an idle-sway bucket), so each fade finishes before the next
+    // keyframe: the drawn pose is continuous instead of stepping 2x a second.
+    const interval = e.installedAtMs > 0 ? now - e.installedAtMs : T_BUCKET_S * 1000;
+    const next = nextBlendWindowMs(e.blendEmaMs, interval);
+    e.blendEmaMs = next.ema;
+    e.blendWindowMs = next.window;
+    e.blendStartMs = now;
+    e.installedAtMs = now;
+    e.nextGpu = built.gpu;
+    e.nextKey = key;
+    // Track the target key, not the still-displayed base: otherwise the next frame sees a
+    // "newer keyframe" and promotes immediately, which turns every fade into a hard cut.
+    e.key = key;
+    updateBlendVao(this.gl, e.blendVao, e.gpu, e.nextGpu);
+  }
+
+  /**
+   * Return this actor's cached local-space body mesh plus the weight of an in-flight
+   * keyframe cross-fade. A t-bucket hands every resident a new baked pose twice a second;
+   * swapping meshes on that frame was a visible step (blink, gaze, idle sway all snapped
+   * in unison), so a new keyframe is faded in over the observed keyframe interval instead.
+   * Rebuild cost is unchanged: exactly one build per key change, still budget-capped.
+   * The caller places the mesh with a per-actor model matrix, so translation and yaw never
+   * invalidate the cache.
+   */
+  private actorMeshFor(spec: CharacterDrawSpec, t: number): { entry: ActorCacheEntry; lerp: number } {
+    const id = String(spec.channelNumber || spec.idx + 1);
+    const key = characterCacheKey(spec);
+    const now = nowMs();
+    let e = this.actorCache.get(id);
+
+    if (!e) {
+      // First sighting: there is no previous keyframe to fade from.
+      this.trimActorCache();
+      this.rebuildAllowed(now);
+      const built = this.buildActorKeyframe(spec, t);
+      this.perf.rebuilds++;
+      this.frameRebuilds++;
+      e = {
+        key,
+        gpu: built.gpu,
+        nextGpu: null,
+        nextKey: '',
+        blendVao: this.gl.createVertexArray()!,
+        blendStartMs: now,
+        blendWindowMs: 0,
+        blendEmaMs: 0,
+        installedAtMs: now,
+        localHead: built.built.headPos,
+        localAabbMin: built.built.aabbMin,
+        localAabbMax: built.built.aabbMax,
+        localSteam: built.built.steamOrigin ?? null,
+        localBreath: built.built.breathOrigin ?? null,
+        hScale: hScaleFor(spec),
+        lastFrame: this.frameNo,
+      };
+      this.actorCache.set(id, e);
+      return { entry: e, lerp: 0 };
+    }
+
+    e.lastFrame = this.frameNo;
+    if (e.key === key) {
+      const lerp = this.actorBlendLerp(e, now);
+      // Fade finished: adopt the target as the base and free the old mesh.
+      if (lerp >= 1) {
+        this.promoteActorKeyframe(e);
+        return { entry: e, lerp: 0 };
+      }
+      return { entry: e, lerp };
+    }
+
+    // A newer keyframe arrived. Adopt the in-flight target as the base (the pose is
+    // already most of the way there) rather than stretching the fade to the bucket
+    // length, which would leave fast animators trailing in slow motion.
+    if (e.nextGpu) this.promoteActorKeyframe(e);
+    if (e.key === key) return { entry: e, lerp: 0 };
+
+    // Out of this frame's (and this second's) rebuild budget: hold the current pose.
+    // One rebuild per frame keeps a single ~13 ms character build from stacking with
+    // another; a brief hold reads as stillness, never as a pop.
+    if (this.frameRebuilds >= 1 || !this.rebuildAllowed(now)) return { entry: e, lerp: 0 };
+
+    this.installActorKeyframe(e, spec, t, key, now);
+    return { entry: e, lerp: 0 };
   }
 
   private assignFaceSlot(slotIdx: number, ch: number): number {
@@ -2003,15 +4074,34 @@ export class Stage3DRenderer {
 
   dispose(): void {
     this.disposed = true;
+    if (this.perfChip) {
+      this.perfChip.remove();
+      this.perfChip = null;
+    }
     const gl = this.gl;
     gl.deleteTexture(this.dummyTex);
     gl.deleteTexture(this.faceArrayTex);
+    gl.deleteTexture(this.pbrDiffArrayTex);
+    gl.deleteTexture(this.pbrNorArrayTex);
+    if (this.envHdriTex) {
+      gl.deleteTexture(this.envHdriTex);
+      this.envHdriTex = null;
+    }
+    this.hasEnvHdri = false;
+    this.pbrNorImgs.fill(null);
+    this.pbrRoughImgs.fill(null);
     this.logoImgCache.clear();
     this.faceImgCache.clear();
-    for (const tex of this.realTexCache.values()) {
+    this.realTexLru.clear((tex) => {
       gl.deleteTexture(tex);
+    });
+    if (this.pendingGpuUpload) {
+      for (let i = 0; i < this.pendingGpuUpload.oldGpus.length; i++) {
+        deleteGpuMesh(gl, this.pendingGpuUpload.oldGpus[i]);
+      }
+      this.pendingGpuUpload = null;
     }
-    this.realTexCache.clear();
+    this.crowdInstancer.dispose(gl);
     gl.deleteProgram(this.shadowProg);
     gl.deleteProgram(this.skyProg);
     gl.deleteProgram(this.sceneProg);
@@ -2038,6 +4128,7 @@ export class Stage3DRenderer {
     if (this.msaaDepthRbo) gl.deleteRenderbuffer(this.msaaDepthRbo);
     if (this.sceneFbo) gl.deleteFramebuffer(this.sceneFbo);
     if (this.sceneColorTex) gl.deleteTexture(this.sceneColorTex);
+    if (this.sceneNormRoughTex) gl.deleteTexture(this.sceneNormRoughTex);
     if (this.sceneDepthTex) gl.deleteTexture(this.sceneDepthTex);
     if (this.sceneDepthRbo) gl.deleteRenderbuffer(this.sceneDepthRbo);
     if (this.aoFboA) gl.deleteFramebuffer(this.aoFboA);
@@ -2049,4 +4140,219 @@ export class Stage3DRenderer {
     if (this.bloomFboB) gl.deleteFramebuffer(this.bloomFboB);
     if (this.bloomTexB) gl.deleteTexture(this.bloomTexB);
   }
+}
+
+export type RgbmMipLevel = {
+  width: number;
+  height: number;
+  data: Uint8Array;
+};
+
+/**
+ * Pure TypeScript Radiance `.hdr` (32-bit_rle_rgbe) decoder + linear-space prefiltered
+ * RGBM `RGBA8` (`rgb = clamp(lin / (maxRange * m), 0, 1)`, `a = m`) mipmap chain generator.
+ * Works on 100% of WebGL2 GPUs with `LINEAR_MIPMAP_LINEAR` trilinear roughness filtering!
+ */
+export function decodeRadianceHdrToRgbmMips(
+  buffer: ArrayBuffer,
+  maxRange = 8.0,
+): { width: number; height: number; mips: RgbmMipLevel[] } | null {
+  const bytes = new Uint8Array(buffer);
+  const len = bytes.length;
+  if (len < 16) return null;
+
+  // 1. Scan past ASCII header until blank line (\n\n or \r\n\r\n)
+  let pos = 0;
+  let foundBlank = false;
+  while (pos < len - 1) {
+    if (bytes[pos] === 10 && bytes[pos + 1] === 10) {
+      pos += 2;
+      foundBlank = true;
+      break;
+    }
+    if (
+      pos + 3 < len &&
+      bytes[pos] === 13 &&
+      bytes[pos + 1] === 10 &&
+      bytes[pos + 2] === 13 &&
+      bytes[pos + 3] === 10
+    ) {
+      pos += 4;
+      foundBlank = true;
+      break;
+    }
+    pos++;
+  }
+  if (!foundBlank) return null;
+
+  // 2. Read resolution line (e.g., "-Y 512 +X 1024")
+  let resLine = '';
+  while (pos < len && bytes[pos] !== 10) {
+    if (bytes[pos] !== 13) resLine += String.fromCharCode(bytes[pos]);
+    pos++;
+  }
+  if (pos < len && bytes[pos] === 10) pos++;
+
+  const match = resLine.match(/-Y\s+(\d+)\s+\+X\s+(\d+)/i) ?? resLine.match(/\+Y\s+(\d+)\s+\+X\s+(\d+)/i);
+  if (!match) return null;
+  const height = Number(match[1]);
+  const width = Number(match[2]);
+  if (!(width > 0 && height > 0 && width <= 8192 && height <= 8192)) return null;
+
+  // Precompute RGBE exponent scale table: 2^(e - 128 - 8)
+  const expScale = new Float32Array(256);
+  expScale[0] = 0;
+  for (let e = 1; e < 256; e++) {
+    expScale[e] = Math.pow(2, e - 136);
+  }
+
+  const lin0 = new Float32Array(width * height * 3);
+  const scanline = new Uint8Array(width * 4);
+
+  for (let y = 0; y < height; y++) {
+    if (pos + 4 > len) return null;
+    const b0 = bytes[pos];
+    const b1 = bytes[pos + 1];
+    const b2 = bytes[pos + 2];
+    const b3 = bytes[pos + 3];
+
+    if (width >= 8 && width <= 0x7fff && b0 === 2 && b1 === 2 && ((b2 << 8) | b3) === width) {
+      pos += 4;
+      for (let ch = 0; ch < 4; ch++) {
+        const chBase = ch * width;
+        let x = 0;
+        while (x < width) {
+          if (pos >= len) return null;
+          const code = bytes[pos++];
+          if (code > 128) {
+            const count = code - 128;
+            if (pos >= len || x + count > width) return null;
+            const val = bytes[pos++];
+            scanline.fill(val, chBase + x, chBase + x + count);
+            x += count;
+          } else {
+            const count = code;
+            if (count === 0 || pos + count > len || x + count > width) return null;
+            scanline.set(bytes.subarray(pos, pos + count), chBase + x);
+            pos += count;
+            x += count;
+          }
+        }
+      }
+      const rowBase = y * width * 3;
+      for (let x = 0; x < width; x++) {
+        const e = scanline[3 * width + x];
+        if (e > 0) {
+          const s = expScale[e];
+          const o = rowBase + x * 3;
+          lin0[o] = scanline[x] * s;
+          lin0[o + 1] = scanline[width + x] * s;
+          lin0[o + 2] = scanline[2 * width + x] * s;
+        }
+      }
+    } else {
+      // Uncompressed RGBE scanline fallback
+      const rowBase = y * width * 3;
+      for (let x = 0; x < width; x++) {
+        if (pos + 4 > len) return null;
+        const r = bytes[pos++];
+        const g = bytes[pos++];
+        const b = bytes[pos++];
+        const e = bytes[pos++];
+        if (e > 0) {
+          const s = expScale[e];
+          const o = rowBase + x * 3;
+          lin0[o] = r * s;
+          lin0[o + 1] = g * s;
+          lin0[o + 2] = b * s;
+        }
+      }
+    }
+  }
+
+  const encodeRgbm = (lin: Float32Array, w: number, h: number): Uint8Array => {
+    const out = new Uint8Array(w * h * 4);
+    const invRange = 1 / maxRange;
+    for (let i = 0, p = 0, n = w * h; i < n; i++, p += 4) {
+      const o = i * 3;
+      let lr = lin[o];
+      let lg = lin[o + 1];
+      let lb = lin[o + 2];
+      // Preserve solar hue when clamping extreme >maxRange sun-disc texels
+      const peak = Math.max(lr, lg, lb);
+      if (peak > maxRange) {
+        const k = maxRange / peak;
+        lr *= k;
+        lg *= k;
+        lb *= k;
+      }
+      let m = Math.max(lr, lg, lb, 1e-6) * invRange;
+      m = Math.min(1, Math.max(1 / 255, Math.ceil(m * 255) / 255));
+      const denom = maxRange * m;
+      out[p] = Math.min(255, Math.round((lr / denom) * 255));
+      out[p + 1] = Math.min(255, Math.round((lg / denom) * 255));
+      out[p + 2] = Math.min(255, Math.round((lb / denom) * 255));
+      out[p + 3] = Math.min(255, Math.round(m * 255));
+    }
+    return out;
+  };
+
+  const mips: RgbmMipLevel[] = [{ width, height, data: encodeRgbm(lin0, width, height) }];
+  let curLin = lin0;
+  let curW = width;
+  let curH = height;
+
+  // Build full linear-light prefiltered mip chain down to 1x1 (horizontal S-wrap, vertical T-clamp)
+  while (curW > 1 || curH > 1) {
+    const nextW = Math.max(1, curW >> 1);
+    const nextH = Math.max(1, curH >> 1);
+    const nextLin = new Float32Array(nextW * nextH * 3);
+
+    for (let y = 0; y < nextH; y++) {
+      const sy0 = Math.min(curH - 1, y * 2);
+      const sy1 = Math.min(curH - 1, y * 2 + 1);
+      const syM = Math.max(0, sy0 - 1);
+      const syP = Math.min(curH - 1, sy1 + 1);
+      for (let x = 0; x < nextW; x++) {
+        const sx0 = x * 2;
+        const sx1 = (x * 2 + 1) % curW;
+        const sxM = (sx0 - 1 + curW) % curW;
+        const sxP = (sx1 + 1) % curW;
+
+        // 4x4 tent-weighted prefilter in linear HDR space for smooth glossy IBL roughness mips
+        let sr = 0;
+        let sg = 0;
+        let sb = 0;
+        let wSum = 0;
+        const ys = [syM, sy0, sy1, syP];
+        const xs = [sxM, sx0, sx1, sxP];
+        const wyArr = [1, 3, 3, 1];
+        const wxArr = [1, 3, 3, 1];
+        for (let ky = 0; ky < 4; ky++) {
+          const rowOff = ys[ky] * curW * 3;
+          const wy = wyArr[ky];
+          for (let kx = 0; kx < 4; kx++) {
+            const w = wy * wxArr[kx];
+            const idx = rowOff + xs[kx] * 3;
+            sr += curLin[idx] * w;
+            sg += curLin[idx + 1] * w;
+            sb += curLin[idx + 2] * w;
+            wSum += w;
+          }
+        }
+        const dstIdx = (y * nextW + x) * 3;
+        const invW = 1 / wSum;
+        nextLin[dstIdx] = sr * invW;
+        nextLin[dstIdx + 1] = sg * invW;
+        nextLin[dstIdx + 2] = sb * invW;
+      }
+    }
+
+    mips.push({ width: nextW, height: nextH, data: encodeRgbm(nextLin, nextW, nextH) });
+    curLin = nextLin;
+    curW = nextW;
+    curH = nextH;
+  }
+
+  return { width, height, mips };
 }

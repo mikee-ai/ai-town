@@ -10,6 +10,8 @@ import TvChannelView from './TvChannelView';
 import { formatCh, type HubSummary, type ViewMode } from './types';
 
 const AdminConsole = lazy(() => import('./AdminConsole'));
+const TownForum = lazy(() => import('./TownForum'));
+const WebApp = lazy(() => import('./WebApp'));
 const ChannelGuide = lazy(() => import('./ChannelGuide'));
 const MapCanvas = lazy(() => import('./MapCanvas'));
 const MultiCamView = lazy(() => import('./MultiCamView'));
@@ -24,16 +26,21 @@ function readInitialUrl(): { mode: ViewMode; ch: number; town: string | null } {
   const sp = new URLSearchParams(window.location.search);
   const pathIsAdmin =
     window.location.pathname === '/admin' || window.location.pathname.startsWith('/admin/');
+  const pathIsForum =
+    window.location.pathname === '/forum' || window.location.pathname.startsWith('/forum/');
   const rawMode = sp.get('mode');
   const mode: ViewMode = pathIsAdmin
     ? 'admin'
-    : rawMode === 'admin' ||
-        rawMode === 'multicam' ||
-        rawMode === 'guide' ||
-        rawMode === 'map' ||
-        rawMode === 'tv'
-      ? rawMode
-      : 'tv';
+    : pathIsForum || rawMode === 'forum'
+      ? 'forum'
+      : rawMode === 'admin' ||
+          rawMode === 'multicam' ||
+          rawMode === 'guide' ||
+          rawMode === 'map' ||
+          rawMode === 'web' ||
+          rawMode === 'tv'
+        ? rawMode
+        : 'tv';
   const ch = Math.max(1, Math.min(1620, Number(sp.get('ch')) || 1));
   const town = sp.get('town') || null;
   return { mode, ch, town };
@@ -118,8 +125,10 @@ function GeoAppInner() {
   } | null>(null);
 
   const needDirectory =
-    mode === 'guide' || mode === 'multicam' || (!autoPickedInitial && mode !== 'admin');
-  const needHubs = (mode !== 'tv' && mode !== 'admin') || showRecaps;
+    mode !== 'web' &&
+    mode !== 'forum' &&
+    (mode === 'guide' || mode === 'multicam' || (!autoPickedInitial && mode !== 'admin'));
+  const needHubs = (mode !== 'tv' && mode !== 'admin' && mode !== 'web') || showRecaps;
 
   const hubsQ = useQuery(hubsQueryRef, needHubs ? {} : 'skip');
   const stats = useQuery(api.geo.queries.stats, mode === 'map' ? {} : 'skip');
@@ -266,13 +275,25 @@ function GeoAppInner() {
       window.history.replaceState(null, '', `${onAdminPath ? '/admin' : ''}${qs ? `?${qs}` : ''}`);
       return;
     }
+    if (mode === 'forum') {
+      window.history.replaceState(null, '', '/forum');
+      return;
+    }
     sp.set('mode', mode);
     if (mode === 'tv') sp.set('ch', String(channel));
     if (mode === 'map' && slug) sp.set('town', slug);
+    // In-world web: the open publication is part of the shareable URL.
+    if (mode === 'web') {
+      const site = new URLSearchParams(window.location.search).get('site');
+      if (site) sp.set('site', site);
+    }
     // I3: keep the visual override shareable/reloadable on every nav.
     if (previewClock.minuteOfDay != null) sp.set('minute', String(previewClock.minuteOfDay));
     if (previewClock.day != null) sp.set('day', String(previewClock.day));
     if (new URLSearchParams(window.location.search).get('perf') === '1') sp.set('perf', '1');
+    // Keep the renderer switch: dropping it made ?engine=legacy unreachable (the URL rewrite
+    // ran before SimsStage read the param), so the legacy WebGL2 path could not be opened.
+    if (new URLSearchParams(window.location.search).get('engine') === 'legacy') sp.set('engine', 'legacy');
     window.history.replaceState(null, '', `/?${sp.toString()}`);
   }, [mode, channel, slug, previewClock]);
 
@@ -405,6 +426,8 @@ function GeoAppInner() {
               ['multicam', '🎛️ Multi-Cam'],
               ['guide', '🗂️ Guide'],
               ['map', '🗺️ Map'],
+              ['web', '🌐 Web'],
+              ['forum', '🏘️ Forum'],
             ] as [ViewMode, string][]
           ).map(([k, lbl]) => (
             <button
@@ -460,8 +483,14 @@ function GeoAppInner() {
               </span>
             </div>
           ) : null}
-          <div className="geo-now">
-            <span className="time mono">{timeLabel}</span>
+          <div
+            className="geo-now"
+            title="Real local time in the Carolinas (Eastern) — the town runs on this clock"
+          >
+            <span className="time mono">
+              {timeLabel}
+              <span className="tz">ET</span>
+            </span>
             <span className="date">{dateLabel}</span>
           </div>
         </div>
@@ -514,6 +543,10 @@ function GeoAppInner() {
                 onTuneChannel={tuneToChannel}
                 onExit={() => setMode('tv')}
               />
+            ) : mode === 'web' ? (
+              <WebApp />
+            ) : mode === 'forum' ? (
+              <TownForum hubs={hubs} />
             ) : (
               <div className="geo-main">
                 <aside className="geo-rail">

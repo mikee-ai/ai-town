@@ -15,6 +15,7 @@
  */
 
 import { clamp, hashFloat } from './math';
+import { CollisionLayer, type BoxCollider2D } from './physics';
 
 export type Vec2 = { x: number; z: number };
 
@@ -219,6 +220,125 @@ export function spawnDeliveryRun(
   id = `delivery_${seed}`,
 ): VehicleBody {
   return spawnVehicle({ id, lane, laneS: 0, role: 'delivery', seed, dockS, speed: 0 });
+}
+
+/**
+ * A lane authored by the street scene, in block-local metres (origin = block centre).
+ * `docks` are local x offsets of the flagged loading bays on this lane.
+ */
+export type StreetLaneSpec = {
+  id: string;
+  z: number;
+  dir: 1 | -1;
+  halfSpan: number;
+  speedLimit: number;
+  docks: readonly number[];
+};
+
+/** Build the drivable polyline for an authored street lane (local coordinates). */
+export function buildStreetLane(spec: StreetLaneSpec): PreparedLane {
+  const a = spec.dir === 1 ? -spec.halfSpan : spec.halfSpan;
+  const b = -a;
+  return prepareLane({
+    id: spec.id,
+    points: [
+      { x: a, z: spec.z },
+      { x: b, z: spec.z },
+    ],
+    closed: false,
+    speedLimit: spec.speedLimit,
+  });
+}
+
+/** Arc length of a local dock x offset on this lane. */
+export function dockArcLength(spec: StreetLaneSpec, dockX: number): number {
+  const s = spec.dir === 1 ? dockX + spec.halfSpan : spec.halfSpan - dockX;
+  return clamp(s, 0, spec.halfSpan * 2);
+}
+
+/** Planar AABB a van body occupies, for merging into the actor collision set. */
+export function vehicleCollider(body: VehicleBody): BoxCollider2D {
+  const cos = Math.abs(Math.cos(body.heading));
+  const sin = Math.abs(Math.sin(body.heading));
+  const extX = body.halfWidth * cos + body.halfLength * sin;
+  const extZ = body.halfWidth * sin + body.halfLength * cos;
+  return {
+    minX: body.x - extX,
+    maxX: body.x + extX,
+    minZ: body.z - extZ,
+    maxZ: body.z + extZ,
+    tag: 'car_van',
+    layer: CollisionLayer.VEHICLE,
+  };
+}
+
+/** Stable 32-bit seed from a lane id, so a hub always runs the same delivery schedule. */
+export function hashSeed(text: string): number {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h || 1;
+}
+
+export type DeliveryFleetOpts = {
+  lane: PreparedLane;
+  /** Arc lengths of the flagged docks on this lane. */
+  docks: readonly number[];
+  seed: number;
+  /** 1-3 runs per hub; derived from the seed when omitted. */
+  runs?: number;
+};
+
+/**
+ * Q1 delivery schedule: 1-3 runs per hub. Each run spawns at the lane's entry edge, drives to
+ * its dock, dwells 20-40 s, then leaves and despawns. Bodies stay in lane-local coordinates so
+ * the renderer can drop the whole fleet at the camera anchor without rebuilding anything.
+ */
+export class DeliveryFleet {
+  readonly lane: PreparedLane;
+  readonly runs: number;
+  private readonly docks: readonly number[];
+  private readonly seed: number;
+  private bodies: VehicleBody[] = [];
+  private spawned = 0;
+  private timer = 0;
+
+  constructor(opts: DeliveryFleetOpts) {
+    if (opts.docks.length === 0) throw new Error(`delivery fleet ${opts.lane.id}: no docks`);
+    this.lane = opts.lane;
+    this.docks = opts.docks;
+    this.seed = opts.seed | 0;
+    this.runs = clamp(opts.runs ?? 1 + Math.floor(hashFloat(this.seed + 17) * 3), 1, 3);
+  }
+
+  get vans(): readonly VehicleBody[] {
+    return this.bodies;
+  }
+
+  get spawnedRuns(): number {
+    return this.spawned;
+  }
+
+  step(dt: number, actors: readonly VehicleActor[] = []): VehicleBody[] {
+    if (this.spawned < this.runs) {
+      this.timer -= clamp(dt, 0, 0.1);
+      if (this.timer <= 0) {
+        const idx = this.spawned++;
+        const dockS = this.docks[idx % this.docks.length];
+        this.bodies.push(
+          spawnDeliveryRun(this.lane, this.seed + idx * 7919, dockS, `van_${this.seed}_${idx}`),
+        );
+        this.timer = 18 + hashFloat(this.seed + idx * 131) * 14;
+      }
+    }
+    stepVehicles(this.bodies, [this.lane], { dt, actors });
+    for (let i = this.bodies.length - 1; i >= 0; i--) {
+      if (this.bodies[i].phase === 'done') this.bodies.splice(i, 1);
+    }
+    return this.bodies;
+  }
 }
 
 export type VehicleActor = { x: number; z: number; radius?: number };
