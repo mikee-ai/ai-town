@@ -8,6 +8,7 @@
  *  - P4: Stateful 3D Particle Integrator (Gravity Rain + Ground Splashes, Buoyant Trailing Steam, Dust, Fireflies)
  *  - P5: 2-DOF Damped Spherical Pendulums for Hanging Lamps & Chandeliers
  *  - P6: Critically-Damped 2nd-Order Spring Camera + Indoor Room-Wall Clamping
+ *  - T1: Pooled Projectile Integrator (gravity + quadratic drag, bounce, walls, props, actors)
  */
 
 import { clamp, hashFloat, type Vec3 } from './math';
@@ -950,6 +951,8 @@ export const MAX_PROJECTILES = 128;
 export const PROJECTILE_MAX_BOUNCES = 3;
 /** Tangential velocity kept after a ground bounce (asphalt / grass grip). */
 export const PROJECTILE_GROUND_FRICTION = 0.78;
+/** A spent projectile sits still this long after its third bounce, then despawns. */
+export const PROJECTILE_REST_S = 0.15;
 /** Actor capsule used by sphere-vs-capsule tests (metres). */
 export const PROJECTILE_ACTOR_RADIUS = 0.28;
 export const PROJECTILE_ACTOR_HEIGHT = 1.7;
@@ -982,6 +985,12 @@ export type Projectile = {
   lastHit: ProjectileHit;
   /** Actor id from the last capsule contact (-1 when none) — R2 consumes this. */
   hitActorId: number;
+  /** Outward normal and normal-impulse magnitude (kg·m/s) of that actor contact. */
+  hitNormal: Vec3;
+  hitImpulse: number;
+  /** After the third bounce the body sits still for `restT` seconds, then despawns. */
+  resting: boolean;
+  restT: number;
 };
 
 export type ProjectileInit = {
@@ -1186,6 +1195,7 @@ export class StagePhysicsWorld {
   private particleCursor = 0;
   private nextPropId = 1;
   private nextProjectileId = 1;
+  private projectileAccum = 0;
   private snowSpawnAccum = 0;
   private frameCounter = 0;
   private accum = 0;
@@ -1267,6 +1277,10 @@ export class StagePhysicsWorld {
         groundY: 0,
         lastHit: 'none',
         hitActorId: -1,
+        hitNormal: [0, 1, 0],
+        hitImpulse: 0,
+        resting: false,
+        restT: 0,
       });
     }
     for (let i = 0; i < MAX_PROP_BODIES; i++) {
@@ -1311,6 +1325,8 @@ export class StagePhysicsWorld {
 
   resetScene(): void {
     this.actors.clear();
+    this.activeStates.length = 0;
+    this.activeTargets.length = 0;
     this.fastActors.fill(undefined);
     for (let i = 0; i < MAX_HAIR_CHAINS; i++) {
       this.hairChainPool[i].ownerId = -1;
@@ -1327,10 +1343,13 @@ export class StagePhysicsWorld {
     this.lastBroadphaseLen = -1;
     this.lastBroadphaseSig = NaN;
     this.clearProps();
+    this.projectileAccum = 0;
     for (let i = 0; i < this.projectiles.length; i++) {
       this.projectiles[i].active = false;
       this.projectiles[i].age = 0;
       this.projectiles[i].bounces = 0;
+      this.projectiles[i].resting = false;
+      this.projectiles[i].restT = 0;
     }
     for (let i = 0; i < this.ragdolls.length; i++) {
       this.ragdolls[i].active = false;
@@ -1527,9 +1546,7 @@ export class StagePhysicsWorld {
     }
     if (!anyAwake) return this.props;
 
-    if (colliders.length > 0) {
-      this.broadphase.build(colliders);
-    }
+    if (colliders.length > 0) this.ensureBroadphase(colliders);
 
     const propMask = CollisionLayer.WALL | CollisionLayer.FURNITURE | CollisionLayer.VEHICLE;
 
@@ -1698,21 +1715,27 @@ export class StagePhysicsWorld {
     slot.groundY = 0;
     slot.lastHit = 'none';
     slot.hitActorId = -1;
+    slot.hitNormal[0] = 0;
+    slot.hitNormal[1] = 1;
+    slot.hitNormal[2] = 0;
+    slot.hitImpulse = 0;
+    slot.resting = false;
+    slot.restT = 0;
     return slot;
   }
 
   /**
-   * T1: step live projectiles one fixed tick — gravity, quadratic drag, ground bounce
-   * with restitution + tangential friction, walls via the P1 broadphase, props by mass
-   * ratio and actor capsules as an impulse only (R2 owns the reaction). Dormant cost is
-   * one pool scan, and nothing allocates per frame.
+   * T1: step live projectiles on the shared fixed 60 Hz clock — gravity, quadratic drag,
+   * ground bounce with restitution + tangential friction, walls via the P1 broadphase,
+   * props by mass ratio and actor capsules as an impulse only (R2 owns the reaction).
+   * The frame delta is accumulated into whole 1/60 s ticks, so 30 fps and 60 fps replay
+   * the same flight. Dormant cost is one pool scan; nothing allocates per frame.
    */
   stepProjectiles(
     dtIn: number,
     colliders: readonly BoxCollider2D[] = [],
     groundYAt?: (x: number, z: number) => number,
   ): void {
-    const dt = clamp(dtIn, 0.001, 0.05);
     let live = false;
     for (let i = 0; i < this.projectiles.length; i++) {
       if (this.projectiles[i].active) {
@@ -1720,14 +1743,36 @@ export class StagePhysicsWorld {
         break;
       }
     }
-    if (!live) return;
+    if (!live) {
+      this.projectileAccum = 0;
+      return;
+    }
 
+    const FIXED = 1 / 60;
+    this.projectileAccum = Math.min(this.projectileAccum + clamp(dtIn, 0.001, 0.05), 0.06);
+    let ticks = Math.floor(this.projectileAccum / FIXED + 1e-6);
+    if (ticks > 4) ticks = 4;
+    this.projectileAccum -= ticks * FIXED;
+    if (this.projectileAccum < 0) this.projectileAccum = 0;
+    for (let s = 0; s < ticks; s++) this.stepProjectilesFixed(FIXED, colliders, groundYAt);
+  }
+
+  private stepProjectilesFixed(
+    dt: number,
+    colliders: readonly BoxCollider2D[],
+    groundYAt?: (x: number, z: number) => number,
+  ): void {
     if (colliders.length > 0) this.ensureBroadphase(colliders);
     const wallMask = CollisionLayer.WALL | CollisionLayer.FURNITURE | CollisionLayer.VEHICLE;
 
     for (let i = 0; i < this.projectiles.length; i++) {
       const p = this.projectiles[i];
       if (!p.active) continue;
+      if (p.resting) {
+        p.restT -= dt;
+        if (p.restT <= 0) this.despawnProjectile(p);
+        continue;
+      }
       p.age += dt;
       if (p.age >= p.life) {
         p.active = false;
@@ -1735,7 +1780,7 @@ export class StagePhysicsWorld {
       }
 
       // 1. Gravity + quadratic drag, explicit Euler at the fixed timestep.
-      const speed = Math.hypot(p.vx, p.vy, p.vz);
+      const speed = Math.sqrt(p.vx * p.vx + p.vy * p.vy + p.vz * p.vz);
       const drag = p.dragK > 0 ? p.dragK * speed : 0;
       p.vx -= p.vx * drag * dt;
       p.vy -= (9.81 + p.vy * drag) * dt;
@@ -1757,8 +1802,11 @@ export class StagePhysicsWorld {
           p.bounces++;
           p.lastHit = 'ground';
           if (p.bounces >= PROJECTILE_MAX_BOUNCES) {
-            this.despawnProjectile(p);
-            continue;
+            p.resting = true;
+            p.restT = PROJECTILE_REST_S;
+            p.vx = 0;
+            p.vy = 0;
+            p.vz = 0;
           }
         } else {
           p.vy = 0;
@@ -1822,9 +1870,12 @@ export class StagePhysicsWorld {
         }
       }
 
-      // 5. Actor capsules: the body reacts, the actor does not — R2 reads `hitActorId`.
-      if (this.actors.size > 0) {
-        for (const st of this.actors.values()) {
+      // 5. Actor capsules: the body reacts, the actor does not. R2 reads the normal and
+      // the impulse magnitude; the state itself stays untouched here.
+      const actorList = this.activeStates;
+      if (actorList.length > 0) {
+        for (let a = 0; a < actorList.length; a++) {
+          const st = actorList[a];
           const lo = st.y + p.radius;
           const hi = st.y + PROJECTILE_ACTOR_HEIGHT - p.radius;
           const cy = p.y < lo ? lo : p.y > hi ? hi : p.y;
@@ -1846,9 +1897,13 @@ export class StagePhysicsWorld {
             p.vx -= (1 + p.restitution) * vn * nx;
             p.vy -= (1 + p.restitution) * vn * ny;
             p.vz -= (1 + p.restitution) * vn * nz;
+            p.hitNormal[0] = nx;
+            p.hitNormal[1] = ny;
+            p.hitNormal[2] = nz;
+            p.hitImpulse = -p.mass * (1 + p.restitution) * vn;
+            p.lastHit = 'actor';
+            p.hitActorId = st.id;
           }
-          p.lastHit = 'actor';
-          p.hitActorId = st.id;
         }
       }
     }
@@ -1895,7 +1950,7 @@ export class StagePhysicsWorld {
       const spd = 0.35 + this.rand() * 0.5;
       this.spawnParticle({
         x: p.x,
-        y: p.groundY + p.radius * 0.5,
+        y: p.groundY + 0.26, // above the dust particle's 0.25 m floor clamp
         z: p.z,
         vx: Math.cos(ang) * spd,
         vy: 0.45 + this.rand() * 0.4,

@@ -54,7 +54,7 @@
       ],
       "priority": 3,
       "passes": true,
-      "notes": "DONE 2026-12-11T16:04Z — T1 projectile core: Projectile + 128-slot pool + spawnProjectile/stepProjectiles (explicit Euler, quadratic drag, ground restitution + friction, 3-bounce despawn into a 3-particle splash, sphere-vs-AABB reflection, prop mass-ratio impulse, actor-capsule impulse with hitActorId for R2), packProjectilePoints feeding the renderer point-sprite batch, and stepActors sharing ensureBroadphase. Gates: npx tsc --noEmit 0, stage3d.test.ts 83/83 (5 new T1 tests), npm run build OK. No live check: dormant (no spawn callers) and the live StageNextRenderer has no projectile draw yet. | CLAIMED ralph 2026-12-11T15:56:31Z"
+      "notes": "DONE 2026-12-11T16:04Z — T1 projectile core: Projectile + 128-slot pool + spawnProjectile/stepProjectiles in physics.ts (fixed 60 Hz accumulator, explicit Euler, quadratic drag, ground restitution + friction, three bounces then a 0.15 s rest and despawn into a particle splash, exact sphere-vs-AABB reflection via the P1 broadphase, prop mass-ratio impulse, actor-capsule impulse with hitNormal/hitImpulse/hitActorId for R2), packProjectilePoints feeding the legacy renderer point-sprite batch, and stepProps/stepActors sharing ensureBroadphase. Gates: npx tsc --noEmit 0, stage3d + swarmWave 94/94 (8 new T1 tests incl. 30 fps = 60 fps and a 16-live median budget), npm run build OK. No live check: dormant (no spawn callers) and the live StageNextRenderer has no projectile draw yet. | CLAIMED ralph 2026-12-11T15:56:31Z"
     },
     {
       "id": "US-004",

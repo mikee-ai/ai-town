@@ -3759,6 +3759,71 @@ describe('T1 — projectile core (gravity, drag, bounce)', () => {
     expect(p.x).toBeLessThanOrEqual(-0.12 + 1e-9);
   });
 
+  it('replays the same flight at 30 fps and 60 fps on the fixed 60 Hz clock', () => {
+    const run = (dt: number, calls: number) => {
+      const world = new StagePhysicsWorld(16);
+      const p = world.spawnProjectile({
+        origin: [0, 1.2, 0],
+        velocity: [4, 3, 0.6],
+        radius: 0.08,
+        dragK: 0.01,
+        restitution: 0.4,
+        life: 30,
+      });
+      for (let i = 0; i < calls; i++) world.stepProjectiles(dt);
+      return [p.x, p.y, p.z, p.vx, p.vy, p.vz, p.bounces];
+    };
+    expect(run(1 / 30, 120)).toEqual(run(1 / 60, 240));
+  });
+
+  it('wakes a resting prop with a mass-ratio impulse', () => {
+    const world = new StagePhysicsWorld(16);
+    const prop = world.spawnProp({ x: 0, y: 0, z: 0, radius: 0.22, mass: 2 });
+    expect(prop.state).toBe('resting');
+    const ball = world.spawnProjectile({
+      origin: [-1, 0.22, 0],
+      velocity: [6, 0, 0],
+      radius: 0.09,
+      mass: 0.45,
+      restitution: 0.4,
+      life: 5,
+    });
+    for (let f = 0; f < 20 && ball.lastHit !== 'prop'; f++) {
+      world.stepProjectiles(1 / 60, [], () => 0);
+    }
+    expect(ball.lastHit).toBe('prop');
+    expect(prop.state).not.toBe('resting');
+    expect(prop.vx).toBeGreaterThan(0);
+    expect(ball.vx).toBeLessThan(6);
+  });
+
+  it('bounces off an actor capsule, reports the normal impulse, and leaves the actor put', () => {
+    const world = new StagePhysicsWorld(16);
+    const targets = [
+      { id: 7, x: 0, y: 0, z: 0, yaw: 0, seated: false, sleeping: false, isTreadmill: false, energyPace: 1 },
+    ];
+    const states = world.stepActors(targets, [], null, 1 / 60, 0, false);
+    const actor = states.get(7)!;
+    const ax = actor.x;
+    const az = actor.z;
+    const ball = world.spawnProjectile({
+      origin: [-0.6, 1.1, 0],
+      velocity: [5, 0.2, 0],
+      radius: 0.09,
+      mass: 0.45,
+      restitution: 0.5,
+      life: 5,
+    });
+    for (let f = 0; f < 30; f++) world.stepProjectiles(1 / 60, [], () => -100);
+    expect(ball.lastHit).toBe('actor');
+    expect(ball.hitActorId).toBe(7);
+    expect(ball.hitNormal[0]).toBeCloseTo(-1, 6);
+    expect(ball.hitImpulse).toBeGreaterThan(0);
+    expect(ball.vx).toBeLessThan(0);
+    expect(actor.x).toBe(ax);
+    expect(actor.z).toBe(az);
+  });
+
   it('replays identical trajectories for two seeded runs, including the wave of four', () => {
     const run = () => {
       const world = new StagePhysicsWorld(32);
@@ -3797,19 +3862,6 @@ describe('T1 — projectile core (gravity, drag, bounce)', () => {
       colliders.push({ minX: x, maxX: x + 0.5, minZ: 1.5, maxZ: 2.1 });
     }
     const world = new StagePhysicsWorld(16);
-    const topUp = () => {
-      let live = 0;
-      for (let i = 0; i < world.projectiles.length; i++) if (world.projectiles[i].active) live++;
-      for (let i = live; i < 16; i++) {
-        world.spawnProjectile({
-          origin: [-6 + (i % 8) * 0.4, 1.5, -2 + (i % 3) * 0.5],
-          velocity: [2.4, 4.5, 0.9],
-          radius: 0.08,
-          dragK: 0.01,
-          life: 1.4,
-        });
-      }
-    };
 
     const dormantStart = performance.now();
     for (let f = 0; f < 600; f++) world.stepProjectiles(1 / 60, colliders);
@@ -3827,16 +3879,32 @@ describe('T1 — projectile core (gravity, drag, bounce)', () => {
       true,
     );
 
-    topUp();
-    for (let f = 0; f < 60; f++) {
-      topUp();
-      world.stepProjectiles(1 / 60, colliders);
+    // 16 live bodies for the whole window: long life and a floor far below the flight,
+    // so no spawn happens inside the measured loop.
+    for (let i = 0; i < 16; i++) {
+      world.spawnProjectile({
+        origin: [-6 + (i % 8) * 0.4, 1.5, -2 + (i % 3) * 0.5],
+        velocity: [2.4, 4.5, 0.9],
+        radius: 0.08,
+        dragK: 0.01,
+        life: 120,
+      });
     }
-    const start = performance.now();
-    for (let f = 0; f < 1200; f++) {
-      if (f % 120 === 0) topUp();
-      world.stepProjectiles(1 / 60, colliders);
+    const noFloor = () => -1000;
+    for (let f = 0; f < 60; f++) world.stepProjectiles(1 / 60, colliders, noFloor);
+    // Median of 12 chunks of 100 frames: a scheduler pause skews one chunk, not the result,
+    // while a real regression lifts every chunk.
+    const chunks: number[] = [];
+    for (let c = 0; c < 12; c++) {
+      const t0 = performance.now();
+      for (let f = 0; f < 100; f++) world.stepProjectiles(1 / 60, colliders, noFloor);
+      chunks.push((performance.now() - t0) / 100);
     }
-    expect((performance.now() - start) / 1200).toBeLessThan(0.02);
+    chunks.sort((a, b) => a - b);
+    const medianMs = chunks[chunks.length >> 1];
+    let live = 0;
+    for (let i = 0; i < world.projectiles.length; i++) if (world.projectiles[i].active) live++;
+    expect(live).toBe(16);
+    expect(medianMs).toBeLessThan(0.02);
   });
 });
