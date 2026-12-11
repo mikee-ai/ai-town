@@ -762,7 +762,6 @@ export class StageNextRenderer {
   private deliveryVans: VehicleBody[] = [];
   private deliveryActorsScratch: VehicleActor[] = [];
   private deliveryColliders: BoxCollider2D[] = [];
-  private deliveryColliderPool: BoxCollider2D[] = [];
   private stepCollidersScratch: BoxCollider2D[] = [];
 
   private builtScene: BuiltScene3D | null = null;
@@ -2484,27 +2483,15 @@ export class StageNextRenderer {
     return inst;
   }
 
-  /** Q1: mirror each drawn van into a world-space collider for the next actor step. */
+  /** Q1: place each drawn van's collider at the same world x/z for the next actor step. */
   private syncDeliveryColliders(anchorX: number): void {
-    this.deliveryColliders.length = this.deliveryVans.length;
+    const colliders = this.deliveryColliders;
+    colliders.length = this.deliveryVans.length;
     for (let i = 0; i < this.deliveryVans.length; i++) {
       const box = vehicleCollider(this.deliveryVans[i]);
-      const col = this.deliveryColliderPool[i] ?? {
-        minX: 0,
-        maxX: 0,
-        minZ: 0,
-        maxZ: 0,
-        tag: 'car_van',
-        layer: box.layer,
-      };
-      col.minX = box.minX + anchorX;
-      col.maxX = box.maxX + anchorX;
-      col.minZ = box.minZ;
-      col.maxZ = box.maxZ;
-      col.tag = box.tag;
-      col.layer = box.layer;
-      this.deliveryColliderPool[i] = col;
-      this.deliveryColliders[i] = col;
+      box.minX += anchorX;
+      box.maxX += anchorX;
+      colliders[i] = box;
     }
   }
 
@@ -2959,10 +2946,10 @@ export class StageNextRenderer {
     const physActorId = (ch: { channelNumber: number; idx: number }) =>
       ch.channelNumber > 0 ? ch.channelNumber : 20000 + ch.idx;
 
-    // Q1: vans collide where they are drawn. The world pose is one frame old, so
-    // stepActors sees the same lane z the renderer used on the previous frame.
+    // Q1: vans collide where they were drawn. The pose is one frame old, so stepActors
+    // sees the same lane z the renderer used on the previous frame.
     let actorColliders = sc.colliders;
-    if (sc.kind === 'street' && this.deliveryColliders.length > 0) {
+    if (this.deliveryColliders.length > 0) {
       const merged = this.stepCollidersScratch;
       merged.length = 0;
       for (let i = 0; i < sc.colliders.length; i++) merged.push(sc.colliders[i]);
