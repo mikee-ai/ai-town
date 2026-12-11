@@ -231,6 +231,10 @@ scripted intents `stumble`, `faint`, `overload-drop`).
       (CH 0110, Odell Latta, Ballantyne kitchen, night): `__ragdoll('faint', 110)` returns true,
       `__ragdollState(110)` climbs t 0.47 → 4.0 s with tilt pitch 0 → 1.55 rad (~89°) and roll
       −1.4 rad, and the captured frame shows the resident flat on the floor before the get-up.
+      Restaurant case, live `?mode=tv&ch=169&minute=1140` (CH 0169 Colette Barr, Stone Mountain
+      Grill, 19:00): `__ragdoll('faint', 169)` true, t 0.35 → 4.85 s, pitch 1.55 rad, roll
+      −0.62 rad; the frame shows her standing at the booth, then flat along the bench, then up.
+      Proof: `agent-stories/proof/r1-restaurant-faint/`.
 
 ### R2 🟢 P1 — Impulse knockdowns: vehicles, projectiles, props
 **Needs:** R1, Q1, T1.

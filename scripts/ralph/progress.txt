@@ -53,6 +53,29 @@ Previous run archived to archive/2026-12-08-aitown-autonomy-wave2/.
   change, and never edit their files to go green.
 ---
 
+## 2026-12-11T14:50Z - PHYSICS_STORIES R1 (US-001) restaurant case + runbook
+- Restaurant faint on the live site: https://aitown.tv/?mode=tv&ch=169&minute=1140 (CH 0169
+  Colette Barr, Stone Mountain Grill, Ballantyne, 19:00) -> `__ragdoll('faint',169)` true,
+  `__ragdollState(169)` t 0.35 -> 4.85 s, pitch 1.55 rad, roll -0.62 rad, standing at the booth
+  then flat on the bench in the captured frames, then get-up. Proof:
+  agent-stories/proof/r1-restaurant-faint/. CH 0147 ran too (5.8 s, roll 1.10) but its body
+  lands behind the bar counter, out of frame.
+- Runbook fixed: scripts/ralph/prompt.md section 7 now builds locally, rsyncs `dist/` to mikee-eq
+  and restarts `aitown-web.service`; spark is called out as a dead end.
+- Outage found: the Convex backend on mikee-eq was OOM crash-looping (`die exit=137`, 296
+  restarts, one every ~66 s), so every channel stuck on "Tuning into CH ...". mem_limit
+  4096m -> 6144m still OOM-killed; 8192m was set next, but the file on the box now reads 12288m
+  from a sibling edit at 09:38 (docker-compose.aitown.yml.bak-oomfix, not mine). At 12 GiB the
+  backend boots in ~3 min, settles at ~11.2 GiB and holds. Root cause is a 3.4 GB database on a
+  19 GB box; the limit is only a patch.
+- **Learnings for future iterations:** when the site answers 200 but every channel hangs on
+  "Tuning into CH nnnn", the frontend is fine - check
+  `ssh mikee-eq 'docker ps | grep convex-backend; docker events --since 10m --filter container=aitown-convex-backend'`.
+  `Memory.current` at the cap plus `oom`/`die exit=137` events means the DB load, not the build.
+  A `?minute=<n>` preview pins the hour: use 1140 for dinner, and pick staff by role from
+  `scripts/faces/residents.json` + `data/geo/hubs.json` to find a resident who is at work.
+---
+
 ## 2026-12-09T02:26Z - PHYSICS_STORIES R1 (US-001) live verification
 - Root cause of the unstepped rig: in TV mode the `__ragdoll` hook closed over whichever
   `StageNextRenderer` was constructed last, and that instance was dormant (`frameNo` 0,
