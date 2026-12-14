@@ -23,9 +23,16 @@ import { placementKindValidator } from './schema';
  * from `serveSlot`, driven by the component that actually painted the ad.
  */
 
-/** Set ADS_SLOT_TOKEN_SECRET in the deployment; the fallback is local-dev only. */
-const SLOT_TOKEN_SECRET =
-  process.env.ADS_SLOT_TOKEN_SECRET ?? 'aitown-ads-slot-token-dev-secret';
+/**
+ * Billing fails closed without this secret: no env value, no signed tokens,
+ * no spend. There is no fallback — a public default would make the signed
+ * token forgeable by anyone.
+ */
+function slotTokenSecret(): string {
+  const secret = process.env.ADS_SLOT_TOKEN_SECRET;
+  if (!secret) throw new Error('ADS_SLOT_TOKEN_SECRET is not set; refusing to serve ads');
+  return secret;
+}
 
 /** One creative bills at most once per slot per window, whoever the viewer is. */
 const BILLED_WINDOW_MS = 30 * 60 * 1000;
@@ -80,7 +87,7 @@ export const slotPreview = query({
     const creative = await creativeFor(ctx, result.winner.creativeId);
     if (!creative) return { ok: false as const, reason: 'no_campaigns' as const, refused: [] };
     const slotToken = await signSlotToken(
-      SLOT_TOKEN_SECRET,
+      slotTokenSecret(),
       {
         placementKind: result.winner.placementKind,
         hubSlug: result.winner.hubSlug,
@@ -130,7 +137,7 @@ export const serveSlot = mutation({
     // The token is the auth: billing needs the preview's signature, fresh and
     // matching the auction's own pick. No signature, no spend.
     const claims = args.slotToken
-      ? await verifySlotToken(SLOT_TOKEN_SECRET, args.slotToken, nowMs)
+      ? await verifySlotToken(slotTokenSecret(), args.slotToken, nowMs)
       : null;
     if (
       !claims ||

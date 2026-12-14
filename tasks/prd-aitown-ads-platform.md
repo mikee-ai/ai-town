@@ -42,7 +42,12 @@ budget, a daily cap, or a balance runs out.
 - **Click tracking is web-only.** A click in the 3D world is not billable.
 - **The venue-sign accent is not visually confirmed.** It needs a resident standing at a venue
   (the slot is enabled only when the stage has an active place). The sticky placement row and
-  its billing were checked in the database.
+  its billing were checked in the database, including one billed live by the open app.
+- **The `tv_bumper` slot has no surface.** The auction bills it (verified live), but the
+  on-screen bumper in `TvChannelView` is the network's own, and no component serves `tv_bumper`.
+- **The product-seed daily cap only counts billed events.** `geo/life` never writes an
+  `adsEvents` row for the prompt line, so `seedsTodayFor` stays at zero and a resident can
+  carry the seed on every pulse until something bills `product_seed`.
 
 ## Verified
 
@@ -59,8 +64,19 @@ at most once per slot per 30 minutes server-side, so replaying a token or rotati
 key cannot bill again. Verified live: serve with token billed once (1,000), token replay
 refused, rotated viewerKey with a fresh valid token billed nothing, unsigned and tampered
 serves refused as `invalid_slot_token`, and the TV lower third in the browser billed once per
-session on the token path. Set `ADS_SLOT_TOKEN_SECRET` in any real deployment; the code falls
-back to a dev-only constant for local runs.
+session on the token path. `ADS_SLOT_TOKEN_SECRET` must be set in the deployment itself
+(`npx convex env set ADS_SLOT_TOKEN_SECRET ...`); `.env.local` only feeds the CLI and the
+self-hosted backend reads nothing from it. With no secret the code fails closed: preview and
+serve throw instead of signing or billing. There is no dev fallback, so a missing secret can
+never silently turn billing back on. Proven live: with the secret removed from the deployment,
+`slotPreview` threw `ADS_SLOT_TOKEN_SECRET is not set; refusing to serve ads`; with it set,
+preview and serve worked again. Venue sign: the open app billed a venue_sign impression and
+holds the sticky `adsPlacements` row for 6 hours (`billboard:asheville:health-20`); a direct
+serve for the same creative in the window returned `billed:false`. TV bumper billed once
+through the token path (4,500) — but see the gap below: no surface paints it. Product seed:
+`residentProductSeed` returned `sponsor="Proof Trail Pack — …" at "Pisgah Market"` with the
+SPONSORED label. The venue-sign accent and the bumper overlay themselves were not viewed in a
+browser; only their billing and data rows were verified.
 
 ## Not built
 
