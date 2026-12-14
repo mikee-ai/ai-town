@@ -2714,7 +2714,8 @@ export class StageNextRenderer {
     const dayBucket = sky.daylight < 0.28 ? 0 : sky.daylight < 0.62 ? 1 : 2;
     const bpKey = input.realLoc?.blueprint?.key ?? '';
     const indoorPlantsReady = this.modelTemplates.has('potted_plant') && this.modelTemplates.has('fern');
-    const sceneKey = `${input.kind}|${input.hubSlug}|${input.residentIdx}|${dayBucket}|${bpKey}|${this.outdoorPropsReady ? 1 : 0}|${indoorPlantsReady ? 1 : 0}`;
+    const sponsorKey = input.sponsorAccent ?? '';
+    const sceneKey = `${input.kind}|${input.hubSlug}|${input.residentIdx}|${dayBucket}|${bpKey}|${this.outdoorPropsReady ? 1 : 0}|${indoorPlantsReady ? 1 : 0}|${sponsorKey}`;
     let buildMs = 0;
     if (sceneKey !== this.lastSceneKey || !this.builtScene) {
       const b0 = performance.now();
@@ -2729,6 +2730,7 @@ export class StageNextRenderer {
         minOfDay: input.minOfDay,
         isRaining: input.isRaining,
         realLoc: input.realLoc,
+        sponsorAccent: input.sponsorAccent,
       });
       if (venueChanged) {
         this.physics.resetScene();

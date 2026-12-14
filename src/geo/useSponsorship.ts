@@ -1,0 +1,92 @@
+import { useEffect, useMemo, useRef } from 'react';
+import { makeFunctionReference } from 'convex/server';
+import { useQuery } from 'convex/react';
+
+/**
+ * A sponsored slot for a surface (ticker, bumper, lower third).
+ *
+ * The query previews the winner; the mutation bills it exactly once per browser
+ * session per slot. That split keeps a React re-render from charging an
+ * advertiser again for the same painted line.
+ */
+
+export type Sponsorship = {
+  campaignId: string;
+  creativeId: string;
+  headline: string;
+  body: string;
+  ctaLabel: string;
+  ctaUrl: string;
+  accentColor: string;
+  productName: string;
+  label: string;
+};
+
+type PreviewOut =
+  | ({ ok: true } & Sponsorship)
+  | { ok: false; reason: string };
+
+const previewRef = makeFunctionReference<'query', Record<string, unknown>, PreviewOut>(
+  'ads/serve:slotPreview',
+);
+const serveRef = makeFunctionReference<'mutation', Record<string, unknown>, unknown>(
+  'ads/serve:serveSlot',
+);
+
+function viewerKey(): string {
+  if (typeof window === 'undefined') return 'server';
+  const existing = localStorage.getItem('aitown_ads_viewer');
+  if (existing) return existing;
+  const fresh = `v_${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
+  localStorage.setItem('aitown_ads_viewer', fresh);
+  return fresh;
+}
+
+/** Placements the viewer has already been billed for, this session. */
+function billedKey(kind: string, hubSlug: string): string {
+  return `aitown_ads_billed:${kind}:${hubSlug}`;
+}
+
+export function useSponsorship(
+  placementKind: 'ticker' | 'tv_bumper' | 'lower_third' | 'feed_post',
+  hubSlug: string,
+  options: { enabled?: boolean; placeId?: string } = {},
+): Sponsorship | null {
+  const enabled = options.enabled ?? true;
+  const client = useMemo(() => ({ viewerKey: viewerKey() }), []);
+  const preview = useQuery(
+    previewRef,
+    enabled && hubSlug
+      ? { placementKind, hubSlug, viewerKey: `${client.viewerKey}:preview` }
+      : 'skip',
+  );
+  const lastBilled = useRef<string>('');
+
+  useEffect(() => {
+    if (!enabled || !preview || !preview.ok) return;
+    const key = billedKey(placementKind, hubSlug);
+    const stamp = `${preview.campaignId}:${preview.creativeId}`;
+    if (typeof window === 'undefined') return;
+    if (sessionStorage.getItem(key) === stamp) return;
+    if (lastBilled.current === stamp) return;
+    lastBilled.current = stamp;
+    sessionStorage.setItem(key, stamp);
+    void fetch('/api/ads/serve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        placementKind,
+        hubSlug,
+        placeId: options.placeId,
+        viewerKey: client.viewerKey,
+      }),
+    }).catch(() => {
+      // A failed impression must never break the show; it simply is not billed.
+      sessionStorage.removeItem(key);
+    });
+  }, [enabled, hubSlug, placementKind, preview, client.viewerKey, options.placeId]);
+
+  if (!enabled || !preview || !preview.ok) return null;
+  const { ok: _ok, ...sponsorship } = preview;
+  return sponsorship;
+}

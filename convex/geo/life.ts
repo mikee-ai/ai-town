@@ -47,6 +47,9 @@ async function ensureState(
 }
 
 /** Public observer hook: called when a viewer tunes into a TV channel. */
+import { loadCandidates, seedsTodayFor } from '../ads/candidates';
+import { productSeedFor, productSeedLine } from '../ads/logic/worldLogic';
+
 export const tuneIn = mutation({
   args: { channelNumber: v.number(), sessionId: v.optional(v.string()) },
   handler: async (ctx, args) => {
@@ -370,6 +373,42 @@ export const pulseContext = internalQuery({
             .slice(0, 220)
         : undefined;
 
+      // A paid product seed: at most one per resident per town day, and only
+      // when a product_seed campaign targets this town. `seedAgent` is a narrow
+      // alias: the generated schema union is unresolvable from this file today.
+      const seedAgent = agent as unknown as { hubSlug: string; idx: number; hubName: string };
+      const seedViewer = `resident:${seedAgent.hubSlug}:${seedAgent.idx}`;
+      const seedCandidates = await loadCandidates(ctx.db, {
+        hubSlug: seedAgent.hubSlug,
+        placementKind: 'product_seed',
+        nowMs,
+      });
+      let sponsor: string | undefined;
+      if (seedCandidates.length) {
+        const seed = productSeedFor({
+          candidates: seedCandidates,
+          slot: {
+            placementKind: 'product_seed',
+            hubSlug: seedAgent.hubSlug,
+            nowMs,
+            viewerKey: seedViewer,
+            lastSeenMsByCreative: {},
+          },
+          seedsToday: await seedsTodayFor(ctx.db, seedViewer, nowMs),
+        });
+        if (seed.ok) {
+          const seedCreative = await ctx.db.get(seed.winner.creativeId as never);
+          const line = seedCreative
+            ? productSeedLine({
+                productName: (seedCreative as { productName?: string }).productName ?? '',
+                headline: (seedCreative as { headline?: string }).headline ?? '',
+                placeName: status.state === 'at' ? status.placeName : seedAgent.hubName,
+              })
+            : null;
+          sponsor = line ?? undefined;
+        }
+      }
+
       items.push({
         hubSlug: agent.hubSlug,
         hubName: agent.hubName,
@@ -393,6 +432,7 @@ export const pulseContext = internalQuery({
         stopActivity: status.state === 'at' || status.state === 'home' ? status.activity : undefined,
         activeStory: activeArc ? `${activeArc.title} (${activeArc.stageName}): ${activeArc.beat}` : undefined,
         localNews,
+        sponsor,
       });
     }
     return { simMin, timeLabel, items };
@@ -533,6 +573,8 @@ type PulseContextData = {
     stopActivity?: string;
     activeStory?: string;
     localNews?: string;
+    /** A paid product seed: sponsor="Brand — headline" at "Place". */
+    sponsor?: string;
   }[];
 };
 
@@ -614,6 +656,7 @@ export const pulseResidents = internalAction({
         it.lastMemory ? `memory="${it.lastMemory}"` : '',
         it.friendName ? `friend="${it.friendName}"` : '',
         it.nudge ? `PRODUCER_EVENT="${it.nudge}"` : '',
+        it.sponsor ? it.sponsor : '',
       ]
         .filter(Boolean)
         .join(' | '),
@@ -624,6 +667,7 @@ export const pulseResidents = internalAction({
       `For each resident below, generate a realistic first-person snapshot grounded directly in their "backstory", "doing", "where", and "goal".`,
       `Return ONLY a JSON array (no extra text) with one object per resident, copying each resident's exact "id" value:`,
       `[{"id":"${data.items[0] ? `${data.items[0].hubSlug}:${data.items[0].idx}` : 'asheville:0'}","thought":"<first-person private thought (I / my), under 18 words, never third-person>","activity":"<present-tense concrete action matching their exact location & backstory hobby/job, under 12 words>","mood":"<1 word>","feedKind":"post|sms|diary|none","feedText":"<optional first-person text/post/diary under 24 words>"}]`,
+      `If a resident line carries a sponsor="..." value, that resident uses or mentions that product naturally in their day (never a slogan read-out, never more than one clause).`,
       `Rules: NEVER write third-person ("Wyatt is..."); ALWAYS write first-person ("I..."); if inside a building (state=at or home), NEVER say walking in the park/street; weave in their specific backstory hobbies (e.g. watercolors, sourdough, rescue dog, herbs) or job duties naturally.`,
     ].join('\n');
 

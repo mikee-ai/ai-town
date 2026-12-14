@@ -11,6 +11,7 @@ import SimsStage from './SimsStage';
 
 const AdminPanel = lazy(() => import('./AdminPanel'));
 const MapCanvas = lazy(() => import('./MapCanvas'));
+import { useSponsorship } from './useSponsorship';
 import StreamChat from './StreamChat';
 import TeaserCard from './TeaserCard';
 import Timeline from './Timeline';
@@ -546,6 +547,9 @@ export default function TvChannelView({
     });
   }
   const hub = payload?.hub ?? null;
+  // One paid lower third per town. The bumper above it stays the network's own.
+  const hubSlugForAds = (hub as { slug?: string } | null)?.slug ?? '';
+  const lowerThird = useSponsorship('lower_third', hubSlugForAds, { enabled: Boolean(hub) });
   const weather = payload?.weather ?? null;
   const stateDoc = payload?.state ?? null;
   const arcs = useQuery(
@@ -1161,6 +1165,30 @@ export default function TvChannelView({
               <div className="bumper-ch mono">
                 {formatCh(resident.channelNumber)} · {hub.name.toUpperCase()}
               </div>
+            </div>
+          ) : null}
+          {lowerThird ? (
+            <div className="tv-sponsored-lower-third" aria-label="Sponsored">
+              <span className="sponsored-tag mono">{lowerThird.label}</span>
+              <span className="sponsored-head">{lowerThird.headline}</span>
+              {lowerThird.body ? <span className="sponsored-body">{lowerThird.body}</span> : null}
+              <a
+                className="sponsored-cta mono"
+                href={lowerThird.ctaUrl}
+                target="_blank"
+                rel="noopener noreferrer nofollow sponsored"
+                style={{ borderColor: lowerThird.accentColor, color: lowerThird.accentColor }}
+                onClick={() => {
+                  // A click is the only billable event for a cpc campaign.
+                  void fetch('/api/ads/click', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ creativeId: lowerThird.creativeId }),
+                  }).catch(() => undefined);
+                }}
+              >
+                {lowerThird.ctaLabel}
+              </a>
             </div>
           ) : null}
           {camMode === 'sims' ? (

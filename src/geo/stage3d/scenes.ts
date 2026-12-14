@@ -1844,6 +1844,8 @@ export type BuildSceneOpts = {
   realLoc?: ResolvedRealLocation | null;
   minOfDay?: number;
   curtainState?: CurtainState;
+  /** Sponsored sign accent for this venue, from a paid placement. */
+  sponsorAccent?: string | null;
 };
 
 const SCENE_STATIC_MB = new MeshBuilder(24576, 65536);
@@ -1863,6 +1865,9 @@ export function buildScene3D(opts: BuildSceneOpts): BuiltScene3D {
   const addIndoorShell = (mbArg: MeshBuilder, shellOpts: Parameters<typeof emitIndoorShell>[1]): void => {
     emitIndoorShell(mbArg, {
       ...shellOpts,
+      // A paid venue sign keeps the shell, the window and the layout; only the
+      // sign accent changes, so a failed lookup cannot break the scene.
+      signAccent: opts.sponsorAccent ?? shellOpts.signAccent,
       curtainState: shellOpts.curtainState ?? curtainState,
       daylight: shellOpts.daylight ?? opts.daylight,
     });

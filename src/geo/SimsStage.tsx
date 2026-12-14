@@ -28,6 +28,14 @@ import {
 import { loadFaceDnaManifest, subscribeFaceDna } from './stage3d/faceDna';
 import { buildBubbleFrame, type BubbleLine } from './stage3d/chatter';
 import GeoRadarMiniMap from './GeoRadarMiniMap';
+import { makeFunctionReference } from 'convex/server';
+import { useQuery } from 'convex/react';
+
+const venueSponsorRef = makeFunctionReference<
+  'query',
+  { hubSlug: string; placeId: string; venueKind?: string },
+  { sponsored: boolean; accentColor?: string } | null
+>('ads/world:venueSponsor');
 
 const GOOGLE_MAPS_EMBED_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
 
@@ -710,6 +718,19 @@ export default function SimsStage({
     setRealPhotoIdx(0);
   }, [hub.slug, activePlaceId, resident.idx]);
 
+  // A paid venue sign: the sponsor's accent replaces the venue sign accent only.
+  const venueSponsor = useQuery(
+    venueSponsorRef,
+    activePlaceId
+      ? {
+          hubSlug: hub.slug,
+          placeId: activePlaceId,
+          venueKind: status.state === 'at' ? status.kind : undefined,
+        }
+      : 'skip',
+  );
+  const sponsorAccent = venueSponsor?.sponsored ? venueSponsor.accentColor : null;
+
   // Keep latest reactive props in a ref so the 60fps WebGL2 rAF loop never restarts.
   const stateRef = useRef({
     resident,
@@ -723,6 +744,7 @@ export default function SimsStage({
     sceneNeighbors,
     liveChat,
     realLoc,
+    sponsorAccent,
     hoveredCh: hoveredNpc?.ch ?? null,
   });
   stateRef.current = {
@@ -737,6 +759,7 @@ export default function SimsStage({
     sceneNeighbors,
     liveChat,
     realLoc,
+    sponsorAccent,
     hoveredCh: hoveredNpc?.ch ?? null,
   };
 
@@ -1011,6 +1034,8 @@ export default function SimsStage({
           characters: chars,
           crowdAllowed,
           realLoc: rLoc,
+          // Only the accent crosses into the scene; a null leaves the venue untouched.
+          sponsorAccent: stateRef.current.sponsorAccent,
         });
 
         const bubbleFrame = buildBubbleFrame({

@@ -6,6 +6,7 @@ import { makeFunctionReference } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import { formatTownTime, minuteOfDay, statusAt, dayOf, townDate, MINUTES_PER_DAY } from '../../convex/geo/geometry';
 import NetworkTicker from './NetworkTicker';
+import { useSponsorship } from './useSponsorship';
 import TvChannelView from './TvChannelView';
 import { formatCh, type HubSummary, type ViewMode } from './types';
 
@@ -18,6 +19,7 @@ const MultiCamView = lazy(() => import('./MultiCamView'));
 const ResidentPanel = lazy(() => import('./ResidentPanel'));
 const RecapsPanel = lazy(() => import('./RecapsPanel'));
 const TownPanel = lazy(() => import('./TownPanel'));
+const AdsPanel = lazy(() => import('./AdsPanel'));
 
 const hubsQueryRef = makeFunctionReference<'query', Record<string, never>, HubSummary[]>('geo/queries:hubs');
 
@@ -315,6 +317,11 @@ function GeoAppInner() {
   }
 
   const hubs: HubSummary[] = useMemo(() => (hubsQ ?? []) as unknown as HubSummary[], [hubsQ]);
+  // The ticker carries one paid line for the town on screen, so an Asheville
+  // sponsor is not shown to a Boone viewer.
+  const tickerHubSlug =
+    (currentEntry as { hubSlug?: string } | null)?.hubSlug ?? hubs[0]?.slug ?? '';
+  const tickerSponsor = useSponsorship('ticker', tickerHubSlug, { enabled: mode !== 'admin' });
   const activeKeys = useMemo(() => new Set(directory?.activeKeys ?? []), [directory?.activeKeys]);
   const hub = hubQ?.hub ?? null;
   const residents = hubQ?.residents ?? [];
@@ -428,6 +435,7 @@ function GeoAppInner() {
               ['map', '🗺️ Map'],
               ['web', '🌐 Web'],
               ['forum', '🏘️ Forum'],
+              ['ads', '📣 Ads'],
             ] as [ViewMode, string][]
           ).map(([k, lbl]) => (
             <button
@@ -547,6 +555,8 @@ function GeoAppInner() {
               <WebApp />
             ) : mode === 'forum' ? (
               <TownForum hubs={hubs} />
+            ) : mode === 'ads' ? (
+              <AdsPanel />
             ) : (
               <div className="geo-main">
                 <aside className="geo-rail">
@@ -662,6 +672,7 @@ function GeoAppInner() {
 
       {mode !== 'admin' && netFeed ? (
         <NetworkTicker
+          sponsor={tickerSponsor}
           chats={netFeed.chats ?? []}
           posts={netFeed.posts ?? []}
           events={netFeed.events ?? []}

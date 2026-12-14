@@ -4056,3 +4056,63 @@ html[data-reduce-motion='1'] .tv-bumper-overlay {
 html[data-reduce-motion='1'] .mc-livechat-dot {
   animation: none !important;
 }
+/* ---- Sponsored lower third (ads platform) -------------------------------- */
+/* Sits above the stage, under the bumper, so an ad never covers the resident. */
+.tv-sponsored-lower-third {
+  position: absolute;
+  left: 14px;
+  bottom: 74px;
+  z-index: 7;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  max-width: min(560px, 72%);
+  padding: 8px 11px;
+  background: rgba(10, 11, 15, 0.9);
+  border-left: 3px solid #d8ff3e;
+  backdrop-filter: blur(6px);
+  font-size: 12px;
+  color: #e8ebf0;
+  pointer-events: auto;
+}
+
+.tv-sponsored-lower-third .sponsored-tag {
+  font-size: 9px;
+  letter-spacing: 0.14em;
+  color: #0a0b0f;
+  background: #d8ff3e;
+  padding: 2px 5px;
+}
+
+.tv-sponsored-lower-third .sponsored-head {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.tv-sponsored-lower-third .sponsored-body {
+  color: #a7adbb;
+}
+
+.tv-sponsored-lower-third .sponsored-cta {
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  text-decoration: none;
+  border: 1px solid;
+  padding: 2px 6px;
+}
+
+.tv-ticker-item.kind-ad {
+  color: #d8ff3e;
+}
+
+.tv-ticker-item.kind-ad .tag {
+  border-color: #d8ff3e;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tv-sponsored-lower-third {
+    backdrop-filter: none;
+  }
+}

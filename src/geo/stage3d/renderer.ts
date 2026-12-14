@@ -242,6 +242,8 @@ export type StageFrameInput = {
   characters: StageCharacterInput[];
   crowdAllowed: boolean;
   realLoc?: ResolvedRealLocation | null;
+  /** Sponsored venue sign accent. Absent means the venue renders as it does today. */
+  sponsorAccent?: string | null;
 };
 
 export type ProjectedOverlayItem = {

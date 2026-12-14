@@ -16,6 +16,7 @@ const createCreativeRef = ref('mutation', 'ads/manage:createCreative');
 const setCampaignStatusRef = ref('mutation', 'ads/manage:setCampaignStatus');
 const myStatsRef = ref('query', 'ads/manage:myStats');
 const serveSlotRef = ref('mutation', 'ads/serve:serveSlot');
+const recordClickRef = ref('mutation', 'ads/serve:recordClick');
 
 /**
  * Self-serve JSON API at `/api/ads/*`, so a business can run ads from curl, a
@@ -206,6 +207,24 @@ export function registerAdsHttpRoutes(http: HttpRouter): void {
     handler: httpAction(async (ctx, request) => {
       try {
         const result = await runQuery(ctx, myStatsRef, { apiKey: bearer(request) });
+        return json(200, { ok: true, ...result });
+      } catch (err) {
+        return failure(err);
+      }
+    }),
+  });
+
+  /** Public: a viewer clicked a creative's button. Charges a cpc bid once. */
+  http.route({
+    path: '/api/ads/click',
+    method: 'POST',
+    handler: httpAction(async (ctx, request) => {
+      try {
+        const input = await body(request);
+        const result = await runMutation(ctx, recordClickRef, {
+          creativeId: str(input.creativeId) as never,
+          viewerKey: str(input.viewerKey, 'anonymous'),
+        });
         return json(200, { ok: true, ...result });
       } catch (err) {
         return failure(err);

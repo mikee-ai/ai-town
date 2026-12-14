@@ -17,6 +17,13 @@ type Props = {
   localFeeds?: LocalFeedItem[];
   channels: ChannelEntry[];
   onTuneChannel: (ch: number) => void;
+  /** A paid line. Labelled SPONSORED so a viewer always knows it is an ad. */
+  sponsor?: {
+    headline: string;
+    body: string;
+    label: string;
+    accentColor: string;
+  } | null;
 };
 
 export default function NetworkTicker({
@@ -27,6 +34,7 @@ export default function NetworkTicker({
   localFeeds = [],
   channels,
   onTuneChannel,
+  sponsor = null,
 }: Props) {
   const chByKey = new Map<string, number>();
   for (const c of channels) {
@@ -38,9 +46,20 @@ export default function NetworkTicker({
     tag: string;
     text: string;
     channel?: number;
-    kind: 'chat' | 'post' | 'event' | 'wx' | 'feed';
+    kind: 'chat' | 'post' | 'event' | 'wx' | 'feed' | 'ad';
   };
   const items: Item[] = [];
+
+  // A sponsored line sits second, behind the lead storyline and ahead of the wire,
+  // so it is seen but never mistaken for the town's own news.
+  if (sponsor) {
+    items.push({
+      id: `ad-${sponsor.headline}`,
+      tag: sponsor.label,
+      text: sponsor.body ? `${sponsor.headline} — ${sponsor.body}` : sponsor.headline,
+      kind: 'ad',
+    });
+  }
 
   // E1/E2 — World Director beats are real `townEvents` rows of kind 'storyline'. Lead the wire
   // with them so a festival day reads like programming, not like an alert feed.
