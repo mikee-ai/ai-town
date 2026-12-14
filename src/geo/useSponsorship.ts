@@ -22,8 +22,23 @@ export type Sponsorship = {
   label: string;
 };
 
+type CreativeOut = {
+  headline: string;
+  body: string;
+  ctaLabel: string;
+  ctaUrl: string;
+  accentColor: string;
+  productName: string;
+};
+
 type PreviewOut =
-  | ({ ok: true } & Sponsorship)
+  | {
+      ok: true;
+      campaignId: string;
+      creativeId: string;
+      label: string;
+      creative: CreativeOut;
+    }
   | { ok: false; reason: string };
 
 const previewRef = makeFunctionReference<'query', Record<string, unknown>, PreviewOut>(
@@ -87,6 +102,17 @@ export function useSponsorship(
   }, [enabled, hubSlug, placementKind, preview, client.viewerKey, options.placeId]);
 
   if (!enabled || !preview || !preview.ok) return null;
-  const { ok: _ok, ...sponsorship } = preview;
-  return sponsorship;
+  // The preview nests the creative; the surfaces read flat fields.
+  const { creative } = preview;
+  return {
+    campaignId: preview.campaignId,
+    creativeId: preview.creativeId,
+    label: preview.label,
+    headline: creative.headline,
+    body: creative.body,
+    ctaLabel: creative.ctaLabel,
+    ctaUrl: creative.ctaUrl,
+    accentColor: creative.accentColor,
+    productName: creative.productName,
+  };
 }

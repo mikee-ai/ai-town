@@ -40,6 +40,7 @@ function readInitialUrl(): { mode: ViewMode; ch: number; town: string | null } {
           rawMode === 'guide' ||
           rawMode === 'map' ||
           rawMode === 'web' ||
+          rawMode === 'ads' ||
           rawMode === 'tv'
         ? rawMode
         : 'tv';
@@ -122,6 +123,7 @@ function GeoAppInner() {
     name: string;
     showTitle?: string;
     role: string;
+    hubSlug: string;
     hubName: string;
     weather: { tempF: number; condition: string; isRaining: boolean; isDaylight: boolean } | null;
   } | null>(null);
@@ -194,6 +196,7 @@ function GeoAppInner() {
       name: string;
       showTitle?: string;
       role: string;
+      hubSlug: string;
       hubName: string;
       weather: { tempF: number; condition: string; isRaining: boolean; isDaylight: boolean } | null;
     }) => {

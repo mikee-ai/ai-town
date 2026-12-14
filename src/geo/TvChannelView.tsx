@@ -129,6 +129,7 @@ type Props = {
     name: string;
     showTitle?: string;
     role: string;
+    hubSlug: string;
     hubName: string;
     weather: { tempF: number; condition: string; isRaining: boolean; isDaylight: boolean } | null;
   }) => void;
@@ -185,6 +186,7 @@ export default function TvChannelView({
       name: payload.resident.name,
       showTitle: payload.resident.showTitle,
       role: payload.resident.role,
+      hubSlug: payload.hub.slug,
       hubName: payload.hub.name,
       weather: payload.weather
         ? {

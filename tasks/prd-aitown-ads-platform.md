@@ -28,23 +28,29 @@ budget, a daily cap, or a balance runs out.
 | 6 | Sticky venue sponsor, ticker buckets, one product seed per resident per day | `worldLogic.test.ts` | done |
 | 7 | Eastern midnight budget bucket | `day.test.ts` | done |
 | 8 | Six Convex tables, self-serve functions, one billing path | `tsc` (convex/ads clean) | done |
-| 9 | `/api/ads/*` — signup, topup, campaign, creative, status, stats, serve, click | `tsc` + `curl` after `convex dev` | code done, **not run** (no deployment) |
-| 10 | Ticker line, TV lower third, venue sign accent, product seed, `?mode=ads` manager | `tsc`, `bun test convex/ads` | code done, **UI not viewed** (HEAD cannot build) |
+| 9 | `/api/ads/*` — signup, topup, campaign, creative, status, stats, serve, click | `tsc` + live `curl` on a local backend | done, run end to end |
+| 10 | Ticker line, TV lower third, venue sign accent, product seed, `?mode=ads` manager | `tsc`, `bun test convex/ads`, browser | panel, ticker and lower third seen; venue sign not viewed |
 
 ## Known gaps
 
-- **The frontend cannot build at HEAD.** `src/geo/GeoApp.tsx` imports ten components
-  (`WebApp`, `TownForum`, `ChannelGuide`, `MapCanvas`, `MultiCamView`, `RecapsPanel`,
-  `StreamChat`, `TeaserCard`, `PollsPanel`, `GeoRadarMiniMap`) that exist only as untracked
-  files in the other working tree. `tsc` reports 3,940 errors before and after this work.
-  Nothing visual here has been seen; the branch must be rebased onto those files to run.
-- **No production deploy.** `convex dev` needs `CONVEX_DEPLOYMENT`; none is set in this
-  worktree, so no Convex function or HTTP route has executed. The pure logic is unit-tested.
+- **The frontend builds only with the other working tree's files.** The ads branch is rebased
+  onto a snapshot of that tree; without it, `GeoApp.tsx` imports ten components that exist
+  only there. With the snapshot, `tsc` is clean apart from one missing `postal-mime` type in
+  `workers/email-inbound`, and `vite build` succeeds.
 - **`/api/ads/serve` is public and unauthenticated.** Rotating `viewerKey` values can bill a
   campaign's budget. The fix is a signed slot token or an internal-only serve path.
 - **Click tracking is web-only.** A click in the 3D world is not billable.
-- **`convex/_generated/api.d.ts` is hand-edited** to include the ads modules, because codegen
-  needs a deployment. The next `convex dev` regenerates the same entries.
+- **The venue-sign accent is not visually confirmed.** It needs a resident standing at a venue
+  (the slot is enabled only when the stage has an active place). The sticky placement row and
+  its billing were checked in the database.
+
+## Verified
+
+Run against the open-source Convex backend (`convex-local-backend`) on `127.0.0.1`, no cloud
+deployment: `signup` → `campaign` → `creative` → `serve` → `click` → `stats` over `/api/ads/*`,
+with the ledger chain balanced (5,000,000 → 4,999,800 → 4,999,320), a sticky venue-sign row for
+6 hours, a frequency cap and hub targeting refusing correctly, and the panel, ticker line and TV
+lower third seen in the browser.
 
 ## Not built
 

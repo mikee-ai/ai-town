@@ -58,7 +58,11 @@ function statusFor(message: string): number {
 
 function failure(err: unknown): Response {
   const raw = err instanceof Error ? err.message : String(err);
-  const message = raw.replace(/^\[CONVEX [^\]]+\]\s*/i, '').split('\n')[0].trim();
+  const message = raw
+    .replace(/^\[CONVEX [^\]]+\]\s*/i, '')
+    .replace(/^Uncaught Error:\s*/i, '')
+    .split('\n')[0]
+    .trim();
   return json(statusFor(message), { ok: false, error: message });
 }
 
@@ -247,7 +251,9 @@ export function registerAdsHttpRoutes(http: HttpRouter): void {
           placeId: str(input.placeId) || undefined,
           viewerKey: str(input.viewerKey) || undefined,
         });
-        return json(result.ok ? 200 : 204, result);
+        // A no-fill is a successful request with no ad. It must carry its
+        // reason, and a 204 response may not have a body.
+        return json(200, result);
       } catch (err) {
         return failure(err);
       }

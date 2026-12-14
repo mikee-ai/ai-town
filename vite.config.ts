@@ -1,4 +1,4 @@
-import { defineConfig } from 'vite';
+import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 
 // Injects a conditional modulepreload for the lazy 3D engine chunk: TV mode is the
@@ -40,7 +40,9 @@ function preloadStageChunk() {
 }
 
 // https://vitejs.dev/config/
-export default defineConfig({
+export default defineConfig(({ mode }) => {
+  const env = loadEnv(mode, process.cwd(), '');
+  return {
   // Served at the root of aitown.tv (the tunnel maps /api to Convex).
   base: '/',
   plugins: [react(), preloadStageChunk()],
@@ -61,5 +63,15 @@ export default defineConfig({
   },
   server: {
     allowedHosts: ['ai-town-your-app-name.fly.dev', 'localhost', '127.0.0.1'],
+    // The ads panel and the in-world surfaces call `/api/ads/*`. In production the
+    // tunnel maps `/api` to Convex HTTP actions; in dev, forward it to the same
+    // deployment's site URL so the panel works without a tunnel.
+    proxy: {
+      '/api': {
+        target: env.VITE_CONVEX_SITE_URL || 'http://127.0.0.1:3211',
+        changeOrigin: true,
+      },
+    },
   },
+  };
 });
