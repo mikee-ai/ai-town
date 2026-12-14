@@ -1,5 +1,6 @@
 import { defineSchema, defineTable } from 'convex/server';
 import { v } from 'convex/values';
+import { adsTables } from './ads/schema';
 import { agentTables } from './agent/schema';
 import { aiTownTables } from './aiTown/schema';
 import { conversationId, playerId } from './aiTown/ids';
@@ -27,4 +28,6 @@ export default defineSchema({
   ...engineTables,
   // AI Town · Carolinas: real OSM geography, residents, timelines, chats.
   ...geoTables,
+  // Ads: the town is the inventory — venue signs, ticker, bumper, product seeds.
+  ...adsTables,
 });

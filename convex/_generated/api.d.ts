@@ -8,6 +8,19 @@
  * @module
  */
 
+import type * as ads_candidates from "../ads/candidates.js";
+import type * as ads_day from "../ads/day.js";
+import type * as ads_httpApi from "../ads/httpApi.js";
+import type * as ads_manage from "../ads/manage.js";
+import type * as ads_schema from "../ads/schema.js";
+import type * as ads_serve from "../ads/serve.js";
+import type * as ads_world from "../ads/world.js";
+import type * as ads_logic_auction from "../ads/logic/auction.js";
+import type * as ads_logic_ledger from "../ads/logic/ledger.js";
+import type * as ads_logic_manageLogic from "../ads/logic/manageLogic.js";
+import type * as ads_logic_money from "../ads/logic/money.js";
+import type * as ads_logic_pricing from "../ads/logic/pricing.js";
+import type * as ads_logic_worldLogic from "../ads/logic/worldLogic.js";
 import type * as agent_conversation from "../agent/conversation.js";
 import type * as agent_embeddingsCache from "../agent/embeddingsCache.js";
 import type * as agent_memory from "../agent/memory.js";
@@ -134,6 +147,19 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  "ads/candidates": typeof ads_candidates;
+  "ads/day": typeof ads_day;
+  "ads/httpApi": typeof ads_httpApi;
+  "ads/manage": typeof ads_manage;
+  "ads/schema": typeof ads_schema;
+  "ads/serve": typeof ads_serve;
+  "ads/world": typeof ads_world;
+  "ads/logic/auction": typeof ads_logic_auction;
+  "ads/logic/ledger": typeof ads_logic_ledger;
+  "ads/logic/manageLogic": typeof ads_logic_manageLogic;
+  "ads/logic/money": typeof ads_logic_money;
+  "ads/logic/pricing": typeof ads_logic_pricing;
+  "ads/logic/worldLogic": typeof ads_logic_worldLogic;
   "agent/conversation": typeof agent_conversation;
   "agent/embeddingsCache": typeof agent_embeddingsCache;
   "agent/memory": typeof agent_memory;

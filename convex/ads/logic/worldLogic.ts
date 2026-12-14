@@ -97,7 +97,7 @@ export function stickySponsorFor(args: {
 }
 
 export type SeedResult =
-  | { ok: true; winner: AdWinner; line: string }
+  | { ok: true; winner: AdWinner }
   | {
       ok: false;
       reason: AuctionFailureReason | 'daily_seed_used';
@@ -106,32 +106,22 @@ export type SeedResult =
 
 /**
  * One product seed per resident per town day. The caller passes how many the
- * resident already has today, so the cap cannot be lost between ticks.
+ * resident already has today, so the cap cannot be lost between ticks, and
+ * builds the prompt line from the winner's own creative.
  */
 export function productSeedFor(args: {
   candidates: AdCandidate[];
   slot: SlotContext;
   seedsToday: number;
-  /** Display name of the product the resident will use. */
-  productName: string;
-  headline?: string;
-  placeName?: string;
   dailyCap?: number;
 }): SeedResult {
   const cap = args.dailyCap ?? 1;
   if (args.seedsToday >= cap) return { ok: false, reason: 'daily_seed_used', refused: [] };
 
-  const line = productSeedLine({
-    productName: args.productName,
-    headline: args.headline ?? '',
-    placeName: args.placeName ?? args.slot.hubSlug,
-  });
-  if (!line) return { ok: false, reason: 'daily_seed_used', refused: [] };
-
   const auction = auctionFor(args.candidates, args.slot);
   if (!auction.ok) return { ok: false, reason: auction.reason, refused: auction.refused };
 
-  return { ok: true, winner: auction.winner, line };
+  return { ok: true, winner: auction.winner };
 }
 
 function clipWords(text: string, max: number): string {

@@ -153,14 +153,12 @@ describe('world — resident product seed', () => {
       candidates: [candidate()],
       slot: slot({ placementKind: 'product_seed' }),
       seedsToday: 0,
-      productName: 'Plant Street Coffee',
     });
     expect(first.ok).toBe(true);
     const second = productSeedFor({
       candidates: [candidate()],
       slot: slot({ placementKind: 'product_seed' }),
       seedsToday: 1,
-      productName: 'Plant Street Coffee',
     });
     expect(second).toEqual({ ok: false, reason: 'daily_seed_used', refused: [] });
   });
@@ -172,7 +170,7 @@ describe('world — resident product seed', () => {
       placeName: 'Dripolator',
     });
     expect(line).toBe('sponsor="Plant Street Coffee — Coffee that knows your name" at "Dripolator"');
-    expect(line.length).toBeLessThanOrEqual(220);
+    expect(line!.length).toBeLessThanOrEqual(220);
   });
 
   test('an over-long seed is cut, never dropped mid-word into broken markup', () => {
@@ -181,6 +179,7 @@ describe('world — resident product seed', () => {
       headline: 'x'.repeat(400),
       placeName: 'Dripolator',
     });
+    if (!line) throw new Error('expected a seed line');
     expect(line.length).toBeLessThanOrEqual(220);
     expect(line.endsWith('"')).toBe(true);
   });

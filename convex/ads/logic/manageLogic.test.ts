@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test';
+import type { PlacementKind } from './pricing';
 import {
   MIN_TOPUP_MICROS,
   STARTER_CREDIT_MICROS,
@@ -75,7 +76,7 @@ describe('manage — campaign validation', () => {
     startAtMs: Date.UTC(2026, 11, 14),
     endAtMs: Date.UTC(2026, 11, 21),
     hubSlugs: ['asheville'],
-    placementKinds: ['billboard', 'ticker'] as const,
+    placementKinds: ['billboard', 'ticker'] as PlacementKind[],
   };
 
   test('a well-formed campaign is accepted', () => {
