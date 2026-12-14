@@ -27,12 +27,6 @@ import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
 import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 
-import {
-  GTA_CONTRAST_TROUSERS,
-  GTA_STREET_SWATCHES,
-  ensureTopBottomContrast,
-  liftGarmentHex,
-} from '../../wardrobe';
 import { resolveSceneActors } from '../behavior';
 import {
   AVATAR_MODEL_URLS,
@@ -45,6 +39,8 @@ import { RAGDOLL_POSE_FOR_KIND, appendBedReader3D, appendSleeper3D } from '../ch
 import { ragdollBodyTilt } from '../humanMesh';
 import type { BoxCollider2D, RagdollKind } from '../physics';
 import { resolveCharacterDna } from '../faceDna';
+import { applyLook, lookKey, normalizeAvatarTemplates, pickWardrobe } from './avatarLook';
+import type { BeardSource } from './avatarLook';
 import { MAT, MeshBuilder, VERTEX_STRIDE, type BuiltMesh } from '../geometry';
 import { clamp, hashFloat } from '../math';
 import { StagePhysicsWorld } from '../physics';
@@ -752,6 +748,8 @@ export class StageNextRenderer {
   private rainPoints: THREE.Points | null = null;
 
   private riggedActors = new Map<string, RiggedActorEntry>();
+  /** The char_m3 template's full-beard mesh, the donor for every resident's facial hair. */
+  private donorBeardCache: BeardSource | null | undefined;
   private vehiclePool = new Map<string, VehicleInstance>();
   private vanPool = new Map<string, VanInstance>();
   private trafficSim = new StreetTrafficSim();
@@ -1364,6 +1362,9 @@ export class StageNextRenderer {
             }
           }
         });
+        // Unit-normalise the grayscale colour templates once per avatar (see avatarLook.ts):
+        // afterwards material.color is the true albedo for every resident tinted on top.
+        normalizeAvatarTemplates(root, { erasePrintOn: /outfit_top/i });
         this.modelTemplates.set(key, root);
         onLoaded?.();
       },
@@ -1850,6 +1851,20 @@ export class StageNextRenderer {
     return entry;
   }
 
+  /** Lazily resolves the donor beard from the loaded char_m3 template (undefined = retry later). */
+  private donorBeard(): BeardSource | null {
+    if (this.donorBeardCache !== undefined) return this.donorBeardCache;
+    const tpl = this.modelTemplates.get('char_m3');
+    if (!tpl) return null;
+    let found: BeardSource | null = null;
+    tpl.traverse((obj) => {
+      const sm = obj as THREE.SkinnedMesh;
+      if (!found && sm.isMesh && /wolf3d_beard/i.test(sm.name)) found = { mesh: sm, root: tpl };
+    });
+    this.donorBeardCache = found;
+    return found;
+  }
+
   private applyActorAppearance(
     entry: RiggedActorEntry,
     dna: ReturnType<typeof resolveCharacterDna>,
@@ -1858,66 +1873,22 @@ export class StageNextRenderer {
     idx: number,
     isPajamas: boolean,
   ): void {
-    const pajamaPalette = ['#4f6b8e', '#6d5e7a', '#4d6f66', '#7a5c52'] as const;
-    const streetTops = Object.values(GTA_STREET_SWATCHES);
-    const roleLower = (role ?? '').toLowerCase();
-    const rawTop = isPajamas
-      ? pajamaPalette[Math.abs(idx) % pajamaPalette.length]
-      : roleLower.includes('chef') || roleLower.includes('cook')
-        ? '#eceae4'
-        : idx % 3 === 0 && chColor
-          ? chColor
-          : streetTops[Math.abs(idx) % streetTops.length];
-    const topHex = liftGarmentHex(rawTop);
-    const rawBottom = isPajamas
-      ? '#3d4654'
-      : GTA_CONTRAST_TROUSERS[Math.abs(idx * 3 + 1) % GTA_CONTRAST_TROUSERS.length];
-    const bottomHex = ensureTopBottomContrast(topHex, rawBottom, idx);
-    const shoePalette = ['#e8e4da', '#2b2f36', '#6e4a32', '#cfc9be'] as const;
-    const shoeHex = shoePalette[Math.abs(idx) % shoePalette.length];
-    // Only hide hair when the model actually has a headwear mesh to show. None of
-    // the avatar GLBs ship one, so `idx % 6 === 0` used to make every sixth
-    // resident bald with no hat in its place.
-    const wearsHat = !isPajamas && entry.hatMeshes.length > 0 && Math.abs(idx) % 6 === 0;
-    const hasBeard = dna.gender === 'm' && Math.abs(idx) % 3 === 0;
-    for (const hm of entry.hatMeshes) hm.visible = wearsHat;
-    for (const bm of entry.beardMeshes) bm.visible = hasBeard;
-    for (const hrm of entry.hairMeshes) hrm.visible = !wearsHat;
-
-    const palKey = `${dna.skinHex}|${dna.hairHex}|${topHex}|${bottomHex}|${shoeHex}|${wearsHat ? 1 : 0}|${hasBeard ? 1 : 0}`;
-    if (entry.appliedPaletteKey === palKey) return;
-    entry.appliedPaletteKey = palKey;
-
-    entry.root.traverse((obj) => {
-      const m = obj as THREE.Mesh;
-      if (!m.isMesh) return;
-      const mats = Array.isArray(m.material) ? m.material : [m.material];
-      for (const rawMat of mats) {
-        const mat = rawMat as THREE.MeshStandardMaterial;
-        if (!mat || !mat.color) continue;
-        const n = (mat.name || m.name || '').toLowerCase();
-        if (n.includes('skin') || n.includes('body')) {
-          mat.color.set(dna.skinHex);
-          mat.roughness = 0.52;
-          mat.metalness = 0.02;
-        } else if (n.includes('outfit_top') || n.includes('top')) {
-          mat.color.set(topHex);
-          mat.roughness = 0.72;
-        } else if (n.includes('outfit_bottom') || n.includes('bottom')) {
-          mat.color.set(bottomHex);
-          mat.roughness = 0.78;
-        } else if (n.includes('footwear') || n.includes('shoe')) {
-          mat.color.set(shoeHex);
-          mat.roughness = 0.54;
-        } else if (n.includes('headwear')) {
-          mat.color.set(bottomHex);
-          mat.roughness = 0.70;
-        } else if (n.includes('hair') || n.includes('beard')) {
-          mat.color.set(dna.hairHex);
-          mat.roughness = 0.68;
-        }
-      }
-    });
+    const seed = Math.abs(idx);
+    const opts = {
+      dna,
+      seed,
+      role,
+      channelColor: chColor || undefined,
+      isPajamas,
+      wardrobe: pickWardrobe({ seed, role, channelColor: chColor || undefined, isPajamas }),
+      donorBeard: this.donorBeard(),
+    };
+    const key = lookKey(opts);
+    if (entry.appliedPaletteKey === key) return;
+    entry.appliedPaletteKey = key;
+    // None of the avatar GLBs ship a headwear mesh, so hair always shows.
+    for (const hrm of entry.hairMeshes) hrm.visible = true;
+    applyLook(entry.root, opts);
   }
 
   private poseRiggedActor(

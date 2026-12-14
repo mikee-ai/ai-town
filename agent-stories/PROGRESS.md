@@ -738,3 +738,37 @@ Goal: "work on the locations to make them look real like ?mode=tv&ch=199 — wha
 - **Browser:** headless Chrome 158 via CDP on CH 0541 (Dilworth, walking → street scene, Cinema): `builtScene.kind = street`, lane `street_dilworth_east`, docks `[-15, 6.5, 27.5]`, fleet 2 runs; van drove at 2.08 m/s with wheelSpin 2.62, then dwelled at dock x = −17.57 (dock −15 minus half-length) at speed 0, pool mesh visible at world x = −4.62, z = 4.02; 1.7–3.1 ms/frame.
 - **Record audit:** ticked the Q1 accept boxes in `PHYSICS_STORIES.md`; ticked F1's live box in `CHARACTER_STORIES.md` with the 2026-12-09T02:20Z GLB-avatar fix and its proof. Still unticked under stories marked PASS (no fresh evidence this session): F2 (5), F6 (4), F7 (5), F8 (3), G4 (4), G6 (3), H1 (4), H2 (4), H4 (5), H5 (3), H6 (4), H7 (3), I1 (1). Their Jest-covered boxes are green in the 78/78 run, but the browser boxes need a fresh visual pass before ticking.
 - **Cinema proof + collider alignment (agent-buffy-8f21, 2026-12-11T14:32Z):** `StageNextRenderer` now draws each delivery van at `van.z` (the authored lane, 2.85) and mirrors `vehicleCollider` into the actor collider set at the same world x/z; a dormant `__q1Vans()` QA hook reports mesh, collider and screen position. Headless Chrome on CH 0541 (`?mode=tv&ch=541&minute=1273&day=0`) showed the second run parked at dock 6.5: speed 0, mesh (16.88, 2.85) = collider center (16.88, 2.85), 0 console errors. Proof: `agent-stories/proof/q1/q1-van-dwell-cinema-2026-12-11.png`. Q1 browser box updated with this evidence.
+
+## A2 shipped — per-resident DNA looks for the 3D avatars (agent-aitown-a2, 2026-12-13)
+- **Story:** STORIES.md **A2** (Deterministic appearance variety), implemented on the 3D engine
+  (`StageNextRenderer`) rather than the story's original 2D `SimsStage.tsx` target — the 3D TV view is
+  the primary renderer now and the 5 rotated Ready Player Me bodies were where clones were visible.
+  The story's intent (seeded, stable per-resident traits: skin, hair colour/style, glasses, outfit
+  pair) is delivered in full, plus beards, earrings and face sculpting which the 3D pipeline makes possible.
+- **Found:** the 5 avatar GLBs ship grayscale luminance templates (base colour is *not* albedo), so the
+  old `applyActorAppearance` tinted near-black tops (m3 tee ≈ 64/255) and grey skin; only 5 base hair
+  meshes existed; almost all `FaceDNA` (public/faces/dna.json, 1,620 rows: hairSilhouette, facialHair,
+  glasses, earrings, 14 face weights) was ignored — no resident showed glasses, earrings or a distinct haircut.
+- **Shipped (`src/geo/stage3d/next/avatarLook.ts` ~1.7k lines + renderer integration):**
+  1. `normalizeAvatarTemplates` — one-time per-template rewrite: base level → white per kind
+     (flat/face/cloth; face uses a midtone-lift curve, cloth print pixels erased to base), plus
+     iris neutralization (alien red/green/purple → grey).
+  2. `measureSkullFrame` — skull/eye/mouth/ear landmarks measured from the actual head mesh into
+     binned radius tables (reach + skull) so hair/beards/glasses fit all 5 bodies.
+  3. Face sculpt — 14 DNA weights centred by population mean/sd (2 degenerate weights replaced by
+     seeded rolls), gaussian bump displacement + head-proportion scaling + eye-bone spacing.
+  4. Hair — 11 silhouettes restyled onto the measured skull (long cut compressed to nape, buzz shell,
+     coils, bun/ponytail extras); beard transplant (m1/m3 donors → any face, region cuts, out-of-region
+     vertices buried) pinned to the Head bone so it follows ragdolls; wire glasses ×4 and earring metals.
+  5. Wardrobe — seeded pickWardrobe (30 tops / 13 bottoms / 9 shoes), role dress codes
+     (kitchen/medical/formal/hospitality/outdoor/athletic), pajama palettes, sRGB-safe clamping.
+  - Renderer: templates normalized once on load; `applyActorAppearance` → `lookKey` guard +
+    `applyLook` (geometry clones per pooled actor, `lookPieces` tracked + disposed on reapply).
+- **Determinism:** everything seeded by resident `idx`; `lookKey` short-circuits unchanged looks per frame.
+- **Gates:** `npx tsc --noEmit` 0 · new `avatarLook.test.ts` 17/17 (GLB parser harness, Node) ·
+  `avatarHair.test.ts` 8/8 · eslint 0 errors on touched files · `deploy/aitown-serve.test.mjs` 4/4.
+  Full-repo jest: 450/453 pass; the 3 failures are pre-existing on HEAD (2 marginal perf-threshold
+  flakes in `stage3d.test.ts` T1/G4 — files unmodified from HEAD, unrelated modules — plus peers'
+  in-flight convex/workers suites).
+- **Deviation:** story files list `SimsStage.tsx`/`types.ts` — superseded by the 3D engine path; the
+  2D canvas stage already had per-resident colour variety.
