@@ -1,20 +1,115 @@
 import { useAction, useMutation, useQuery } from 'convex/react';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { api } from '../../convex/_generated/api';
+import { makeFunctionReference } from 'convex/server';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { Doc } from '../../convex/_generated/dataModel';
 import { dayOf, dayScheduleFor, effectiveVitals, formatTownTime, minuteOfDay, statusAt } from '../../convex/geo/geometry';
-import AdminPanel from './AdminPanel';
-import { AmbientSoundEngine, resolveAmbientKind } from './ambient';
+import { buildCharacterDayLocationHistory, computeLiveGpsFix } from '../../convex/geo/locationHistoryLogic';
+import { AmbientSoundEngine, isStormWeather, resolveAmbientKind } from './ambient';
+import { environmentSnapshot, solarCaptionFor } from './environment';
 import FaceImage from './FaceImage';
-import MapCanvas from './MapCanvas';
 import SimsStage from './SimsStage';
+
+const AdminPanel = lazy(() => import('./AdminPanel'));
+const MapCanvas = lazy(() => import('./MapCanvas'));
 import StreamChat from './StreamChat';
 import TeaserCard from './TeaserCard';
 import Timeline from './Timeline';
+import { resolveCharacterStory } from './characterStories';
+import type { BubbleLine } from './stage3d/chatter';
 import { saveViewerHandle, storedViewerHandle, viewerSessionId } from './episodeFallback';
 import ProfileCard from './ProfileCard';
 import { resolveSocialUrl } from './social';
 import { updateChannelSocialMeta } from './socialMeta';
-import { formatCh, type ChannelEntry, type HubSummary } from './types';
+import {
+  getRealWorldManifestSync,
+  loadRealWorldManifest,
+  resolveRealLocation,
+  subscribeRealWorldManifest,
+  type RealWorldManifest,
+} from './stage3d/realworld';
+import {
+  formatCh,
+  type ChannelEntry,
+  type HubSummary,
+  type WatchChannelPayload,
+} from './types';
+
+type LiveWatchPayload = Omit<WatchChannelPayload, 'chats'> & {
+  chats: Doc<'geoChats'>[];
+  episode?: { seasonLabel: string; day: number; title: string; subtitle?: string } | null;
+  viewers?: { count: number; peakViewers: number };
+};
+
+type ResidentArcItem = {
+  key: string;
+  kind: string;
+  emoji: string;
+  color: string;
+  title: string;
+  stageName: string;
+  beat: string;
+  beatReady: boolean;
+  progress: number;
+  status: string;
+  otherName: string | null;
+  hubName: string;
+  updatedAt: number;
+};
+
+const watchChannelQuery = makeFunctionReference<
+  'query',
+  { channelNumber: number },
+  LiveWatchPayload | null
+>('geo/queries:watchChannel');
+
+const arcsForResidentQuery = makeFunctionReference<
+  'query',
+  { hubSlug: string; idx: number },
+  ResidentArcItem[]
+>('geo/arc:arcsForResident');
+
+const tuneInMutation = makeFunctionReference<
+  'mutation',
+  { channelNumber: number; sessionId?: string },
+  unknown
+>('geo/life:tuneIn');
+
+const askAgentAction = makeFunctionReference<
+  'action',
+  { hubSlug: string; idx: number; question: string },
+  { reply: string }
+>('geo/chat:askAgent');
+
+const producerNudgeAction = makeFunctionReference<
+  'action',
+  { token: string; hubSlug: string; idx: number; prompt: string },
+  unknown
+>('geo/life:producerNudge');
+
+const channelViewersQuery = makeFunctionReference<
+  'query',
+  { channelNumber: number },
+  { viewers: number; peakViewers: number }
+>('geo/viewers:channelViewers');
+
+const viewerChatQuery = makeFunctionReference<
+  'query',
+  { channelNumber: number },
+  Doc<'geoViewerChat'>[]
+>('geo/showbiz:viewerChat');
+
+const postViewerChatMutation = makeFunctionReference<
+  'mutation',
+  {
+    channelNumber: number;
+    sessionId: string;
+    handle?: string;
+    text?: string;
+    reaction?: string;
+    partyCode?: string;
+  },
+  { ok: boolean; handle?: string; error?: string }
+>('geo/showbiz:postViewerChat');
 
 type Props = {
   channelNumber: number;
@@ -28,6 +123,14 @@ type Props = {
   onTuneChannel: (ch: number) => void;
   onTogglePin: (ch: number) => void;
   onOpenTownMap: (slug: string, idx: number) => void;
+  onNowPlaying?: (info: {
+    channelNumber: number;
+    name: string;
+    showTitle?: string;
+    role: string;
+    hubName: string;
+    weather: { tempF: number; condition: string; isRaining: boolean; isDaylight: boolean } | null;
+  }) => void;
 };
 
 type Tab = 'live' | 'social' | 'dossier' | 'interact';
@@ -43,15 +146,62 @@ export default function TvChannelView({
   onTuneChannel,
   onTogglePin,
   onOpenTownMap,
+  onNowPlaying,
 }: Props) {
-  const payload = useQuery(api.geo.queries.watchChannel, { channelNumber });
-  const tuneIn = useMutation(api.geo.life.tuneIn);
-  const askAgent = useAction(api.geo.chat.askAgent);
-  const nudgeResident = useAction(api.geo.life.producerNudge);
+  const livePayload = useQuery(watchChannelQuery, { channelNumber });
+  const cacheKey = `aitown_ch_v1_${channelNumber}`;
+  const cachedPayload = useMemo(() => {
+    if (typeof localStorage === 'undefined') return undefined;
+    try {
+      const raw = localStorage.getItem(cacheKey);
+      return raw ? (JSON.parse(raw) as typeof livePayload) : undefined;
+    } catch {
+      return undefined;
+    }
+  }, [cacheKey]);
+  useEffect(() => {
+    if (!livePayload || typeof localStorage === 'undefined') return;
+    try {
+      localStorage.setItem(cacheKey, JSON.stringify(livePayload));
+    } catch {
+      /* quota exceeded — evict old channel caches and retry once */
+      try {
+        for (let i = localStorage.length - 1; i >= 0; i--) {
+          const k = localStorage.key(i);
+          if (k && k.startsWith('aitown_ch_v1_') && k !== cacheKey) localStorage.removeItem(k);
+        }
+        localStorage.setItem(cacheKey, JSON.stringify(livePayload));
+      } catch {
+        /* ignore */
+      }
+    }
+  }, [cacheKey, livePayload]);
+  const payload = livePayload ?? cachedPayload;
+  useEffect(() => {
+    if (!payload || !onNowPlaying) return;
+    onNowPlaying({
+      channelNumber: payload.resident.channelNumber,
+      name: payload.resident.name,
+      showTitle: payload.resident.showTitle,
+      role: payload.resident.role,
+      hubName: payload.hub.name,
+      weather: payload.weather
+        ? {
+            tempF: payload.weather.tempF,
+            condition: payload.weather.condition,
+            isRaining: payload.weather.isRaining,
+            isDaylight: payload.weather.isDaylight,
+          }
+        : null,
+    });
+  }, [payload, onNowPlaying]);
+  const tuneIn = useMutation(tuneInMutation);
+  const askAgent = useAction(askAgentAction);
+  const nudgeResident = useAction(producerNudgeAction);
   // C2 viewer chip + D1 viewer chat.
-  const viewerCounts = useQuery(api.geo.viewers.channelViewers, { channelNumber });
-  const viewerChatRows = useQuery(api.geo.showbiz.viewerChat, { channelNumber });
-  const postViewerChat = useMutation(api.geo.showbiz.postViewerChat);
+  const viewerCounts = useQuery(channelViewersQuery, { channelNumber });
+  const viewerChatRows = useQuery(viewerChatQuery, { channelNumber });
+  const postViewerChat = useMutation(postViewerChatMutation);
 
   const [tab, setTab] = useState<Tab>('live');
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
@@ -59,6 +209,7 @@ export default function TvChannelView({
   const [showPipMap, setShowPipMap] = useState(true);
   const [autoDirector, setAutoDirector] = useState(false);
   const [audioOn, setAudioOn] = useState(false);
+  const [liveLine, setLiveLine] = useState<BubbleLine | null>(null);
   const [skipBumper, setSkipBumper] = useState<boolean>(() => {
     try {
       return localStorage.getItem('aitown_skip_bumper') === '1';
@@ -164,6 +315,7 @@ export default function TvChannelView({
 
   const lastSpokenRef = useRef<string>('');
   const ambientRef = useRef<AmbientSoundEngine | null>(null);
+  const handleLiveLine = useCallback((line: BubbleLine | null) => setLiveLine(line), []);
 
   // C2 — one stable sessionId per tab: two tabs on the same channel = 2 viewers.
   const sessionId = useMemo(() => viewerSessionId(), []);
@@ -190,7 +342,26 @@ export default function TvChannelView({
     setAskLog([]);
     setAskErr(null);
     setShowAdmin(false);
+    if (typeof sessionStorage !== 'undefined') {
+      try {
+        sessionStorage.setItem('aitown_active_channel', String(channelNumber));
+      } catch {
+        /* ignore */
+      }
+    }
   }, [channelNumber]);
+
+  const [realManifest, setRealManifest] = useState<RealWorldManifest | null>(() =>
+    getRealWorldManifestSync(),
+  );
+  useEffect(() => {
+    void loadRealWorldManifest().then((m) => {
+      if (m) setRealManifest(m);
+    });
+    return subscribeRealWorldManifest(() => {
+      setRealManifest(getRealWorldManifestSync());
+    });
+  }, []);
 
   // 1.2s broadcast bumper when the *rendered* channel actually changes (skippable, Story A5).
   // Keyed on the resolved payload channel — not the requested prop — so the card lands with
@@ -270,6 +441,13 @@ export default function TvChannelView({
       }
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       const key = e.key;
+      if (
+        typeof document !== 'undefined' &&
+        document.documentElement.dataset.roamActive === '1' &&
+        (key.startsWith('Arrow') || key === 'Escape')
+      ) {
+        return;
+      }
       if (key === 'ArrowLeft') {
         e.preventDefault();
         onTuneChannel(channelNumber <= 1 ? 1620 : channelNumber - 1);
@@ -370,6 +548,14 @@ export default function TvChannelView({
   const hub = payload?.hub ?? null;
   const weather = payload?.weather ?? null;
   const stateDoc = payload?.state ?? null;
+  const arcs = useQuery(
+    arcsForResidentQuery,
+    hub && resident ? { hubSlug: hub.slug, idx: resident.idx } : 'skip',
+  );
+  const activeArc = useMemo(
+    () => arcs?.find((a) => a.status === 'active') ?? arcs?.[0] ?? null,
+    [arcs],
+  );
 
   const nowMin = minuteOfDay(minute);
   const day = dayOf(minute);
@@ -382,29 +568,83 @@ export default function TvChannelView({
     return effectiveVitals(resident, status, nowMin, weather, stateDoc);
   }, [resident, status, nowMin, weather, stateDoc]);
 
+  const storyBucket = Math.floor(nowMin / 5);
+  const story = useMemo(() => {
+    if (!resident || !hub || !status) return null;
+    return resolveCharacterStory({
+      resident: {
+        ...resident,
+        hubSlug: hub.slug,
+        hubName: hub.name,
+        city: hub.city,
+        state: hub.state,
+      },
+      neighbors: payload?.neighbors ?? [],
+      hubPlaces: hub.places,
+      day,
+      nowMin,
+      status,
+      weather,
+      liveArc: activeArc,
+      liveEpisode:
+        (payload as { episode?: { day: number; title: string; subtitle?: string } | null } | undefined)?.episode ??
+        null,
+    });
+  }, [resident, payload?.neighbors, hub, day, storyBucket, status, weather, activeArc, payload]);
+
+  const townMonth = useMemo(
+    () => new Date(Date.UTC(2026, 10, 2) + day * 86_400_000).getUTCMonth() + 1,
+    [day],
+  );
+
+  const envSnap = useMemo(() => {
+    const kind = resolveAmbientKind(status, hub?.places);
+    const placeId = status?.state === 'at' ? status.placeId : undefined;
+    const moodLow = vitals?.mood.toLowerCase() ?? '';
+    const sleeping = moodLow === 'asleep';
+    const bedtimePrep = kind === 'home' && !sleeping && /bed|wind|sleepy|tired/.test(moodLow);
+    return environmentSnapshot({
+      hubSlug: hub?.slug ?? 'charlotte',
+      kind,
+      placeId,
+      residentIdx: resident?.idx ?? 0,
+      minOfDay: Math.floor(nowMin),
+      month: townMonth,
+      tempF: weather?.tempF,
+      isRaining: Boolean(weather?.isRaining),
+      windMph: weather?.windMph,
+      sleeping,
+      bedtimePrep,
+    });
+  }, [
+    status,
+    hub?.places,
+    hub?.slug,
+    resident?.idx,
+    nowMin,
+    townMonth,
+    weather?.tempF,
+    weather?.isRaining,
+    weather?.windMph,
+    vitals?.mood,
+  ]);
+
   const ambientParams = useMemo(() => {
     const isRaining = Boolean(weather?.isRaining);
-    const daylightLevel =
-      nowMin >= 360 && nowMin < 470
-        ? 0.55
-        : nowMin >= 470 && nowMin < 990
-          ? isRaining
-            ? 0.7
-            : 1
-          : nowMin >= 990 && nowMin < 1140
-            ? 0.45
-            : 0;
-    const isDaylight = weather ? weather.isDaylight && daylightLevel > 0.25 : daylightLevel > 0.25;
-    const kind = resolveAmbientKind(status, hub?.places);
+    const isDaylight = weather ? weather.isDaylight && envSnap.daylight > 0.25 : envSnap.isDaylight;
     return {
-      kind,
+      kind: envSnap.kind,
       isRaining,
       isDaylight,
-      daylightLevel,
+      daylightLevel: envSnap.daylight,
       windMph: weather?.windMph ?? 5,
       isAsleep: vitals?.mood.toLowerCase() === 'asleep',
+      isClosed: !envSnap.venue.isOpen,
+      fogLevel: envSnap.fogLevel,
+      stormActive: isStormWeather(weather?.weatherCode, weather?.condition),
+      dawnBirds: envSnap.dawnBirds,
     };
-  }, [status, hub?.places, weather, nowMin, vitals?.mood]);
+  }, [envSnap, weather, vitals?.mood]);
 
   // Update procedural WebAudio ambience when channel, venue, weather, or daylight shifts.
   useEffect(() => {
@@ -426,43 +666,63 @@ export default function TvChannelView({
         if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
           window.speechSynthesis.cancel();
         }
+        void import('./voice/tts').then(({ cancelTownVoice }) => cancelTownVoice());
+      }
+      if (!prev) {
+        void import('./voice/tts').then(({ primeTownVoice }) => primeTownVoice());
       }
       return !prev;
     });
   }
   toggleAudioRef.current = toggleAudio;
 
-  // Web Speech TTS Broadcast Audio when enabled.
+  // Stage voice: SimsStage reports each line as it starts (a live transcript
+  // or an ambient exchange). The api.mikee.ai voice proxy is tried first;
+  // browser speech covers a missing key or an offline voice service. Imported
+  // on demand so the first paint stays light.
   useEffect(() => {
-    if (!audioOn || !resident || !vitals || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    if (!audioOn) return;
+    if (!liveLine) {
+      void import('./voice/tts').then(({ cancelTownVoice }) => cancelTownVoice());
       return;
     }
+    if (lastSpokenRef.current === liveLine.signature) return;
+    lastSpokenRef.current = liveLine.signature;
+    let cancelled = false;
+    void import('./voice/tts').then(({ speakTownLine }) => {
+      if (!cancelled) void speakTownLine({ text: liveLine.text, channelNumber: liveLine.channelNumber });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [audioOn, liveLine]);
+
+  // Map mode has no 3D stage: keep the selected channel audible with its last
+  // transcript line, then fall back to the resident's current thought.
+  useEffect(() => {
+    if (!audioOn || camMode === 'sims' || !resident) return;
     const latestChat = payload?.chats?.[0];
     const latestLine = latestChat?.transcript?.[latestChat.transcript.length - 1];
-    const utteranceText =
-      latestChat && Date.now() - (latestChat.createdAt ?? 0) < 120_000 && latestLine
-        ? `${latestLine.speaker} says: ${lineOrText(latestLine.text)}`
-        : vitals.thought;
-
-    function lineOrText(t: string) {
-      return t;
-    }
-
-    const sig = `${resident.channelNumber}:${utteranceText}`;
-    if (!utteranceText || lastSpokenRef.current === sig) return;
+    const fresh = Boolean(latestChat && Date.now() - (latestChat.createdAt ?? 0) < 120_000);
+    const text = fresh && latestLine ? latestLine.text : vitals?.thought;
+    if (!text) return;
+    const channelNumber = resident.channelNumber;
+    const sig = `map:${channelNumber}:${text}`;
+    if (lastSpokenRef.current === sig) return;
     lastSpokenRef.current = sig;
+    // No cleanup cancellation here: this effect re-runs on every query update,
+    // and an in-flight dynamic import must still reach the speaker.
+    void import('./voice/tts').then(({ speakTownLine }) => {
+      void speakTownLine({ text, channelNumber });
+    });
+  }, [audioOn, camMode, payload?.chats, resident, vitals?.thought]);
 
-    try {
-      window.speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(utteranceText);
-      u.volume = 0.78;
-      u.rate = 0.96 + (resident.idx % 5) * 0.03;
-      u.pitch = 0.85 + (resident.idx % 7) * 0.05;
-      window.speechSynthesis.speak(u);
-    } catch {
-      /* ignore browser speech block */
-    }
-  }, [audioOn, resident, vitals, payload?.chats]);
+  // A channel change must not speak the previous resident's last line. Keep
+  // the current line across an audio toggle so unmuting speaks right away.
+  useEffect(() => {
+    setLiveLine(null);
+    void import('./voice/tts').then(({ cancelTownVoice }) => cancelTownVoice());
+  }, [resident?.channelNumber]);
 
   useEffect(() => {
     return () => {
@@ -471,6 +731,7 @@ export default function TvChannelView({
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
+      void import('./voice/tts').then(({ cancelTownVoice }) => cancelTownVoice());
     };
   }, []);
 
@@ -492,7 +753,12 @@ export default function TvChannelView({
   }, [payload?.neighbors, resident, status, nowMin, day]);
 
   function surfRandom() {
-    if (!channels.length) return;
+    if (!channels.length) {
+      let next = Math.floor(Math.random() * 1620) + 1;
+      if (next === channelNumber) next = (next % 1620) + 1;
+      onTuneChannel(next);
+      return;
+    }
     const hot = channels.filter(
       (c) => activeKeys.has(`${c.hubSlug}:${c.idx}`) || statusAt(c as never, nowMin, day).state !== 'home',
     );
@@ -691,21 +957,37 @@ export default function TvChannelView({
                   ? '📚'
                   : '📍';
 
+  const solarCaption = solarCaptionFor(hub.slug, nowMin, townMonth);
+  const solarIcon = envSnap.isDaylight ? '☀' : '☾';
+
   return (
     <div className={`tv-shell${theater ? ' tv-theater' : ''}`}>
       {/* Main Broadcast Stage + Companion Drawer */}
       <div className={`tv-stage-grid${drawerOpen ? '' : ' tv-stage-full'}`}>
         <div className={`tv-viewport${swapping ? ' tv-channel-swap' : ''}${overlays.action ? '' : ' tv-ov-action-off'}`}>
-          {/* Now-playing topline over the video (part of the ONE nav: identity lives here) */}
+          {/* Now-playing topline over the video (part of the ONE nav: identity lives here; tappable on mobile to open details) */}
           {overlays.nowplaying ? (
-            <div className="tv-video-topline">
+            <div
+              className="tv-video-topline"
+              role="button"
+              tabIndex={0}
+              aria-label={`${resident.name}, ${formatCh(resident.channelNumber)} — tap for live details`}
+              onClick={() => setDrawerOpen((v) => !v)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  setDrawerOpen((v) => !v);
+                }
+              }}
+              title="Tap to view resident live feed, storyline & map location"
+            >
               <span className="onair mono">
-                <span className="rec-dot" /> ON AIR
+                <span className="rec-dot" /> <span className="onair-lbl">ON AIR</span>
               </span>
               <span className="np-ch mono">{formatCh(resident.channelNumber)}</span>
               <span className="np-name">{resident.name}</span>
               <span className="np-show">
-                {resident.showTitle ?? resident.role} · {hub.name}, {hub.state}
+                {resident.showTitle ?? resident.role} · {hub.name}, {hub.state} · {solarIcon} {solarCaption}
               </span>
               {previewLabel ? <span className="tv-preview-chip mono">{previewLabel}</span> : null}
             </div>
@@ -835,10 +1117,19 @@ export default function TvChannelView({
 
           {/* Twitch-style metadata chips over the video */}
           <div className="tv-stream-meta">
-            <span className="meta-chip mono">
+            <span className="meta-chip mono tv-live-uptime-chip">
               <span className="live-dot" /> LIVE {uptimeLabel}
             </span>
-            <span className="meta-chip mono">👁 {viewerCounts?.viewers ?? '…'}</span>
+            <span className="meta-chip mono tv-viewer-count-chip">👁 {viewerCounts?.viewers ?? '…'}</span>
+            <button
+              type="button"
+              className={`meta-chip mono tv-mobile-audio-chip${audioOn ? ' active' : ''}`}
+              onClick={toggleAudio}
+              aria-label={audioOn ? 'Mute ambience and voice' : 'Unmute ambience and voice'}
+              title={audioOn ? 'Mute audio' : 'Unmute scene ambience & voice'}
+            >
+              {audioOn ? '🔊' : '🔇'}
+            </button>
             {!drawerOpen ? (
               <button
                 type="button"
@@ -885,24 +1176,29 @@ export default function TvChannelView({
                 latestChat={latestChat}
                 nextStop={nextStop}
                 onSelectChannel={onTuneChannel}
+                onLiveLine={handleLiveLine}
               />
             </div>
           ) : (
-            <MapCanvas
-              hubs={hubs}
-              hub={hub}
-              residents={payload.neighbors}
-              minute={minute}
-              selectedIdx={resident.idx}
-              weather={weather}
-              followMode
-              activeKeys={activeKeys}
-              onSelectHub={() => {}}
-              onSelectAgent={(idx) => {
-                const found = payload.neighbors.find((n) => n.idx === idx);
-                if (found) onTuneChannel(found.channelNumber);
-              }}
-            />
+            <Suspense fallback={<div className="tv-loading"><div className="tv-loading-card">Loading map…</div></div>}>
+              <MapCanvas
+                hubs={hubs}
+                hub={hub}
+                residents={payload.neighbors}
+                minute={minute}
+                selectedIdx={resident.idx}
+                watchedChannel={resident.channelNumber}
+                weather={weather}
+                followMode
+                activeKeys={activeKeys}
+                onSelectHub={() => {}}
+                onSelectChannel={onTuneChannel}
+                onSelectAgent={(idx) => {
+                  const found = payload.neighbors.find((n) => n.idx === idx);
+                  if (found) onTuneChannel(found.channelNumber);
+                }}
+              />
+            </Suspense>
           )}
 
           {/* Top-Left Broadcast Camera Badge (map mode; SimsStage draws its own action queue) */}
@@ -918,6 +1214,24 @@ export default function TvChannelView({
               {payload.events.length ? (
                 <div className="tv-event-pill">⚡ {payload.events[0].title}</div>
               ) : null}
+              <div style={{ display: 'flex', gap: 6, pointerEvents: 'auto' }}>
+                <button
+                  type="button"
+                  className="geo-btn active"
+                  style={{ fontSize: 11, padding: '4px 9px' }}
+                  onClick={() => setCamMode('sims')}
+                >
+                  🎥 3D Stage
+                </button>
+                <button
+                  type="button"
+                  className="geo-btn"
+                  style={{ fontSize: 11, padding: '4px 9px' }}
+                  onClick={() => onOpenTownMap(hub.slug, resident.idx)}
+                >
+                  📍 Full Town Map ↗
+                </button>
+              </div>
             </div>
           ) : null}
 
@@ -958,21 +1272,25 @@ export default function TvChannelView({
                   </div>
                 </div>
                 <div className="tv-pip-body">
-                  <MapCanvas
-                    hubs={hubs}
-                    hub={hub}
-                    residents={payload.neighbors}
-                    minute={minute}
-                    selectedIdx={resident.idx}
-                    weather={weather}
-                    followMode
-                    activeKeys={activeKeys}
-                    onSelectHub={() => {}}
-                    onSelectAgent={(idx) => {
-                      const found = payload.neighbors.find((n) => n.idx === idx);
-                      if (found) onTuneChannel(found.channelNumber);
-                    }}
-                  />
+                  <Suspense fallback={null}>
+                    <MapCanvas
+                      hubs={hubs}
+                      hub={hub}
+                      residents={payload.neighbors}
+                      minute={minute}
+                      selectedIdx={resident.idx}
+                      watchedChannel={resident.channelNumber}
+                      weather={weather}
+                      followMode
+                      activeKeys={activeKeys}
+                      onSelectHub={() => {}}
+                      onSelectChannel={onTuneChannel}
+                      onSelectAgent={(idx) => {
+                        const found = payload.neighbors.find((n) => n.idx === idx);
+                        if (found) onTuneChannel(found.channelNumber);
+                      }}
+                    />
+                  </Suspense>
                 </div>
               </div>
             ) : (
@@ -1005,95 +1323,396 @@ export default function TvChannelView({
           ) : null}
         </div>
 
-        {/* Consolidated Sticky Bottom Channel & Resident Card — click to toggle side panel */}
+        {/* Consolidated Sticky Bottom Channel & Resident Card — click to toggle side panel + 1-click Locate on Map */}
         {overlays.chyron ? (() => {
           const liveEvent = payload.events.find((e) => !/season\s+recap|s\d+\s*[·\-]\s*e\d+/i.test(e.title)) ?? null;
+          const episodeInfo = (payload as { episode?: { seasonLabel: string; day: number; title: string; subtitle?: string } | null }).episode ?? null;
+          const activePlaceObj =
+            status.state === 'at'
+              ? hub.places.find((p) => p.id === status.placeId || p.name === status.placeName)
+              : status.state === 'walking'
+                ? hub.places.find((p) => p.id === status.toPlaceId || p.name === status.toName)
+                : undefined;
+          const realSpot = resolveRealLocation(
+            realManifest,
+            hub.slug,
+            activePlaceObj?.id,
+            activePlaceObj?.name ?? (status.state === 'home' ? resident.homeName.split('·')[0].trim() : hub.name),
+            activePlaceObj?.lat ?? resident.homeLat,
+            activePlaceObj?.lng ?? resident.homeLng,
+            resident.idx,
+          );
+          const streetShort =
+            activePlaceObj?.address?.split(',')[0]?.trim() ||
+            realSpot?.place?.address?.split(',')[0]?.trim() ||
+            realSpot?.streetName ||
+            resident.homeName.split('·')[0]?.trim() ||
+            '';
+          const neighborhood = resident.homeName.split('·')[1]?.trim();
+          const workplaceSuffix =
+            resident.workplace && !resident.role.toLowerCase().includes(resident.workplace.toLowerCase())
+              ? ` @ ${resident.workplace}`
+              : '';
+
           return (
-            <button
-              type="button"
+            <div
               className={`tv-sticky-card${swapping ? ' tv-chyron-pop' : ''}${drawerOpen ? ' is-open' : ''}`}
-              onClick={() => setDrawerOpen((v) => !v)}
-              aria-expanded={drawerOpen}
-              title={drawerOpen ? 'Close companion side panel' : 'Click to open Live, Mind & Dossier side panel'}
+              role="region"
+              aria-label={`${resident.name} live broadcast lower-third`}
             >
-              <FaceImage
-                channelNumber={resident.channelNumber}
-                fallback={resident.avatar}
-                color={resident.color}
-                size={42}
-                className="tv-chyron-avatar"
-                style={{ borderRadius: '50%' }}
-              />
-              <div className="tv-sticky-body">
-                <div className="tv-sticky-top">
-                  <span className="mono ch-pill">{formatCh(resident.channelNumber)}</span>
-                  <span className="name serif">{resident.name}</span>
-                  <span className="role">
-                    {resident.age} · {resident.role}
-                  </span>
-                  <span className="town">
-                    {hub.name}, {hub.state}
-                  </span>
-                  <span className="tv-mood-badge">{vitals.mood}</span>
-                  {previewLabel ? <span className="tv-preview-badge mono">🧪 {previewLabel}</span> : null}
-                </div>
-                <div className="tv-sticky-sub">
-                  <span className="loc">
-                    {sceneIcon} {whereText}
-                  </span>
-                  <span className="sep">·</span>
-                  <span className="act">
-                    <span className="live-word">RIGHT NOW:</span> {vitals.activity}
-                  </span>
-                  {liveEvent ? <span className="ev">⚡ {liveEvent.title}</span> : null}
+              <div
+                className="tv-sticky-main"
+                role="button"
+                tabIndex={0}
+                aria-expanded={drawerOpen}
+                onClick={() => setDrawerOpen((v) => !v)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setDrawerOpen((v) => !v);
+                  }
+                }}
+                title={drawerOpen ? 'Close companion side panel' : 'Click to open Live, Storyline & Dossier side panel'}
+              >
+                <FaceImage
+                  channelNumber={resident.channelNumber}
+                  fallback={resident.avatar}
+                  color={resident.color}
+                  size={42}
+                  className="tv-chyron-avatar"
+                  style={{ borderRadius: '50%' }}
+                />
+                <div className="tv-sticky-body">
+                  <div className="tv-sticky-top">
+                    <span className="mono ch-pill">{formatCh(resident.channelNumber)}</span>
+                    <span className="name serif">{resident.name}</span>
+                    <span className="role">
+                      {resident.age} · {resident.role}
+                      {workplaceSuffix}
+                    </span>
+                    <span className="town">
+                      {neighborhood ? `${neighborhood} · ` : ''}
+                      {hub.name}, {hub.state}
+                    </span>
+                    <span
+                      className="role mono"
+                      style={{ fontSize: 11, opacity: 0.86 }}
+                      title={`Solar status in ${hub.name}: ${solarCaption}`}
+                    >
+                      {solarIcon} {solarCaption}
+                    </span>
+                    <span className="tv-mood-badge">{vitals.mood}</span>
+                    <span className="tv-energy-chip mono" title={`Energy ${vitals.energy}% · Social ${vitals.social}%`}>
+                      ⚡ {vitals.energy}%
+                    </span>
+                    {story ? (
+                      <>
+                        <span
+                          className="tv-arc-chip"
+                          title={story.primaryArc.latestBeat}
+                        >
+                          {story.primaryArc.emoji} {story.primaryArc.title} · {story.primaryArc.stageName}
+                        </span>
+                        <span className="tv-arc-chip" title={story.episode.subtitle}>
+                          📺 {story.episode.code}: {story.episode.title}
+                        </span>
+                      </>
+                    ) : activeArc ? (
+                      <span
+                        className="tv-arc-chip"
+                        title={activeArc.beat || `${activeArc.title} (${activeArc.stageName})`}
+                      >
+                        {activeArc.emoji} {activeArc.title} · {activeArc.stageName}
+                      </span>
+                    ) : episodeInfo ? (
+                      <span className="tv-arc-chip" title={episodeInfo.subtitle ?? episodeInfo.title}>
+                        📺 {episodeInfo.seasonLabel}·E{episodeInfo.day}: {episodeInfo.title}
+                      </span>
+                    ) : null}
+                    {previewLabel ? <span className="tv-preview-badge mono">🧪 {previewLabel}</span> : null}
+                  </div>
+                  <div className="tv-sticky-sub">
+                    <span className="loc">
+                      {sceneIcon} {whereText}
+                      {streetShort && status.state !== 'home' ? ` (${streetShort})` : ''}
+                    </span>
+                    <span className="sep">·</span>
+                    <span className="act">
+                      <span className="live-word">RIGHT NOW:</span> {vitals.activity}
+                    </span>
+                    {story ? (
+                      <span className="tv-goal-inline" title={story.primaryArc.latestBeat}>
+                        ✦ {story.primaryArc.latestBeat}
+                      </span>
+                    ) : activeArc?.beat ? (
+                      <span className="tv-goal-inline" title={activeArc.beat}>
+                        ✦ {activeArc.beat}
+                      </span>
+                    ) : resident.currentGoal ? (
+                      <span className="tv-goal-inline" title={resident.currentGoal}>
+                        🎯 {resident.currentGoal}
+                      </span>
+                    ) : null}
+                    {liveEvent ? <span className="ev">⚡ {liveEvent.title}</span> : null}
+                  </div>
                 </div>
               </div>
-              <span className="tv-sticky-cta mono">
-                {drawerOpen ? 'Close ✕' : 'Details ▸'}
-              </span>
-            </button>
+
+              <div className="tv-sticky-actions">
+                <button
+                  type="button"
+                  className="tv-locate-btn mono"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onOpenTownMap(hub.slug, resident.idx);
+                  }}
+                  title={`Locate ${resident.name} on the real ${hub.name}, ${hub.state} street map`}
+                >
+                  📍 Locate on Map
+                </button>
+                <button
+                  type="button"
+                  className="tv-sticky-cta mono"
+                  onClick={() => setDrawerOpen((v) => !v)}
+                  aria-expanded={drawerOpen}
+                >
+                  {drawerOpen ? 'Close ✕' : 'Details ▸'}
+                </button>
+              </div>
+            </div>
           );
         })() : null}
 
-        {/* Right Companion Drawer — collapsible, starts collapsed */}
+        {/* Right Companion Drawer — collapsible, starts collapsed; mobile renders as rounded bottom sheet with backdrop */}
         {drawerOpen ? (
-        <aside className="tv-drawer">
-          <div className="tv-tabs">
-            {(
-              [
-                ['live', 'Live & Day'],
-                ['social', 'Mind & Social'],
-                ['dossier', 'Dossier'],
-                ['interact', 'Talk / Produce'],
-              ] as [Tab, string][]
-            ).map(([k, label]) => (
-              <button
-                key={k}
-                className={`tv-tab${tab === k ? ' active' : ''}`}
-                onClick={() => {
-                  setTab(k);
-                  setShowAdmin(false);
-                }}
-              >
-                {label}
-              </button>
-            ))}
-            <button
-              className="tv-tab tv-drawer-collapse"
-              aria-label="Collapse companion panel"
-              title="Collapse panel"
+          <>
+            <div
+              className="tv-drawer-backdrop"
               onClick={() => setDrawerOpen(false)}
-            >
-              ▶
-            </button>
-          </div>
+              aria-hidden="true"
+            />
+            <aside className="tv-drawer">
+              <div className="tv-drawer-grabber" onClick={() => setDrawerOpen(false)} aria-hidden="true">
+                <span />
+              </div>
+              <div className="tv-tabs">
+                {(
+                  [
+                    ['live', 'Live & Day'],
+                    ['social', 'Mind & Social'],
+                    ['dossier', 'Dossier'],
+                    ['interact', 'Talk / Produce'],
+                  ] as [Tab, string][]
+                ).map(([k, label]) => (
+                  <button
+                    key={k}
+                    className={`tv-tab${tab === k ? ' active' : ''}`}
+                    onClick={() => {
+                      setTab(k);
+                      setShowAdmin(false);
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+                <button
+                  className="tv-tab tv-drawer-collapse"
+                  aria-label="Collapse companion panel"
+                  title="Collapse panel"
+                  onClick={() => setDrawerOpen(false)}
+                >
+                  <span className="collapse-desktop">▶</span>
+                  <span className="collapse-mobile">✕</span>
+                </button>
+              </div>
 
           <div className="geo-panel-scroll">
             {showAdmin ? (
-              <AdminPanel resident={resident} hub={hub} onClose={() => setShowAdmin(false)} />
+              <Suspense fallback={null}>
+                <AdminPanel resident={resident} hub={hub} onClose={() => setShowAdmin(false)} />
+              </Suspense>
             ) : tab === 'live' ? (
               <div>
-                <div className="geo-kicker">live vitals & needs</div>
+                {/* Resident Human Life, Storyline Arc & Real Carolinas Street Card */}
+                {(() => {
+                  const curPlace =
+                    status.state === 'at'
+                      ? hub.places.find((p) => p.id === status.placeId || p.name === status.placeName)
+                      : status.state === 'walking'
+                        ? hub.places.find((p) => p.id === status.toPlaceId || p.name === status.toName)
+                        : undefined;
+                  const episodeInfo =
+                    (payload as {
+                      episode?: { seasonLabel: string; day: number; title: string; subtitle?: string } | null;
+                    }).episode ?? null;
+                  const workLabel =
+                    resident.workplace &&
+                    !resident.role.toLowerCase().includes(resident.workplace.toLowerCase())
+                      ? `${resident.role} · ${resident.workplace}`
+                      : resident.role;
+                  return (
+                    <div className="tv-life-card">
+                      <div className="tv-life-head">
+                        <div>
+                          <div className="geo-kicker">
+                            human life{story ? ` · ${story.lifeShape.label}` : ''} · {hub.city}, {hub.state}
+                          </div>
+                          <div className="tv-life-role">{workLabel}</div>
+                        </div>
+                        <button
+                          type="button"
+                          className="geo-btn active"
+                          style={{ fontSize: 11, padding: '5px 10px', flexShrink: 0 }}
+                          onClick={() => onOpenTownMap(hub.slug, resident.idx)}
+                        >
+                          📍 Locate on Map
+                        </button>
+                      </div>
+
+                      <div className="tv-life-meta">
+                        <div>
+                          <b>Street now:</b>{' '}
+                          {curPlace
+                            ? `${curPlace.name} (${curPlace.address})`
+                            : `Home · ${resident.homeName}`}
+                        </div>
+                        <div>
+                          <b>Home block:</b> {resident.homeName}
+                          {resident.favoritePlaceName ? ` · Regular at ${resident.favoritePlaceName}` : ''}
+                        </div>
+                        {story?.nightDuty ? (
+                          <div style={{ color: '#93c5fd', marginTop: 2 }}>
+                            <b>3 AM Night Roster:</b> {story.nightDuty.cause}
+                          </div>
+                        ) : null}
+                      </div>
+
+                      {story ? (
+                        <>
+                          {/* Today's Broadcast Episode */}
+                          <div className="tv-arc-box" style={{ marginBottom: 8 }}>
+                            <div className="tv-arc-top">
+                              <span>
+                                📺 <b className="serif">{story.episode.title}</b>
+                              </span>
+                              <span className="mono tv-arc-stage">
+                                {story.episode.code} · {story.episode.actLabel}
+                              </span>
+                            </div>
+                            <div className="tv-arc-beat">{story.episode.subtitle}</div>
+                          </div>
+
+                          {/* Primary Multi-Chapter Storyline Arc */}
+                          <div className="tv-arc-box">
+                            <div className="tv-arc-top">
+                              <span>
+                                {story.primaryArc.emoji} <b className="serif">{story.primaryArc.title}</b>
+                              </span>
+                              <span className="mono tv-arc-stage">
+                                Ch. {story.primaryArc.stage + 1}/{story.primaryArc.totalStages} · {story.primaryArc.stageName}
+                              </span>
+                            </div>
+                            <div className="tv-arc-beat">{story.primaryArc.latestBeat}</div>
+                            {story.primaryArc.partner ? (
+                              <div className="tv-arc-with" style={{ display: 'flex', alignItems: 'center', gap: 6, marginTop: 4 }}>
+                                <span>with</span>
+                                <button
+                                  type="button"
+                                  className="geo-btn"
+                                  style={{ fontSize: 10.5, padding: '1px 7px' }}
+                                  onClick={() => onTuneChannel(story.primaryArc.partner!.channelNumber)}
+                                >
+                                  {story.primaryArc.partner.name} · {formatCh(story.primaryArc.partner.channelNumber)} →
+                                </button>
+                              </div>
+                            ) : null}
+                            <div className="tv-arc-bar">
+                              <div
+                                className="tv-arc-bar-fill"
+                                style={{ width: `${story.primaryArc.progressPct}%`, background: story.primaryArc.color }}
+                              />
+                            </div>
+                          </div>
+
+                          {/* Secondary Subplot & Weekly Rhythm Anchor */}
+                          <div
+                            style={{
+                              marginTop: 8,
+                              padding: '8px 10px',
+                              borderRadius: 8,
+                              border: '1px solid rgba(255,255,255,0.08)',
+                              background: 'rgba(255,255,255,0.025)',
+                              fontSize: 11.5,
+                              display: 'grid',
+                              gap: 4,
+                            }}
+                          >
+                            <div>
+                              <span className="mono" style={{ color: story.subplotArc.color, fontSize: 10.5 }}>
+                                {story.subplotArc.emoji} SUBPLOT · {story.subplotArc.stageName.toUpperCase()}
+                              </span>{' '}
+                              <b>{story.subplotArc.title}:</b>{' '}
+                              <span style={{ color: 'var(--muted)' }}>{story.subplotArc.latestBeat}</span>
+                            </div>
+                            <div>
+                              <span className="mono" style={{ color: 'var(--accent)', fontSize: 10.5 }}>
+                                📅 {story.weeklyAnchor.dayLabel.toUpperCase()} ANCHOR
+                              </span>{' '}
+                              <b>{story.weeklyAnchor.title}:</b>{' '}
+                              <span style={{ color: 'var(--muted)' }}>{story.weeklyAnchor.detail}</span>
+                            </div>
+                          </div>
+                        </>
+                      ) : activeArc ? (
+                        <div className="tv-arc-box">
+                          <div className="tv-arc-top">
+                            <span>
+                              {activeArc.emoji} <b className="serif">{activeArc.title}</b>
+                            </span>
+                            <span className="mono tv-arc-stage">
+                              {activeArc.status === 'complete' ? 'ongoing' : activeArc.stageName}
+                            </span>
+                          </div>
+                          {activeArc.beat ? <div className="tv-arc-beat">{activeArc.beat}</div> : null}
+                          {activeArc.otherName ? (
+                            <div className="tv-arc-with">with {activeArc.otherName}</div>
+                          ) : null}
+                          <div className="tv-arc-bar">
+                            <div
+                              className="tv-arc-bar-fill"
+                              style={{ width: `${activeArc.progress}%`, background: activeArc.color }}
+                            />
+                          </div>
+                        </div>
+                      ) : episodeInfo ? (
+                        <div className="tv-arc-box">
+                          <div className="tv-arc-top">
+                            <span>
+                              📺 <b className="serif">{episodeInfo.title}</b>
+                            </span>
+                            <span className="mono tv-arc-stage">
+                              {episodeInfo.seasonLabel}·E{episodeInfo.day}
+                            </span>
+                          </div>
+                          {episodeInfo.subtitle ? (
+                            <div className="tv-arc-beat">{episodeInfo.subtitle}</div>
+                          ) : null}
+                        </div>
+                      ) : null}
+
+                      {story?.groundedGoal || resident.currentGoal ? (
+                        <div className="tv-life-goal">
+                          <span className="mono lbl">GOAL</span>
+                          <span>{story?.groundedGoal ?? resident.currentGoal}</span>
+                        </div>
+                      ) : null}
+
+                      <div className="tv-life-thought">“{vitals.thought}”</div>
+                    </div>
+                  );
+                })()}
+
+                <div className="geo-kicker" style={{ marginTop: 14 }}>live vitals & needs</div>
                 <div className="tv-vitals">
                   {(
                     [
@@ -1114,13 +1733,6 @@ export default function TvChannelView({
                     </div>
                   ))}
                 </div>
-
-                {resident.currentGoal ? (
-                  <div className="geo-status" style={{ marginTop: 12 }}>
-                    <div className="geo-kicker">current life goal</div>
-                    <div style={{ marginTop: 4 }}>{resident.currentGoal}</div>
-                  </div>
-                ) : null}
 
                 {/* Stream chat — merged overheard dialogue + viewer comments,
                     Twitch/Kick style, with reactions & input as the footer. */}
@@ -1206,7 +1818,71 @@ export default function TvChannelView({
                   </>
                 ) : null}
 
-                <div className="geo-section-title">today&apos;s schedule</div>
+                {story && story.dayChapters.length ? (
+                  <>
+                    <div className="geo-section-title">today&apos;s living day · dawn to lights out</div>
+                    <div style={{ display: 'grid', gap: 7 }}>
+                      {story.dayChapters.map((ch) => (
+                        <div
+                          key={ch.id}
+                          style={{
+                            padding: '8px 10px',
+                            borderRadius: 9,
+                            border: ch.isCurrent
+                              ? '1px solid rgba(216, 255, 62, 0.45)'
+                              : '1px solid rgba(255, 255, 255, 0.08)',
+                            background: ch.isCurrent
+                              ? 'rgba(216, 255, 62, 0.07)'
+                              : 'rgba(255, 255, 255, 0.02)',
+                            opacity: ch.isPast ? 0.68 : 1,
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                            <span style={{ fontSize: 12, fontWeight: 600 }}>
+                              <span className="mono" style={{ fontSize: 10, color: ch.isCurrent ? 'var(--accent)' : 'var(--muted)', marginRight: 6 }}>
+                                {ch.isCurrent ? '● LIVE NOW' : ch.isPast ? '✓ EARLIER' : ch.periodLabel.toUpperCase()}
+                              </span>
+                              {ch.headline}
+                            </span>
+                            <span className="mono" style={{ fontSize: 10.5, color: 'var(--muted)' }}>
+                              {ch.timeRangeLabel}
+                            </span>
+                          </div>
+                          <div style={{ fontSize: 11.5, color: '#d6d4ce', marginTop: 3, lineHeight: 1.4 }}>
+                            {ch.narrative}
+                          </div>
+                          {ch.isCurrent ? (
+                            <div className="epg-card-progress" style={{ marginTop: 6 }} aria-label="Chapter progress">
+                              <div className="epg-card-progress-fill" style={{ width: `${ch.progressPct}%` }} />
+                            </div>
+                          ) : null}
+                          {ch.crossingPaths.length ? (
+                            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginTop: 6, alignItems: 'center' }}>
+                              <span className="mono" style={{ fontSize: 10, color: 'var(--muted)' }}>
+                                CROSSING PATHS:
+                              </span>
+                              {ch.crossingPaths.map((cp) => (
+                                <button
+                                  key={cp.channelNumber}
+                                  type="button"
+                                  className="geo-btn"
+                                  style={{ fontSize: 10.5, padding: '1px 7px', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                                  onClick={() => onTuneChannel(cp.channelNumber)}
+                                  title={`${cp.name} (${cp.role}) — ${cp.relationHint}`}
+                                >
+                                  <span style={{ width: 6, height: 6, borderRadius: 99, background: cp.color, display: 'inline-block' }} />
+                                  {cp.name.split(' ')[0]} <span className="mono muted">#{cp.channelNumber}</span>
+                                </button>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+                      ))}
+                    </div>
+                  </>
+                ) : null}
+
+                <div className="geo-section-title">google location history · gps timeline</div>
                 <Timeline resident={resident} hub={hub} minute={minute} />
               </div>
             ) : tab === 'social' ? (
@@ -1225,11 +1901,75 @@ export default function TvChannelView({
                       <div className="geo-line">{f.text}</div>
                     </div>
                   ))
+                ) : story?.ambientJournal.length ? (
+                  story.ambientJournal.map((j) => (
+                    <div className="geo-chat" key={j.id} style={{ marginTop: 8 }}>
+                      <div className="who">
+                        <span>
+                          <b>{j.badgeLabel}</b> · {j.placeName}
+                        </span>
+                        <span>{j.timeLabel}</span>
+                      </div>
+                      <div className="geo-line">{j.text}</div>
+                      {j.withChannel ? (
+                        <div style={{ marginTop: 4 }}>
+                          <button
+                            type="button"
+                            className="geo-btn"
+                            style={{ fontSize: 10.5, padding: '2px 7px' }}
+                            onClick={() => onTuneChannel(j.withChannel!)}
+                          >
+                            Switch to {j.withName} ({formatCh(j.withChannel)}) →
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  ))
                 ) : (
                   <div className="geo-empty" style={{ marginTop: 8 }}>
                     Waiting for {firstName}&apos;s next post, text, or diary note…
                   </div>
                 )}
+
+                {story ? (
+                  <>
+                    <div className="geo-section-title">inner life & recurring stories</div>
+                    <div
+                      style={{
+                        padding: '9px 11px',
+                        borderRadius: 9,
+                        border: '1px solid rgba(255,255,255,0.09)',
+                        background: 'rgba(255,255,255,0.025)',
+                        fontSize: 12,
+                        display: 'grid',
+                        gap: 5,
+                      }}
+                    >
+                      <div>
+                        <span className="mono muted" style={{ fontSize: 10 }}>QUIET WANT: </span>
+                        {story.lifeShape.want}
+                      </div>
+                      <div>
+                        <span className="mono muted" style={{ fontSize: 10 }}>UNFINISHED AT HOME: </span>
+                        {story.lifeShape.unfinished}
+                      </div>
+                      <div>
+                        <span className="mono muted" style={{ fontSize: 10 }}>DAILY FRICTION: </span>
+                        {story.lifeShape.friction}
+                      </div>
+                      <div style={{ marginTop: 3 }}>
+                        <div className="mono muted" style={{ fontSize: 10, marginBottom: 3 }}>
+                          FOUR STORIES {firstName.toUpperCase()} KEEPS RETURNING TO:
+                        </div>
+                        <ul className="tv-bullet-list" style={{ margin: 0 }}>
+                          {story.lifeShape.fourStories.map((stLine, idx) => (
+                            <li key={idx}>{stLine}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    </div>
+                  </>
+                ) : null}
 
                 <div className="geo-section-title">social circle</div>
                 {payload.relationships.length ? (
@@ -1257,6 +1997,46 @@ export default function TvChannelView({
                       </div>
                     </button>
                   ))
+                ) : story ? (
+                  (() => {
+                    const seen = new Set<number>();
+                    const coCast = story.dayChapters
+                      .flatMap((c) => c.crossingPaths)
+                      .filter((p) => {
+                        if (seen.has(p.channelNumber)) return false;
+                        seen.add(p.channelNumber);
+                        return true;
+                      })
+                      .slice(0, 5);
+                    return coCast.length ? (
+                      coCast.map((cp) => (
+                        <button
+                          key={cp.channelNumber}
+                          className="tv-rel-row"
+                          onClick={() => onTuneChannel(cp.channelNumber)}
+                        >
+                          <FaceImage
+                            channelNumber={cp.channelNumber}
+                            fallback={cp.name.slice(0, 2).toUpperCase()}
+                            color={cp.color}
+                            size={34}
+                            style={{ borderRadius: '50%' }}
+                          />
+                          <div style={{ flex: 1, textAlign: 'left' }}>
+                            <div style={{ fontWeight: 600, fontSize: 13 }}>
+                              {cp.name} <span className="geo-kind">{cp.overlapMinutes}m/day</span>
+                            </div>
+                            <div style={{ fontSize: 11, color: 'var(--muted)' }}>{cp.relationHint}</div>
+                          </div>
+                          <div className="mono" style={{ fontSize: 11, color: 'var(--accent)' }}>
+                            {formatCh(cp.channelNumber)} →
+                          </div>
+                        </button>
+                      ))
+                    ) : (
+                      <div className="geo-empty">Building social links in {hub.name}…</div>
+                    );
+                  })()
                 ) : (
                   <div className="geo-empty">Building social links in {hub.name}…</div>
                 )}
@@ -1335,10 +2115,23 @@ export default function TvChannelView({
                       ))}
                     </ul>
 
-                    <div className="geo-section-title">private secret</div>
+                    <div className="geo-section-title">unspoken pressure & private note</div>
                     <div className="geo-empty" style={{ borderStyle: 'solid', color: '#eae8e3' }}>
-                      🤫 {resident.persona.characterfile.secrets[0] ?? 'Keeps a quiet journal.'}
+                      🤫 {story?.groundedSecret ?? resident.persona.characterfile.secrets[0] ?? 'Keeps a quiet journal.'}
                     </div>
+
+                    {story?.topFacets.length ? (
+                      <>
+                        <div className="geo-section-title">defining temperament facets</div>
+                        <div className="geo-tags">
+                          {story.topFacets.map((f) => (
+                            <span className="geo-tag" key={f.name}>
+                              {f.name} · {f.score}
+                            </span>
+                          ))}
+                        </div>
+                      </>
+                    ) : null}
 
                     <div className="geo-section-title">big five personality</div>
                     <div className="tv-vitals">
@@ -1447,24 +2240,40 @@ export default function TvChannelView({
             )}
           </div>
         </aside>
+        </>
         ) : null}
       </div>
       {profileCardOpen ? (
-        <ProfileCard
-          channelNumber={resident.channelNumber ?? channelNumber}
-          name={resident.name}
-          age={resident.age}
-          role={resident.role}
-          archetype={resident.archetype ?? 'resident'}
-          color={resident.color}
-          traits={resident.traits}
-          townName={hub.name}
-          activity={liveActivity}
-          location={liveLocation}
-          localTime={formatTownTime(minute)}
-          weather={weather ? `${Math.round(weather.tempF)}°F ${weather.condition}` : null}
-          onClose={() => setProfileCardOpen(false)}
-        />
+        (() => {
+          const cardFix = computeLiveGpsFix(resident, hub, minute);
+          const cardDay = buildCharacterDayLocationHistory({
+            resident,
+            hub,
+            dayNumber: dayOf(minute),
+          });
+          return (
+            <ProfileCard
+              channelNumber={resident.channelNumber ?? channelNumber}
+              name={resident.name}
+              age={resident.age}
+              role={resident.role}
+              archetype={resident.archetype ?? 'resident'}
+              color={resident.color}
+              traits={resident.traits}
+              townName={hub.name}
+              activity={liveActivity}
+              location={liveLocation}
+              lat={cardFix.lat}
+              lng={cardFix.lng}
+              address={cardFix.address}
+              walkedMeters={cardDay.summary.totalDistanceMeters}
+              bearingLabel={`${cardFix.bearingDeg}° ${cardFix.compass}`}
+              localTime={formatTownTime(minute)}
+              weather={weather ? `${Math.round(weather.tempF)}°F ${weather.condition}` : null}
+              onClose={() => setProfileCardOpen(false)}
+            />
+          );
+        })()
       ) : null}
     </div>
   );

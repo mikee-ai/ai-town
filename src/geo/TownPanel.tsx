@@ -1,3 +1,4 @@
+import { useMemo, useState } from 'react';
 import { dayOf, formatTownTime, minuteOfDay, statusAt } from '../../convex/geo/geometry';
 import { formatCh, type HubDetail, type HubWeather, type Resident, type TownEvent } from './types';
 import PollsPanel from './PollsPanel';
@@ -46,6 +47,43 @@ const KIND_LABEL: Record<string, string> = {
   home: 'homes',
 };
 
+const LANDMARK_KINDS = new Set(['church', 'park', 'museum', 'attraction', 'library']);
+
+const VENUE_HOURS: Record<string, { open: number; close: number; label: string }> = {
+  hotel: { open: 0, close: 1440, label: 'Open 24h' },
+  bar: { open: 960, close: 90, label: '4:00p–1:30a' },
+  restaurant: { open: 660, close: 1350, label: '11:00a–10:30p' },
+  cafe: { open: 390, close: 1200, label: '6:30a–8:00p' },
+  bakery: { open: 360, close: 960, label: '6:00a–4:00p' },
+  market: { open: 450, close: 1260, label: '7:30a–9:00p' },
+  grocery: { open: 450, close: 1260, label: '7:30a–9:00p' },
+  shop: { open: 570, close: 1200, label: '9:30a–8:00p' },
+  bookstore: { open: 570, close: 1200, label: '9:30a–8:00p' },
+  office: { open: 480, close: 1080, label: '8:00a–6:00p' },
+  park: { open: 360, close: 1320, label: '6:00a–10:00p' },
+  attraction: { open: 360, close: 1320, label: '6:00a–10:00p' },
+  library: { open: 540, close: 1140, label: '9:00a–7:00p' },
+  museum: { open: 600, close: 1200, label: '10:00a–8:00p' },
+  culture: { open: 600, close: 1260, label: '10:00a–9:00p' },
+  church: { open: 450, close: 1140, label: '7:30a–7:00p' },
+  gym: { open: 330, close: 1320, label: '5:30a–10:00p' },
+  health: { open: 480, close: 1140, label: '8:00a–7:00p' },
+  community: { open: 480, close: 1200, label: '8:00a–8:00p' },
+  school: { open: 450, close: 1080, label: '7:30a–6:00p' },
+};
+
+function isPlaceOpen(kind: string, nowMin: number): { isOpen: boolean; label: string } {
+  const spec = VENUE_HOURS[kind] ?? { open: 480, close: 1200, label: '8:00a–8:00p' };
+  if (spec.open === 0 && spec.close === 1440) return { isOpen: true, label: spec.label };
+  const isOpen =
+    spec.open < spec.close
+      ? nowMin >= spec.open && nowMin < spec.close
+      : nowMin >= spec.open || nowMin < spec.close;
+  return { isOpen, label: spec.label };
+}
+
+type PlaceFilter = 'all' | 'live' | 'open' | 'landmarks';
+
 export default function TownPanel({
   hub,
   residents,
@@ -67,7 +105,11 @@ export default function TownPanel({
   onWatchChannel: (ch: number) => void;
   loadingChats: boolean;
 }) {
+  const [placeFilter, setPlaceFilter] = useState<PlaceFilter>('all');
+  const [expandedPlaceId, setExpandedPlaceId] = useState<string | null>(null);
+
   const now = minuteOfDay(minute);
+  const minuteBucket = Math.floor(now);
   const day = dayOf(minute);
   let outside = 0;
   let walking = 0;
@@ -96,6 +138,47 @@ export default function TownPanel({
   const raceCandidates = raceAnnounce
     ? (raceAnnounce.title.match(/^(.+?) and (.+?) file papers/i)?.slice(1, 3) ?? null)
     : null;
+
+  const placeDirectory = useMemo(() => {
+    const atMap = new Map<string, Resident[]>();
+    const toMap = new Map<string, Resident[]>();
+    for (const r of residents) {
+      const s = statusAt(r as never, minuteBucket, day);
+      if (s.state === 'at') {
+        const list = atMap.get(s.placeName) ?? [];
+        list.push(r);
+        atMap.set(s.placeName, list);
+      } else if (s.state === 'walking') {
+        const list = toMap.get(s.toName) ?? [];
+        list.push(r);
+        toMap.set(s.toName, list);
+      }
+    }
+    return hub.places.map((p) => {
+      const hrs = isPlaceOpen(p.kind, minuteBucket);
+      const isLandmark = LANDMARK_KINDS.has(p.kind);
+      const atHere = atMap.get(p.name) ?? [];
+      const enRoute = toMap.get(p.name) ?? [];
+      const activeEvent = (events ?? []).find((ev) => ev.placeName === p.name) ?? null;
+      return { p, hrs, isLandmark, atHere, enRoute, activeEvent };
+    });
+  }, [hub.places, residents, minuteBucket, day, events]);
+
+  const livePlaceCount = placeDirectory.filter((d) => d.atHere.length > 0 || d.enRoute.length > 0).length;
+  const openPlaceCount = placeDirectory.filter((d) => d.hrs.isOpen).length;
+  const landmarkCount = placeDirectory.filter((d) => d.isLandmark).length;
+
+  const filteredPlaces = useMemo(() => {
+    const rows = placeDirectory.filter((d) => {
+      if (placeFilter === 'live') return d.atHere.length > 0 || d.enRoute.length > 0;
+      if (placeFilter === 'open') return d.hrs.isOpen;
+      if (placeFilter === 'landmarks') return d.isLandmark;
+      return true;
+    });
+    return [...rows].sort(
+      (a, b) => b.atHere.length - a.atHere.length || b.enRoute.length - a.enRoute.length,
+    );
+  }, [placeDirectory, placeFilter]);
 
   return (
     <div>
@@ -222,20 +305,163 @@ export default function TownPanel({
         </button>
       </div>
 
-      <div className="geo-section-title">real places within walking distance</div>
-      <div>
-        {hub.places.slice(0, 14).map((p) => (
-          <div className="geo-place-row" key={p.id}>
-            <span className="geo-kind">{KIND_LABEL[p.kind] ?? p.kind}</span>
-            <div>
-              <div className="name">{p.name}</div>
-              <div className="sub">
-                {p.address}
-                {p.distanceFromOffice ? ` · ${p.distanceFromOffice} m away` : ''}
-              </div>
-            </div>
-          </div>
+      <div className="geo-section-title">browse by place · level map venues</div>
+      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5, marginBottom: 8 }}>
+        {(
+          [
+            ['all', `All (${hub.places.length})`],
+            ['live', `Live now (${livePlaceCount})`],
+            ['open', `Open (${openPlaceCount})`],
+            ['landmarks', `✦ Landmarks (${landmarkCount})`],
+          ] as [PlaceFilter, string][]
+        ).map(([k, lbl]) => (
+          <button
+            key={k}
+            type="button"
+            className={`geo-btn${placeFilter === k ? ' active' : ''}`}
+            style={{ fontSize: 11, padding: '4px 8px' }}
+            onClick={() => setPlaceFilter(k)}
+          >
+            {lbl}
+          </button>
         ))}
+      </div>
+
+      <div>
+        {filteredPlaces.slice(0, 16).map(({ p, hrs, isLandmark, atHere, enRoute, activeEvent }) => {
+          const isExpanded = expandedPlaceId === p.id;
+          return (
+            <div key={p.id} style={{ borderBottom: '1px solid rgba(148,163,184,0.10)' }}>
+              <div
+                className="geo-place-row"
+                role="button"
+                tabIndex={0}
+                style={{ cursor: 'pointer', alignItems: 'center' }}
+                onClick={() => setExpandedPlaceId(isExpanded ? null : p.id)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    setExpandedPlaceId(isExpanded ? null : p.id);
+                  }
+                }}
+              >
+                <span className="geo-kind">
+                  {isLandmark ? '✦ ' : ''}
+                  {KIND_LABEL[p.kind] ?? p.kind}
+                </span>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
+                    <div className="name">{p.name}</div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexShrink: 0 }}>
+                      {atHere.length > 0 ? (
+                        <span
+                          style={{
+                            padding: '1px 6px',
+                            borderRadius: 999,
+                            background: '#d8ff3e',
+                            color: '#0b0d10',
+                            fontSize: 10,
+                            fontWeight: 800,
+                          }}
+                        >
+                          {atHere.length} live
+                        </span>
+                      ) : null}
+                      {enRoute.length > 0 ? (
+                        <span style={{ fontSize: 10, color: 'var(--muted)' }}>+{enRoute.length}→</span>
+                      ) : null}
+                      <span
+                        style={{
+                          fontSize: 10,
+                          color: hrs.isOpen ? '#d8ff3e' : '#64748b',
+                          fontWeight: 600,
+                        }}
+                      >
+                        {hrs.isOpen ? 'Open' : 'Closed'}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="sub">
+                    {hrs.label} · {p.address}
+                    {p.distanceFromOffice ? ` · ${p.distanceFromOffice} m` : ''}
+                  </div>
+                </div>
+              </div>
+
+              {isExpanded ? (
+                <div style={{ padding: '6px 8px 10px', background: 'rgba(255,255,255,0.02)', borderRadius: 8, marginBottom: 6 }}>
+                  {activeEvent ? (
+                    <div style={{ fontSize: 11, color: '#d8ff3e', marginBottom: 6 }}>
+                      ★ {activeEvent.title}
+                    </div>
+                  ) : null}
+                  {atHere.length > 0 || enRoute.length > 0 ? (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      {atHere.map((r) => {
+                        const ch = r.channelNumber ?? (hub.order ?? 0) * 108 + r.idx + 1;
+                        return (
+                          <button
+                            key={r.idx}
+                            type="button"
+                            className="geo-btn"
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11 }}
+                            onClick={() => onWatchChannel(ch)}
+                            title={`Tune right into ${formatCh(ch)} · ${r.role}`}
+                          >
+                            <span
+                              style={{
+                                width: 7,
+                                height: 7,
+                                borderRadius: 99,
+                                background: r.color,
+                                display: 'inline-block',
+                              }}
+                            />
+                            <span>{r.name}</span>
+                            <span className="mono" style={{ color: '#d8ff3e', fontSize: 10 }}>
+                              ▶ {formatCh(ch)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                      {enRoute.map((r) => {
+                        const ch = r.channelNumber ?? (hub.order ?? 0) * 108 + r.idx + 1;
+                        return (
+                          <button
+                            key={r.idx}
+                            type="button"
+                            className="geo-btn"
+                            style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, opacity: 0.86 }}
+                            onClick={() => onWatchChannel(ch)}
+                            title={`Walking to ${p.name} · Tune to ${formatCh(ch)}`}
+                          >
+                            <span
+                              style={{
+                                width: 7,
+                                height: 7,
+                                borderRadius: 99,
+                                background: r.color,
+                                display: 'inline-block',
+                              }}
+                            />
+                            <span>{r.name.split(' ')[0]} →</span>
+                            <span className="mono" style={{ color: '#d8ff3e', fontSize: 10 }}>
+                              {formatCh(ch)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div style={{ fontSize: 11, color: 'var(--muted)' }}>
+                      Nobody is inside {p.name} right now ({hrs.isOpen ? `open ${hrs.label}` : `closed · hours ${hrs.label}`}).
+                    </div>
+                  )}
+                </div>
+              ) : null}
+            </div>
+          );
+        })}
       </div>
 
       <div className="geo-section-title">overheard in {hub.name}</div>

@@ -96,6 +96,26 @@ export const geoTables = {
     currentGoalSince: v.optional(v.number()),
     favoritePlaceId: v.optional(v.string()),
     favoritePlaceName: v.optional(v.string()),
+    /**
+     * The consequence engine: a due arc or storyline beat parks this resident at
+     * its venue for a window. Optional and additive, so existing rows stay valid
+     * and no migration is needed. `statusAt` reads it; `geo/intent.ts` writes it.
+     * It expires on its own (the window is absolute town minutes), so a stale row
+     * is ignored rather than needing a sweep.
+     */
+    currentIntent: v.optional(
+      v.object({
+        kind: v.string(),
+        placeName: v.string(),
+        placeId: v.optional(v.string()),
+        placeKind: v.optional(v.string()),
+        reason: v.string(),
+        sourceId: v.string(),
+        fromSimMinute: v.number(),
+        untilSimMinute: v.number(),
+        createdAt: v.number(),
+      }),
+    ),
     householdNote: v.optional(v.string()),
     createdAt: v.number(),
 

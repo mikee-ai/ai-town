@@ -38,6 +38,8 @@ const ROOT = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..'
 
 /* ---------------------------------------------------------------- helpers */
 
+const PROPER_TOKEN_RE_G = () => /\b[A-Z][a-zA-Z’'\-]{1,24}(?:\s+[A-Z][a-zA-Z’'\-]{1,24})*/g;
+
 const PROPER_TOKEN_RE = /\b[A-Z][a-zA-Z’'\-]{1,24}\b/g;
 
 export function properTokens(text) {
@@ -48,13 +50,24 @@ function normalizeToken(t) {
   return t.toLowerCase().replace(/[^a-z’'\-]/g, '');
 }
 
-/** Proper-noun tokens in `text` that are NOT covered by the allowlist. */
+/** Proper-noun tokens in `text` that are NOT covered by the allowlist.
+ *  Sentence-initial SINGLE tokens are skipped: chat openers like "Sure.",
+ *  "Overcast again" or "Great," are prose rhythm, not invented places. Multiword
+ *  capitalized sequences ("Harborlight Pier", "Red's Ice House") are kept wherever
+ *  they sit — those are the place-like signals. */
 export function unknownProperTokens(text, allowlist) {
   const unknown = new Set();
-  for (const tok of properTokens(text)) {
-    const low = normalizeToken(tok);
-    if (!low) continue;
-    if (allowlist.has(low) || allowlist.has(`${low}’s`) || allowlist.has(`${low}'s`)) continue;
+  for (const m of text.matchAll(PROPER_TOKEN_RE_G())) {
+    const tok = m[0];
+    const idx = m.index;
+    const parts = tok.split(/\s+/);
+    const lows = parts.map(normalizeToken).filter(Boolean);
+    if (!lows.length) continue;
+    const allowed = (l) => allowlist.has(l) || allowlist.has(`${l}’s`) || allowlist.has(`${l}'s`);
+    if (lows.every(allowed)) continue;
+    const sentenceStart =
+      idx === 0 || /(?:^|[.!?…]["'”’)]?\s|\n\s*)$/.test(text.slice(0, idx));
+    if (sentenceStart && parts.length === 1) continue;
     unknown.add(tok);
   }
   return [...unknown];

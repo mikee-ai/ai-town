@@ -26,6 +26,7 @@ import {
   type RealWorldManifest,
 } from './stage3d/realworld';
 import { loadFaceDnaManifest, subscribeFaceDna } from './stage3d/faceDna';
+import { buildBubbleFrame, type BubbleLine } from './stage3d/chatter';
 import GeoRadarMiniMap from './GeoRadarMiniMap';
 
 const GOOGLE_MAPS_EMBED_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
@@ -41,6 +42,7 @@ type Props = {
   latestChat: ChatTranscript | null;
   nextStop?: DayStop;
   onSelectChannel: (ch: number) => void;
+  onLiveLine?: (line: BubbleLine | null) => void;
 };
 
 type SceneNeighbor = {
@@ -164,12 +166,107 @@ function drawRoundedRect(ctx: CanvasRenderingContext2D, x: number, y: number, w:
   ctx.roundRect(x, y, w, h, r);
 }
 
+const BUBBLE_WRAP_CACHE = new Map<string, string[]>();
+
+/** Two lines maximum, measured once per (font,width,text) instead of per frame. */
+function wrapBubbleLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string[] {
+  const key = `${maxWidth}|${text}`;
+  const cached = BUBBLE_WRAP_CACHE.get(key);
+  if (cached) return cached;
+
+  const words = text.split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let current = '';
+  let used = 0;
+  for (let i = 0; i < words.length; i++) {
+    const candidate = current ? `${current} ${words[i]}` : words[i];
+    if (ctx.measureText(candidate).width <= maxWidth || !current) {
+      current = candidate;
+      used = i + 1;
+    } else {
+      break;
+    }
+  }
+  if (current) lines.push(current);
+
+  const rest = words.slice(used);
+  if (rest.length) {
+    let second = '';
+    let usedSecond = 0;
+    for (let i = 0; i < rest.length; i++) {
+      const candidate = second ? `${second} ${rest[i]}` : rest[i];
+      if (ctx.measureText(candidate).width <= maxWidth || !second) {
+        second = candidate;
+        usedSecond = i + 1;
+      } else {
+        break;
+      }
+    }
+    if (second) lines.push(rest.length > usedSecond ? `${second.replace(/[.,;:!?]$/, '')}…` : second);
+  }
+
+  if (!lines.length) lines.push(text.slice(0, 24));
+  if (BUBBLE_WRAP_CACHE.size > 300) BUBBLE_WRAP_CACHE.clear();
+  BUBBLE_WRAP_CACHE.set(key, lines);
+  return lines;
+}
+
+/** A readable two-line conversation bubble anchored above the speaker's head. */
+function drawSpeechBubble(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  bubble: BubbleLine,
+  W: number,
+) {
+  const maxTextW = W < 420 ? 126 : 164;
+  ctx.save();
+  ctx.font = '500 11px system-ui, -apple-system, sans-serif';
+  const lines = wrapBubbleLines(ctx, bubble.text, maxTextW);
+  const bodyW = Math.max(...lines.map((line) => ctx.measureText(line).width));
+
+  ctx.font = '700 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+  const label = bubble.speaker.split(' ')[0].toUpperCase();
+  const width = Math.ceil(Math.max(bodyW, ctx.measureText(label).width) + 16);
+  const height = 27 + lines.length * 13;
+  const bx = Math.max(4, Math.min(W - width - 4, x - width / 2));
+  const by = Math.max(4, y - 30 - height);
+  const alpha = 0.15 + 0.85 * Math.min(1, Math.max(0, bubble.sinceMs) / 200);
+
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = 'rgba(10, 13, 17, 0.93)';
+  ctx.strokeStyle = bubble.isMain ? 'rgba(216,255,62,0.55)' : 'rgba(255,255,255,0.22)';
+  ctx.lineWidth = 1;
+  drawRoundedRect(ctx, bx, by, width, height, 10);
+  ctx.fill();
+  ctx.stroke();
+
+  const tailX = Math.max(bx + 10, Math.min(bx + width - 10, x));
+  ctx.beginPath();
+  ctx.moveTo(tailX - 5, by + height - 1);
+  ctx.lineTo(tailX, by + height + 7);
+  ctx.lineTo(tailX + 5, by + height - 1);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.font = '700 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+  ctx.fillStyle = bubble.isMain ? '#d8ff3e' : '#aeb8c4';
+  ctx.fillText(label, bx + 8, by + 7);
+  ctx.font = '500 11px system-ui, -apple-system, sans-serif';
+  ctx.fillStyle = '#f3f5f8';
+  for (let i = 0; i < lines.length; i++) ctx.fillText(lines[i], bx + 8, by + 20 + i * 13);
+  ctx.restore();
+}
+
 function drawProjectedHud(
   ctx: CanvasRenderingContext2D,
   W: number,
   H: number,
   items: ProjectedOverlayItem[],
   t: number,
+  bubbles: Map<number, BubbleLine> = new Map(),
 ) {
   ctx.clearRect(0, 0, W, H);
   for (let i = 0; i < items.length; i++) {
@@ -189,8 +286,12 @@ function drawProjectedHud(
       continue;
     }
 
-    // Animated speech bubble when chatting
-    if (it.showBubble && W >= 340) {
+    // Live conversation line over the speaker, or the old typing dots while
+    // the pair has nothing to say yet.
+    const bubble = bubbles.get(it.channelNumber);
+    if (bubble && W >= 300) {
+      drawSpeechBubble(ctx, it.x, it.y, bubble, W);
+    } else if (it.showBubble && W >= 340) {
       ctx.save();
       ctx.translate(it.x + 20, it.y - 34);
       ctx.fillStyle = 'rgba(244, 247, 250, 0.94)';
@@ -214,7 +315,7 @@ function drawProjectedHud(
     }
 
     // Neighbor floating nameplate pill (anchored cleanly to 3D head coordinate for real clickable neighbor channels)
-    if (!it.isMain && it.channelNumber > 0) {
+    if (!it.isMain && it.channelNumber > 0 && !bubble) {
       ctx.save();
       ctx.font = '600 11px system-ui, -apple-system, sans-serif';
       const lbl = it.name.split(' ')[0];
@@ -250,11 +351,17 @@ export default function SimsStage({
   latestChat,
   nextStop,
   onSelectChannel,
+  onLiveLine,
 }: Props) {
   const glCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const hudCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const rendererRef = useRef<Stage3DRenderer | StageNextRenderer | null>(null);
   const stageRef = rendererRef;
+  const chatAnchorRef = useRef<{ key: string; at: number } | null>(null);
+  const lastOverlaysRef = useRef<ProjectedOverlayItem[]>([]);
+  const liveVoiceSigRef = useRef('');
+  const onLineRef = useRef(onLiveLine);
+  onLineRef.current = onLiveLine;
 
   const initialRoamUrl = useMemo(() => parseInitialRoamParams(), []);
   const roamActiveRef = useRef<boolean>(initialRoamUrl.roam);
@@ -477,16 +584,52 @@ export default function SimsStage({
     };
   }, [hub.slug, initialRoamUrl.roam, markCameraMoved]);
 
+  const placeNow =
+    status.state === 'at'
+      ? status.placeName
+      : status.state === 'walking'
+        ? status.toName
+        : resident.homeName.split('·')[0]?.trim() ?? '';
+
+  // Only the newest transcript at the place they are standing in now is live.
+  const liveChat = useMemo(() => {
+    if (!latestChat || !latestChat.transcript?.length) return null;
+    if (latestChat.placeName.trim().toLowerCase() !== placeNow.trim().toLowerCase()) return null;
+    if (latestChat.createdAt && Date.now() - latestChat.createdAt > 5 * 60_000) return null;
+    return latestChat;
+  }, [latestChat, placeNow]);
+
+  const chatPartner = useMemo(() => {
+    if (!liveChat) return null;
+    return liveChat.names.find((name) => name !== resident.name) ?? null;
+  }, [liveChat, resident.name]);
+
+  useEffect(() => {
+    if (!liveChat) {
+      chatAnchorRef.current = null;
+      return;
+    }
+    const key = liveChat._id ?? `${liveChat.createdAt ?? 'na'}:${liveChat.names.join('|')}`;
+    if (chatAnchorRef.current?.key !== key) chatAnchorRef.current = { key, at: Date.now() };
+  }, [liveChat]);
+
   // Find actual neighbors sharing the same venue or neighborhood right now,
-  // plus deterministic daytime foot traffic at outdoor/public venues.
+  // plus deterministic daytime foot traffic at outdoor/public venues. A live
+  // chat partner is pulled to the front so the conversation has two faces.
   const sceneNeighbors = useMemo(() => {
     const out: SceneNeighbor[] = [];
     const seen = new Set<number>();
     const daylight = envSnap.daylight;
+    const ordered = chatPartner
+      ? [...neighbors].sort((a, b) =>
+          a.name === chatPartner ? -1 : b.name === chatPartner ? 1 : 0,
+        )
+      : neighbors;
 
-    for (const n of neighbors) {
+    for (const n of ordered) {
       if (n.idx === resident.idx) continue;
       const ns = statusAt(n as never, nowMin, day);
+      const isChatPartner = Boolean(chatPartner && n.name === chatPartner);
 
       let match = false;
       if (status.state === 'at' && ns.state === 'at' && ns.placeName === status.placeName) match = true;
@@ -496,7 +639,7 @@ export default function SimsStage({
         const theirHood = n.homeName.split('·')[1]?.trim();
         if (myHood && myHood === theirHood && n.idx % 7 === resident.idx % 7 && out.length < 2) match = true;
       }
-      if (match) {
+      if (match || isChatPartner) {
         seen.add(n.idx);
         out.push({
           idx: n.idx,
@@ -504,8 +647,12 @@ export default function SimsStage({
           name: n.name,
           color: n.color,
           role: n.role,
-          stopActivity: ns.state === 'at' || ns.state === 'home' ? ns.activity : undefined,
-          pose: ns.state === 'walking' ? 'walk' : 'idle',
+          stopActivity: isChatPartner
+            ? 'chatting'
+            : ns.state === 'at' || ns.state === 'home'
+              ? ns.activity
+              : undefined,
+          pose: isChatPartner ? 'chat' : ns.state === 'walking' ? 'walk' : 'idle',
           incidental: false,
         });
       }
@@ -537,7 +684,7 @@ export default function SimsStage({
     }
 
     return out;
-  }, [neighbors, resident.idx, resident.homeName, status, nowMin, day, envSnap.daylight]);
+  }, [neighbors, resident.idx, resident.homeName, status, nowMin, day, envSnap.daylight, chatPartner]);
 
   const activePlaceId = status.state === 'at' ? status.placeId : undefined;
   const walkingDestPlace =
@@ -574,6 +721,7 @@ export default function SimsStage({
     daylight: envSnap.daylight,
     pose,
     sceneNeighbors,
+    liveChat,
     realLoc,
     hoveredCh: hoveredNpc?.ch ?? null,
   });
@@ -587,6 +735,7 @@ export default function SimsStage({
     daylight: envSnap.daylight,
     pose,
     sceneNeighbors,
+    liveChat,
     realLoc,
     hoveredCh: hoveredNpc?.ch ?? null,
   };
@@ -708,6 +857,7 @@ export default function SimsStage({
           daylight,
           pose: curPose,
           sceneNeighbors: npcs,
+          liveChat: chatNow,
           realLoc: rLoc,
           hoveredCh,
         } = stateRef.current;
@@ -756,6 +906,38 @@ export default function SimsStage({
         const placeTitle =
           st.state === 'home' ? res.homeName.split('·')[0].trim() : st.state === 'at' ? st.placeName : hb.name;
 
+        // Plan the conversation from the previous frame's projected heads, then
+        // let the renderer animate exactly the people who are talking. The HUD
+        // below re-plans against the fresh head positions.
+        const bubbleNowMs = Date.now();
+        const scene = {
+          kind,
+          minuteOfDay: ((minD % 1440) + 1440) % 1440,
+          tempF: wx?.tempF,
+          isRaining,
+        };
+        const chatKey = chatNow
+          ? (chatNow._id ?? `${chatNow.createdAt ?? 'na'}:${chatNow.names.join('|')}`)
+          : '';
+        const anchor = chatAnchorRef.current;
+        const chatStartedAtMs = chatNow && anchor?.key === chatKey ? anchor.at : null;
+        const preFrame = buildBubbleFrame({
+          actors: lastOverlaysRef.current.map((o) => ({
+            channelNumber: o.channelNumber,
+            name: o.name,
+            x: o.x,
+            y: o.y,
+            isMain: o.isMain,
+            showBubble: o.showBubble,
+            sleeping: o.sleeping,
+          })),
+          chat: chatNow,
+          chatStartedAtMs,
+          nowMs: bubbleNowMs,
+          scene,
+        });
+        const talking = preFrame.talking;
+
         const chars: StageCharacterInput[] = [];
         for (let i = 0; i < npcs.length; i++) {
           const npc = npcs[i];
@@ -769,7 +951,10 @@ export default function SimsStage({
             pose: npc.pose,
             isMain: false,
             incidental: npc.incidental,
-            showBubble: npc.pose === 'chat' || (isOutdoor && Math.sin(t * 0.4 + npc.idx) > 0.88),
+            showBubble:
+              talking.has(npc.channelNumber) ||
+              npc.pose === 'chat' ||
+              (isOutdoor && Math.sin(t * 0.4 + npc.idx) > 0.88),
           });
         }
         const showPlumbob =
@@ -783,6 +968,7 @@ export default function SimsStage({
           color: res.color,
           pose: curPose,
           isMain: true,
+          showBubble: talking.has(res.channelNumber),
           incidental: false,
           plumbob: showPlumbob ? plumbobColor(vit) : undefined,
           role: res.role,
@@ -827,11 +1013,37 @@ export default function SimsStage({
           realLoc: rLoc,
         });
 
+        const bubbleFrame = buildBubbleFrame({
+          actors: overlays.map((o) => ({
+            channelNumber: o.channelNumber,
+            name: o.name,
+            x: o.x,
+            y: o.y,
+            isMain: o.isMain,
+            showBubble: o.showBubble,
+            sleeping: o.sleeping,
+          })),
+          chat: chatNow,
+          chatStartedAtMs,
+          nowMs: bubbleNowMs,
+          scene,
+        });
+        lastOverlaysRef.current = overlays;
+
         if (hudCtx) {
           hudCtx.save();
           hudCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          drawProjectedHud(hudCtx, cssW, cssH, overlays, t);
+          drawProjectedHud(hudCtx, cssW, cssH, overlays, t, bubbleFrame.bubbles);
           hudCtx.restore();
+        }
+        if (bubbleFrame.voiceLine) {
+          if (bubbleFrame.voiceLine.signature !== liveVoiceSigRef.current) {
+            liveVoiceSigRef.current = bubbleFrame.voiceLine.signature;
+            onLineRef.current?.(bubbleFrame.voiceLine);
+          }
+        } else if (liveVoiceSigRef.current) {
+          liveVoiceSigRef.current = '';
+          onLineRef.current?.(null);
         }
       }
 

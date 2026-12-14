@@ -18,6 +18,7 @@ const gzipAsync = promisify(gzip);
 const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg']);
 const META_TTL_MS = 60_000;
 const MAX_ADMIN_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
+const MAX_VOICE_BODY_BYTES = 4 * 1024; // one short spoken line
 const DEFAULT_CANONICAL_ORIGIN = 'https://aitown.tv';
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -357,6 +358,125 @@ export function createAitownServer(options = {}) {
     await sendPayload(req, res, body, ext, cacheControl, status);
   }
 
+  function voiceCors(req) {
+    const origin = String(req.headers.origin ?? '');
+    const allowed =
+      !origin ||
+      origin === canonicalOrigin ||
+      /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+    return {
+      allowed,
+      headers: {
+        ...(origin && allowed ? { 'Access-Control-Allow-Origin': origin } : {}),
+        'Access-Control-Allow-Methods': 'POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type',
+        'Access-Control-Max-Age': '86400',
+        Vary: 'Origin',
+      },
+    };
+  }
+
+  async function proxyVoiceTts(req, res) {
+    const cors = voiceCors(req);
+    if (!cors.allowed) {
+      const msg = Buffer.from(JSON.stringify({ error: 'origin_not_allowed' }));
+      res.writeHead(403, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        ...SECURITY_HEADERS,
+        ...cors.headers,
+        'Content-Length': msg.length,
+      });
+      res.end(msg);
+      return;
+    }
+
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Cache-Control': 'no-store',
+        ...SECURITY_HEADERS,
+        ...cors.headers,
+      });
+      res.end();
+      return;
+    }
+    if (req.method !== 'POST') {
+      const msg = Buffer.from(JSON.stringify({ error: 'method_not_allowed' }));
+      res.writeHead(405, {
+        'Content-Type': 'application/json; charset=utf-8',
+        Allow: 'POST, OPTIONS',
+        'Cache-Control': 'no-store',
+        ...SECURITY_HEADERS,
+        ...cors.headers,
+        'Content-Length': msg.length,
+      });
+      res.end(msg);
+      return;
+    }
+
+    let bodyBuf;
+    try {
+      bodyBuf = await readBoundedBody(req, MAX_VOICE_BODY_BYTES);
+    } catch (err) {
+      const tooLarge = err instanceof PayloadTooLargeError;
+      const msg = Buffer.from(
+        JSON.stringify({ error: tooLarge ? 'payload_too_large' : 'invalid_body' }),
+      );
+      res.writeHead(tooLarge ? 413 : 400, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        ...SECURITY_HEADERS,
+        ...cors.headers,
+        'Content-Length': msg.length,
+      });
+      res.end(msg);
+      return;
+    }
+
+    const clientIp =
+      String(req.headers['cf-connecting-ip'] ?? '').trim() ||
+      String(req.headers['x-forwarded-for'] ?? '').split(',')[0].trim() ||
+      req.socket.remoteAddress ||
+      'local';
+    const forwardHeaders = {
+      'Content-Type': String(req.headers['content-type'] ?? 'application/json'),
+      Accept: 'audio/mpeg',
+      'x-forwarded-for': clientIp,
+      'x-real-ip': clientIp,
+    };
+    if (req.headers.origin) forwardHeaders.Origin = String(req.headers.origin);
+
+    try {
+      const upstreamRes = await fetch(`${convexHttpUrl}/voice/tts`, {
+        method: 'POST',
+        headers: forwardHeaders,
+        body: bodyBuf,
+        signal: AbortSignal.timeout(20_000),
+      });
+      const outBuf = Buffer.from(await upstreamRes.arrayBuffer());
+      const contentType = upstreamRes.headers.get('content-type') ?? 'application/json';
+      res.writeHead(upstreamRes.status, {
+        'Content-Type': contentType,
+        'Cache-Control':
+          upstreamRes.status === 200 ? 'public, max-age=3600' : 'no-store',
+        ...SECURITY_HEADERS,
+        ...cors.headers,
+        'Content-Length': outBuf.length,
+      });
+      res.end(outBuf);
+    } catch {
+      const msg = Buffer.from(JSON.stringify({ error: 'voice_backend_unavailable' }));
+      res.writeHead(502, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        ...SECURITY_HEADERS,
+        ...cors.headers,
+        'Content-Length': msg.length,
+      });
+      res.end(msg);
+    }
+  }
+
   async function proxyAdminApi(req, res, url) {
     if (req.method === 'OPTIONS') {
       res.writeHead(204, {
@@ -458,6 +578,11 @@ export function createAitownServer(options = {}) {
 
       if (url.pathname === '/admin-api' || url.pathname.startsWith('/admin-api/')) {
         await proxyAdminApi(req, res, url);
+        return;
+      }
+
+      if (url.pathname === '/voice/tts') {
+        await proxyVoiceTts(req, res);
         return;
       }
 

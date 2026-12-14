@@ -15,8 +15,9 @@ or a duplicated block that makes a resident look looped.
 
 Live proof that the invariant currently holds for Asheville day 36:
 
-- `planAudit` — `adjacentHomeBlocks: 6`, `adjacentHomeGaps: 0`,
-  `adjacentHomeOverlaps: 0`, `homeGapPairs: 0`, `selfWalks: 0`.
+- `planAudit` — `adjacentHomeBlocks: 8` after DL-R06 Stage 1 (`6` when this guard
+  landed), `adjacentHomeGaps: 0`, `adjacentHomeOverlaps: 0`, `homeGapPairs: 0`,
+  `selfWalks: 0`.
 - The existing test `no resident is ever shown walking from a place to itself`
   in `convex/geo/living.test.ts` sweeps `idx 0..107 × day 0..6`.
 
@@ -72,7 +73,9 @@ Required:
 - Jest: both suites pass, including the two named tests (the existing self-walk test
   and the new duplicate-row test).
 - Audit: `adjacentHomeGaps: 0`, `adjacentHomeOverlaps: 0`, `homeGapPairs: 0`,
-  `selfWalks: 0`, `unexplainedHomePairs: 0`, `adjacentHomeBlocks: 6`.
+  `selfWalks: 0`, `unexplainedHomePairs: 0`. `adjacentHomeBlocks` was `6` when this
+  guard landed; DL-R06 Stage 1 raises it to `8` (three pairs for idx 6). The zero
+  counters are the invariant.
 - `tsc -p convex/tsconfig.json --noEmit` exits 0.
 
 ## Do not

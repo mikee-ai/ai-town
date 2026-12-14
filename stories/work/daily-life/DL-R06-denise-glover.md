@@ -1,6 +1,6 @@
 # DL-R06 — Denise Glover (`last_of_it`), two jobs and a ledger
 
-**Status:** open · **Blocked by:** DL-S1, DL-S4
+**Status:** DONE 2026-12-11 (Stage 0 + Stage 1) · **Blocked by:** —
 **Order:** 4 (first resident brief)
 **Owns:** `convex/geo/dayPlan.ts` — `NIGHT_DUTIES[6]` and the `last_of_it` key of
 `SLEEP_AFTER_DUTY`; `convex/geo/seed.ts` (`roleFor` role/kind pools);
@@ -18,7 +18,8 @@
 - Asheville idx **6**, channel **7**.
 - Shape **`last_of_it`** — "the last of the thing." Want: someone to take it over.
   Can't say: nobody is going to, and she has started pricing it.
-- Role: **`produce manager at Lola Salon & Gallery`** — a produce manager at a salon.
+- Role: **`shopkeeper at Lola Salon & Gallery`** (Stage 0 result; the old
+  `produce manager` row was the role/kind table bug).
   Home: **238 Phifer Street · Wind Oaks Town Homes**.
 - Big Five: openness 44, conscientiousness **94**, extraversion 42, agreeableness 67,
   neuroticism 52. Derived: punctuality **0.88**, `planChangesPerDay` 2,
@@ -27,26 +28,29 @@
 ## Her canon day, as pushed (Asheville, day 36)
 
 Night duty: **slot 6**, cause **`two jobs - the gap between them is not sleep`**.
-Window: 00:00–05:40, home, `awake in the chair, boots still on, next shift in three
-hours`.
+Windows: 00:00–01:50 chair, 01:50–02:50 boots/lunch, 02:50–05:40 ledger, all home.
 
-Persisted raw plan (`persistedStops: 6`):
+Persisted raw plan after Stage 0 + Stage 1 (`persistedStops: 6`):
 
 ```
-00:00-05:40  home  238 Phifer St      awake in the chair, boots still on, next shift in three hours
-05:40-10:31  home  238 Phifer St      asleep again, badly
+00:00-01:50  home  238 Phifer St      awake in the chair, boots still on, the house dark except the kitchen
+01:50-02:50  home  238 Phifer St      boots by the door, lunch packed, the second job starts at six
+02:50-05:40  home  238 Phifer St      awake in the chair, the ledger open to the column that does not add up
+05:40-10:31  home  238 Phifer St      asleep with her boots off, the ledger on the floor
 10:31-11:05  cafe  High Five          at the window with a cup going cold
 11:07-12:01  shop  Lola Salon & Gallery  at the counter, hands busy
 12:01-12:52  restaurant Bomba         standing behind the counter, eating quickly
 12:52-24:00  workplace Lola Salon & Gallery  on the ledger at the counter, door propped open
 ```
 
-Viewer day (`dayShift(6, 36) = +2`), from `residentDay`:
+Viewer day (`dayShift(6, 36) = +2`, Monday offset +4), from `residentDay`:
 
 ```
 00:00-00:02  work  Lola Salon & Gallery  on the ledger at the counter, door propped open
-00:02-05:46  home  238 Phifer St         awake in the chair, boots still on...
-05:46-10:37  home  238 Phifer St         asleep again, badly
+00:02-01:56  home  238 Phifer St         awake in the chair, boots still on...
+01:56-02:56  home  238 Phifer St         boots by the door, lunch packed...
+02:56-05:46  home  238 Phifer St         awake in the chair, the ledger open...
+05:46-10:37  home  238 Phifer St         asleep with her boots off, the ledger on the floor
 10:37-10:40  walk  High Five
 10:40-11:14  cafe  High Five             at the window with a cup going cold
 11:14-11:17  walk  Lola Salon & Gallery
@@ -57,7 +61,8 @@ Viewer day (`dayShift(6, 36) = +2`), from `residentDay`:
 13:08-24:00  work  Lola Salon & Gallery  on the ledger at the counter...
 ```
 
-Audit pair: **00:00 → 05:40**, `awake→asleep`, contiguous, justified by slot 6.
+Audit pairs: **00:00 → 01:50**, **01:50 → 02:50**, **02:50 → 05:40**, each
+contiguous and justified by slot 6; the last one ends in the `last_of_it` sleep.
 
 ## Why it reads scripted
 
@@ -77,6 +82,10 @@ Audit pair: **00:00 → 05:40**, `awake→asleep`, contiguous, justified by slot
    shift ending, not a full shift in two minutes.
 5. **The sleep is generic** and says nothing about the boots, the ledger, or the
    second job.
+
+Stage 0 fixed item 1. Stage 1 fixed items 3-5 and kept item 4's real shift tail. Item 2
+stays off-page by design: the row names the second job's six o'clock beat but never
+invents a venue for it.
 
 ## The change
 
@@ -127,14 +136,22 @@ const role = pick(ROLES_BY_KIND[kind] ?? pool.roles, i * 6.1 + 5);
 ### Stage 1 — night windows (after DL-S1/DL-S4)
 
 - Replace the single home window with three contiguous home windows:
-  - `{ from: 0, to: 110, activity: 'awake in the chair, boots still on, next shift in three hours' }`
+  - `{ from: 0, to: 110, activity: 'awake in the chair, boots still on, the house dark except the kitchen' }`
   - `{ from: 110, to: 170, activity: 'boots by the door, lunch packed, the second job starts at six' }`
   - `{ from: 170, to: 340, activity: 'awake in the chair, the ledger open to the column that does not add up' }`
   All at home; `planAudit` should report three pairs for idx 6, ending in sleep.
+- Engine note (implementation, 2026-12-11): `dayScheduleFor`'s first-home branch floors
+  a midnight home stop at 03:00. That floor must not apply when the first raw stop is an
+  awake beat (the chair at 00:00), or the 110-minute window becomes 180 and every later
+  beat moves 70 minutes late. The guard is in `convex/geo/geometry.ts`; it only changes
+  idx 6 (and the same slot in other hubs).
 - Add `SLEEP_AFTER_DUTY.last_of_it = 'asleep with her boots off, the ledger on the floor'`.
 - Keep the second job's venue out of the row. The line says "the second job"; that is
   true whether the re-seed gives her the co-op or the salon as her primary venue, and
   it avoids inventing a venue she does not have.
+- The six o'clock line is the plan, not the outcome: the sleep block begins at 05:46
+  and swallows it. That collapse is the point of `two jobs - the gap between them is
+  not sleep`. Do not add a second workplace block to rescue it.
 
 **Tiny LLM (model owns):**
 
@@ -180,15 +197,14 @@ node_modules/.bin/convex run geo/verify:residentDay '{"hubSlug":"asheville","idx
 node_modules/.bin/tsc -p convex/tsconfig.json --noEmit
 ```
 
-Verified 2026-12-09 on the current code, without the `roleFor` edit: two real
-re-seeds returned `108`. The raw `residentDay` diff for idx 2, 3 and 4 is **not**
-empty; it shows one changed line per resident, the `agentId`. The
-`jq 'del(.agentId)'` step is required, not cosmetic; after it, the diff is empty for
-all three. `planAudit` reports all five counts at `0`: `weekdayMismatch`,
-`weekendMismatch`, `unexplainedHomePairs`, `adjacentHomeGaps`,
-`adjacentHomeOverlaps`. The re-seeds changed the live resident row IDs. This run did
-not include the `roleFor` edit, so it proves the re-seed noise floor only; run the
-gate again with the edit in place.
+Verified 2026-12-11 with the `roleFor` edit in place: the re-seed returned `108`. The
+raw `residentDay` diff for idx 2, 3 and 4 is **not** empty; it shows one changed line
+per resident, the `agentId`. The `jq 'del(.agentId)'` step is required, not cosmetic;
+after it, the diff is empty for all three. `planAudit` reports all five counts at `0`:
+`weekdayMismatch`, `weekendMismatch`, `unexplainedHomePairs`, `adjacentHomeGaps`,
+`adjacentHomeOverlaps`. idx 6 is `shopkeeper at Lola Salon & Gallery`, so the role and
+the place kind agree. `tsc` exits `0`. The re-seed changed the live resident row IDs;
+that is row identity, not a schedule field.
 
 Required (Stage 0):
 
@@ -213,7 +229,7 @@ Required (Stage 0):
 ```bash
 node_modules/.bin/convex run geo/verify:planAudit '{"hubSlug":"asheville","atMinute":51900}'
 node_modules/.bin/convex run geo/verify:residentDay '{"hubSlug":"asheville","idx":6,"atMinute":51900}'
-node_modules/.bin/convex run geo/verify:nightRoster '{"hubSlug":"asheville","atMinute":51900,"minute":180}'
+node_modules/.bin/convex run geo/verify:nightRoster '{"hubSlug":"asheville","atMinute":51900,"minute":240}'
 
 TMPDIR=/tmp NODE_OPTIONS=--experimental-vm-modules node_modules/.bin/jest \
   convex/geo/living.test.ts src/geo/__tests__/characterStoriesAndDayLife.test.ts \
@@ -228,8 +244,10 @@ Required (Stage 1):
 - `residentDay` idx 6:
   - no role/venue contradiction: if the role contains `produce manager`, the work
     place is `French Broad Food Co-op`; otherwise the role names the salon;
-  - 00:00–05:40 contains at least four distinct activities (chair, boots/lunch,
-    ledger, sleep);
+  - 00:00–00:02 viewer is the previous shift tail; 00:02–05:46 viewer (raw
+    00:00–05:40) carries the chair, boots/lunch, and ledger; sleep starts at 05:46
+    with the `last_of_it` line. The +2 day shift and the +4 Monday offset explain the
+    six-minute difference from the raw boundary;
   - the 00:00–00:02 tail still exists, has the same activity as 23:59, and is not
     duplicated into a longer fake shift.
 - `nightRoster` at minute 240: idx 6 is home with one of the chair/boots/ledger

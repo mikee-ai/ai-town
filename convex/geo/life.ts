@@ -304,7 +304,7 @@ export const pulseContext = internalQuery({
     const d = dayOf(simMin);
     const timeLabel = `${formatTownTime(m)} (${townDate(d).label})`;
 
-    const feedsRaw = await (ctx.db as any)
+    const feedsRaw = await ctx.db
       .query('localFeedItems')
       .withIndex('publishedAt')
       .order('desc')
@@ -536,9 +536,30 @@ type PulseContextData = {
   }[];
 };
 
+function cleanPulseThought(raw: string | undefined): string {
+  if (!raw) return '';
+  const after = raw.includes('>') ? raw.slice(raw.lastIndexOf('>') + 1) : raw;
+  return after.replace(/^[\s,.;:]+/, '').replace(/\s+/g, ' ').trim().slice(0, 240);
+}
+
+function cleanPulseActivity(
+  raw: string | undefined,
+  fallback: string | undefined,
+  placeName: string,
+): string {
+  if (!raw) return fallback ?? `around ${placeName}`;
+  const after = raw.includes('>') ? raw.slice(raw.lastIndexOf('>') + 1) : raw;
+  const text = after.replace(/^[\s,.;:]+/, '').replace(/\s+/g, ' ').trim();
+  if (!text || /[<>]/.test(text) || text.split(' ').length > 14) {
+    return fallback ?? `around ${placeName}`;
+  }
+  return text.replace(/[,.;:]+$/, '').slice(0, 120);
+}
+
 /**
  * Generate rich live thoughts, current actions, and optional SMS/posts/diary for
- * a batch of residents in a single fast-tier LLM call.
+ * a batch of residents in one fast-tier LLM call, with one low-temperature retry
+ * if the first reply is not a JSON array.
  */
 export const pulseResidents = internalAction({
   args: {
@@ -562,7 +583,7 @@ export const pulseResidents = internalAction({
     if (!args.targets.length) {
       return args.collect ? { ok: true, count: 0, ticks: [], tally: {} } : { ok: true, count: 0 };
     }
-    const data: PulseContextData = await (ctx.runQuery as any)(internal.geo.life.pulseContext, {
+    const data: PulseContextData = await ctx.runQuery(internal.geo.life.pulseContext, {
       targets: args.targets,
       atMinute: args.atMinute,
       dryRun: args.dryRun,
@@ -607,7 +628,7 @@ export const pulseResidents = internalAction({
     ].join('\n');
 
     try {
-      const { text, model } = await chat(
+      let { text, model } = await chat(
         [
           { role: 'system', content: system },
           { role: 'user', content: promptRows.join('\n') },
@@ -623,7 +644,7 @@ export const pulseResidents = internalAction({
           operation: 'life_pulse',
         },
       );
-      const parsed = parseJsonBlock<
+      let parsed = parseJsonBlock<
         {
           id: string;
           thought?: string;
@@ -633,6 +654,41 @@ export const pulseResidents = internalAction({
           feedText?: string;
         }[]
       >(text);
+      let attempts = 1;
+      if (!Array.isArray(parsed)) {
+        attempts = 2;
+        const retry = await chat(
+          [
+            {
+              role: 'system',
+              content: `${system}\nThe previous reply was not valid JSON. Return only the JSON array. No prose, no code fences.`,
+            },
+            { role: 'user', content: promptRows.join('\n') },
+          ],
+          Math.min(280, Math.max(180, 125 * data.items.length)),
+          0.2,
+          'fast',
+          'batch',
+          {
+            ctx,
+            channelNumber:
+              data.items.length === 1 ? data.items[0].channelNumber : undefined,
+            operation: 'life_pulse',
+          },
+        );
+        text = retry.text;
+        model = retry.model;
+        parsed = parseJsonBlock<
+          {
+            id: string;
+            thought?: string;
+            activity?: string;
+            mood?: string;
+            feedKind?: string;
+            feedText?: string;
+          }[]
+        >(text);
+      }
       if (!Array.isArray(parsed)) {
         return args.collect
           ? {
@@ -640,14 +696,14 @@ export const pulseResidents = internalAction({
               reason: 'unparseable JSON',
               ticks: [],
               tally: {
-                chooseCalls: 1,
+                chooseCalls: attempts,
                 parseMisses: data.items.length,
                 driftOverrides: 0,
                 voiceCalls: 0,
                 voiceOk: 0,
                 voiceBlocked: 0,
                 reasons: { unparseable_json: 1 },
-                models: model ? { [model]: 1 } : {},
+                models: model ? { [model]: attempts } : {},
               },
             }
           : { ok: false, reason: 'unparseable JSON' };
@@ -662,6 +718,8 @@ export const pulseResidents = internalAction({
           parsed.find((p) => p.id?.endsWith(`:${item.idx}`)) ??
           (parsed.length === data.items.length ? parsed[i] : undefined);
         if (!hit || !hit.thought) continue;
+        const thought = cleanPulseThought(hit.thought);
+        if (!thought) continue;
         updates.push({
           hubSlug: item.hubSlug,
           hubName: item.hubName,
@@ -670,8 +728,8 @@ export const pulseResidents = internalAction({
           name: item.name,
           placeName: item.placeName,
           state: item.state,
-          thought: hit.thought,
-          activity: hit.activity ?? `around ${item.placeName}`,
+          thought,
+          activity: cleanPulseActivity(hit.activity, item.stopActivity, item.placeName),
           mood: hit.mood ?? 'Content',
           feedKind: hit.feedKind ?? 'none',
           feedText: hit.feedText ?? '',
@@ -691,14 +749,14 @@ export const pulseResidents = internalAction({
           count: updates.length,
           ticks: updates.map((u) => ({ ...u, simMin: data.simMin })),
           tally: {
-            chooseCalls: 1,
+            chooseCalls: attempts,
             parseMisses: Math.max(0, data.items.length - updates.length),
             driftOverrides: 0,
             voiceCalls: 0,
             voiceOk: 0,
             voiceBlocked: 0,
             reasons: {},
-            models: model ? { [model]: 1 } : {},
+            models: model ? { [model]: attempts } : {},
           },
         };
       }

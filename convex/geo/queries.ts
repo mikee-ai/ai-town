@@ -46,6 +46,9 @@ export function sanitizePublicResident(resident: any, hubOrder: number) {
     currentGoal: resident.currentGoal,
     favoritePlaceId: resident.favoritePlaceId,
     favoritePlaceName: resident.favoritePlaceName,
+    // The consequence engine: a due beat parks this resident at its venue, and
+    // every view asks `statusAt` with this projection.
+    currentIntent: resident.currentIntent,
     householdNote: resident.householdNote,
     website: resident.website,
     socials: resident.socials,
@@ -107,6 +110,7 @@ export const channelsChunk = query({
       archetype: r.archetype,
       showTitle: r.showTitle,
       favoritePlaceName: r.favoritePlaceName,
+      currentIntent: r.currentIntent,
       day: r.day,
       weekendDay: r.weekendDay,
     }));
@@ -419,6 +423,7 @@ export const multiCam = query({
           avatar: resident.avatar,
           showTitle: resident.showTitle,
           currentGoal: resident.currentGoal,
+          currentIntent: resident.currentIntent,
           homeName: resident.homeName,
           day: resident.day,
           weekendDay: resident.weekendDay,

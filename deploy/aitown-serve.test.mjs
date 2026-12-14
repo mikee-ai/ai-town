@@ -289,3 +289,75 @@ test('aitown-serve enforces canonical origin, returns 400 on malformed URI, sets
   assert.doesNotMatch(errBody, /ENOENT/);
   assert.doesNotMatch(errBody, new RegExp(missingDist.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 });
+
+test('aitown-serve proxies /voice/tts to the Convex HTTP action', async (t) => {
+  const distDir = await mkdtemp(join(tmpdir(), 'aitown-voice-dist-'));
+  await writeFile(join(distDir, 'index.html'), '<!doctype html><html><body><div id="root"></div></body></html>');
+
+  const received = [];
+  const mockConvexHttp = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    received.push({
+      method: req.method,
+      url: req.url,
+      body: Buffer.concat(chunks).toString('utf-8'),
+      forwarded: req.headers['x-forwarded-for'] ?? null,
+      origin: req.headers.origin ?? null,
+    });
+    if (req.url === '/voice/tts' && req.method === 'POST') {
+      res.writeHead(200, { 'Content-Type': 'audio/mpeg' });
+      res.end(Buffer.from([0x49, 0x44, 0x33, 0x04]));
+      return;
+    }
+    res.writeHead(404, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'not found' }));
+  });
+
+  const upstreamPort = await listenEphemeral(mockConvexHttp);
+  const appServer = createAitownServer({
+    root: distDir,
+    convexHttpUrl: `http://127.0.0.1:${upstreamPort}`,
+  });
+  const appPort = await listenEphemeral(appServer);
+
+  t.after(async () => {
+    appServer.close();
+    mockConvexHttp.close();
+    await rm(distDir, { recursive: true, force: true });
+  });
+
+  const preflight = await fetch(`http://127.0.0.1:${appPort}/voice/tts`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://aitown.tv' },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://aitown.tv');
+
+  const spoken = await fetch(`http://127.0.0.1:${appPort}/voice/tts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://aitown.tv' },
+    body: JSON.stringify({ text: 'Good evening.', voiceId: 'mikee' }),
+  });
+  assert.equal(spoken.status, 200);
+  assert.match(spoken.headers.get('content-type') ?? '', /audio\/mpeg/);
+  assert.equal(spoken.headers.get('cache-control'), 'public, max-age=3600');
+  assert.deepEqual([...Buffer.from(await spoken.arrayBuffer())], [0x49, 0x44, 0x33, 0x04]);
+  assert.equal(received.at(-1).url, '/voice/tts');
+  assert.match(received.at(-1).body, /Good evening/);
+  assert.ok(received.at(-1).forwarded);
+
+  const blocked = await fetch(`http://127.0.0.1:${appPort}/voice/tts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://evil.test' },
+    body: JSON.stringify({ text: 'Nope.' }),
+  });
+  assert.equal(blocked.status, 403);
+
+  const oversized = await fetch(`http://127.0.0.1:${appPort}/voice/tts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pad: 'x'.repeat(5000) }),
+  });
+  assert.equal(oversized.status, 413);
+});

@@ -8,6 +8,22 @@ import { dayOf, minuteOfDay, simMinute, statusAt, townDate, formatTownTime, TOWN
 const DEFAULT_ANCHOR = { anchorReal: Date.now(), anchorMinute: 7 * 60 + 30, speed: 60, paused: false };
 
 /**
+ * Town clock mode. The town runs on the REAL Eastern wall clock unless an operator has
+ * explicitly anchored it (`mode: 'anchored'`, via `setClock`) or paused it.
+ *
+ * Legacy `sim` docs written before `mode` existed are treated as real time unless they
+ * were paused — a paused doc is an operator's deliberate time-travel and stays anchored.
+ * (An un-paused legacy doc is the 60x fast-forward that made the on-screen clock drift
+ * away from the simulation, which already runs on `easternMinute` everywhere else.)
+ */
+export function isRealtimeDoc(doc: { mode?: string; paused?: boolean } | null | undefined): boolean {
+  if (!doc) return true;
+  if (doc.mode === 'realtime') return true;
+  if (doc.mode === 'anchored') return false;
+  return !doc.paused;
+}
+
+/**
  * Absolute town minute for the real Eastern wall clock (all 15 offices are in NC/SC).
  */
 export function easternMinute(now = Date.now()) {
@@ -144,7 +160,7 @@ export const recountStatsStep = internalMutation({
 
 function clockOf(doc: Doc<'sim'> | null, now = Date.now()) {
   const d = doc ?? { ...DEFAULT_ANCHOR, key: 'main' };
-  const realtime = (d as { mode?: string }).mode === 'realtime';
+  const realtime = isRealtimeDoc(d);
   const min = realtime
     ? easternMinute(now)
     : simMinute(d.anchorReal, d.anchorMinute, d.speed, now);
@@ -159,6 +175,18 @@ function clockOf(doc: Doc<'sim'> | null, now = Date.now()) {
     day: dayOf(min),
     simTime: min * 60_000,
   };
+}
+
+/**
+ * The current absolute town minute for a server function: an anchored or paused
+ * `sim` doc wins over the Eastern wall clock. One owner for the town clock, so a
+ * beat and the screen it plays on cannot disagree about what time it is.
+ */
+export async function currentSimMinute(
+  ctx: { db: { query: (table: 'sim') => any } },
+  now = Date.now(),
+): Promise<number> {
+  return clockOf(await simDoc(ctx), now).minute;
 }
 
 export const useRealTime = mutation({
@@ -216,9 +244,10 @@ export const setClock = mutation({
     const doc = await simDoc(ctx);
     const now = Date.now();
     if (!doc) {
-      const min = args.resetToMinute ?? 7 * 60 + 30;
+      const min = args.resetToMinute ?? easternMinute(now);
       await ctx.db.insert('sim', {
         key: 'main',
+        mode: 'anchored',
         anchorReal: now,
         anchorMinute: min,
         speed: args.speed ?? 60,
@@ -228,6 +257,7 @@ export const setClock = mutation({
     }
     const current = clockOf(doc, now);
     await ctx.db.patch(doc._id, {
+      mode: 'anchored',
       anchorReal: now,
       anchorMinute: args.resetToMinute ?? current.minute,
       speed: args.speed ?? doc.speed,

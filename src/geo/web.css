@@ -1,0 +1,202 @@
+/* AI Town · Carolinas — in-world internet (?mode=web). Self-contained so it
+   cannot disturb geo.css; dark editorial palette with the house lime accent. */
+
+.web-shell {
+  --web-bg: #0f1113;
+  --web-panel: #16191c;
+  --web-line: #262b30;
+  --web-ink: #e9e7e2;
+  --web-mute: #9aa0a6;
+  --web-accent: #d6ff3f;
+  max-width: 820px;
+  margin: 0 auto;
+  padding: 28px 20px 80px;
+  color: var(--web-ink);
+  background: var(--web-bg);
+  min-height: 60vh;
+  font-family: Inter, system-ui, -apple-system, 'Segoe UI', sans-serif;
+  line-height: 1.62;
+}
+
+.web-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  border-bottom: 1px solid var(--web-line);
+  padding-bottom: 14px;
+}
+
+.web-head h1 {
+  margin: 0;
+  font-size: 30px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+}
+
+.web-sim {
+  font-size: 10px;
+  letter-spacing: 0.16em;
+  color: var(--web-bg);
+  background: var(--web-accent);
+  padding: 3px 7px;
+  border-radius: 2px;
+  flex: none;
+}
+
+.web-sub {
+  color: var(--web-mute);
+  font-size: 13.5px;
+  margin: 12px 0 22px;
+}
+
+.web-sub a {
+  color: var(--web-ink);
+  text-decoration: none;
+  border-bottom: 1px solid var(--web-line);
+}
+
+.web-desk {
+  font-size: 11.5px;
+  color: var(--web-mute);
+  background: var(--web-panel);
+  border: 1px solid var(--web-line);
+  border-left: 2px solid var(--web-accent);
+  padding: 8px 11px;
+  border-radius: 2px;
+  margin: 0 0 18px;
+  overflow-wrap: anywhere;
+}
+
+.web-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  gap: 12px;
+}
+
+.web-card {
+  display: block;
+  padding: 16px;
+  background: var(--web-panel);
+  border: 1px solid var(--web-line);
+  border-radius: 3px;
+  color: inherit;
+  text-decoration: none;
+  transition: border-color 120ms ease, transform 120ms ease;
+}
+
+.web-card:hover {
+  border-color: var(--web-accent);
+  transform: translateY(-1px);
+}
+
+.web-card-kind {
+  font-size: 10px;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--web-accent);
+  margin-bottom: 6px;
+}
+
+.web-card-title {
+  font-size: 18px;
+  font-weight: 620;
+  line-height: 1.25;
+}
+
+.web-card-tag {
+  color: var(--web-mute);
+  font-size: 13px;
+  margin: 6px 0 12px;
+}
+
+.web-card-foot {
+  font-size: 11px;
+  color: var(--web-mute);
+}
+
+.web-posts {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.web-post {
+  background: var(--web-panel);
+  border: 1px solid var(--web-line);
+  border-radius: 3px;
+  padding: 4px 18px;
+}
+
+.web-post summary {
+  cursor: pointer;
+  padding: 14px 0;
+  list-style: none;
+}
+
+.web-post summary::-webkit-details-marker {
+  display: none;
+}
+
+.web-post-title {
+  display: block;
+  font-size: 19px;
+  font-weight: 620;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+}
+
+.web-post-meta {
+  display: block;
+  font-size: 11px;
+  color: var(--web-mute);
+  margin-top: 5px;
+}
+
+.web-post p {
+  margin: 0 0 12px;
+  font-size: 15px;
+}
+
+.web-byline {
+  font-size: 13px !important;
+  color: var(--web-mute);
+  border-top: 1px solid var(--web-line);
+  padding-top: 12px;
+}
+
+.web-byline strong {
+  color: var(--web-ink);
+  font-weight: 620;
+}
+
+.web-provenance {
+  font-size: 11px;
+  color: var(--web-mute);
+  border-left: 2px solid var(--web-accent);
+  padding-left: 10px;
+  margin-bottom: 16px !important;
+}
+
+.web-empty {
+  border: 1px dashed var(--web-line);
+  padding: 22px;
+  color: var(--web-mute);
+  font-size: 14px;
+  border-radius: 3px;
+}
+
+.web-empty a {
+  color: var(--web-accent);
+}
+
+.web-loading {
+  color: var(--web-mute);
+  font-size: 14px;
+  padding: 40px 0;
+}
+
+.mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}

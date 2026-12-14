@@ -318,7 +318,7 @@ export type WatchChannelPayload = {
   neighbors: NeighborLite[];
 };
 
-export type ViewMode = 'tv' | 'multicam' | 'guide' | 'map' | 'admin';
+export type ViewMode = 'tv' | 'multicam' | 'guide' | 'map' | 'admin' | 'web' | 'forum';
 
 export function formatCh(n: number) {
   return `CH ${String(n).padStart(4, '0')}`;

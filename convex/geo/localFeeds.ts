@@ -21,12 +21,75 @@ import {
 } from './localFeedsLogic';
 import { easternMinute } from './sim';
 
+/**
+ * Verified Carolinas local feeds: newsrooms, alt-weeklies, city press feeds and
+ * town-filtered aggregators. Every URL returned 200 with parseable RSS/Atom from
+ * this host on 2026-12-08 (WUNC/WFAE, ABC11/WBTF, WISTV/Live5 and the McClatchy
+ * newspapers' RSS endpoints are retired or 402/404 and are not listed).
+ * `hubSlug` is the town an item lands in when its text names no Carolinas place.
+ */
+export interface CarolinasLocalRssFeed {
+  name: string;
+  url: string;
+  hubSlug: string;
+}
+
+export const CAROLINAS_LOCAL_RSS_FEEDS: readonly CarolinasLocalRssFeed[] = [
+  { name: 'WCNC Charlotte', url: 'https://www.wcnc.com/feeds/syndication/rss/news/local', hubSlug: 'ballantyne' },
+  { name: 'Queen City News', url: 'https://www.qcnews.com/feed/', hubSlug: 'dilworth' },
+  { name: 'The Charlotte Ledger', url: 'https://charlotteledger.substack.com/feed', hubSlug: 'dilworth' },
+  { name: 'Lake Norman Publications', url: 'https://www.lakenormanpublications.com/feed/', hubSlug: 'lake-norman' },
+  { name: 'City of Asheville news', url: 'https://www.ashevillenc.gov/feed/', hubSlug: 'asheville' },
+  { name: 'Mountain Xpress', url: 'https://mountainx.com/feed/', hubSlug: 'asheville' },
+  { name: 'WSPA 7News', url: 'https://www.wspa.com/feed/', hubSlug: 'spartanburg' },
+  { name: 'Greenville Journal', url: 'https://greenvillejournal.com/feed/', hubSlug: 'greenville' },
+  { name: 'Upstate Business Journal', url: 'https://upstatebusinessjournal.com/feed/', hubSlug: 'greenville' },
+  { name: 'Charleston City Paper', url: 'https://charlestoncitypaper.com/feed/', hubSlug: 'charleston' },
+  { name: 'WCBD News 2', url: 'https://www.counton2.com/feed/', hubSlug: 'charleston' },
+  {
+    name: 'City of Charleston news',
+    url: 'https://www.charleston-sc.gov/RSSFeed.aspx?ModID=1&CID=All-News',
+    hubSlug: 'charleston',
+  },
+  {
+    name: 'The Post and Courier',
+    url: 'https://www.postandcourier.com/search/?f=rss&t=article&c=news&l=20',
+    hubSlug: 'charleston',
+  },
+  { name: 'Town of Mount Pleasant news', url: 'https://www.mountpleasant.org/feed/', hubSlug: 'mount-pleasant' },
+  {
+    name: 'City of Beaufort news',
+    url: 'https://www.cityofbeaufort.org/RSSFeed.aspx?ModID=1&CID=All-News',
+    hubSlug: 'beaufort',
+  },
+  {
+    name: 'Town of Fort Mill news',
+    url: 'https://www.fortmillsc.gov/RSSFeed.aspx?ModID=1&CID=All-News',
+    hubSlug: 'fort-mill',
+  },
+  { name: 'Village of Wilmore news', url: 'https://www.wilmore.org/feed/', hubSlug: 'dilworth' },
+  { name: 'ABC Columbia', url: 'https://www.abccolumbia.com/feed/', hubSlug: 'columbia' },
+  { name: 'Google News: Ballantyne', url: 'https://news.google.com/rss/search?q=Ballantyne+Charlotte&hl=en-US&gl=US&ceid=US:en', hubSlug: 'ballantyne' },
+  { name: 'Google News: Monroe', url: 'https://news.google.com/rss/search?q=Monroe+NC&hl=en-US&gl=US&ceid=US:en', hubSlug: 'monroe' },
+  { name: 'Google News: Weddington', url: 'https://news.google.com/rss/search?q=Weddington+NC&hl=en-US&gl=US&ceid=US:en', hubSlug: 'weddington' },
+  { name: 'Google News: Fort Mill', url: 'https://news.google.com/rss/search?q=Fort+Mill+SC&hl=en-US&gl=US&ceid=US:en', hubSlug: 'fort-mill' },
+  { name: 'Google News: Beaufort', url: 'https://news.google.com/rss/search?q=Beaufort+SC&hl=en-US&gl=US&ceid=US:en', hubSlug: 'beaufort' },
+  { name: 'Google News: Bluffton', url: 'https://news.google.com/rss/search?q=Bluffton+SC&hl=en-US&gl=US&ceid=US:en', hubSlug: 'bluffton' },
+  { name: 'Google News: Summerville', url: 'https://news.google.com/rss/search?q=Summerville+SC&hl=en-US&gl=US&ceid=US:en', hubSlug: 'summerville' },
+];
+
+const RSS_HUB_BY_URL = new Map(CAROLINAS_LOCAL_RSS_FEEDS.map((feed) => [feed.url, feed.hubSlug]));
+
+/** Town default for one upstream RSS URL; unknown publishers fall back to the network. */
+export function resolveRssHubDefault(upstreamUrl: string): string {
+  return RSS_HUB_BY_URL.get(String(upstreamUrl ?? '').trim()) ?? 'network';
+}
+
 export const DEFAULT_FEED_UPSTREAM_URLS: Record<FeedSource, string> = {
   nws: 'https://api.weather.gov/alerts/active?area=NC,SC',
   ncdot: 'https://eapps.ncdot.gov/services/traffic-prod/v1/incidents/?recent=true',
   scdot: 'https://www.511sc.org/api/v2/get/incidents',
-  // Verified 2026-12-08 from this host; WUNC/WFAE retired their public RSS endpoints.
-  rss: 'https://mountainx.com/feed/,https://charlestoncitypaper.com/feed/,https://greenvillejournal.com/feed/,https://www.counton2.com/feed/',
+  rss: CAROLINAS_LOCAL_RSS_FEEDS.map((feed) => feed.url).join(','),
 };
 
 const ENV_KEY_BY_SOURCE: Record<FeedSource, string> = {
@@ -38,6 +101,10 @@ const ENV_KEY_BY_SOURCE: Record<FeedSource, string> = {
 
 const FEED_FETCH_TIMEOUT_MS = 10_000;
 const FEED_USER_AGENT = 'aitown.tv (ops@aitown.tv)';
+/** Newest items kept per RSS feed; the town only needs today's headlines. */
+const MAX_ITEMS_PER_RSS_FEED = 10;
+/** Rows per write mutation so 25 feeds never exceed one mutation's work budget. */
+const FEED_WRITE_CHUNK = 40;
 
 export type SourceSyncStatus =
   | { ok: true; count: number; items: number }
@@ -402,7 +469,12 @@ async function runFeedSync(
         for (const rssUrl of rssUrls) {
           try {
             const rawText = await fetchFeedText(rssUrl, 'rss');
-            rssItems.push(...parseRssOrAtom(rawText, rssUrl, nowMs));
+            const parsed = parseRssOrAtom(rawText, rssUrl, nowMs, {
+              defaultHub: resolveRssHubDefault(rssUrl),
+            })
+              .sort((a, b) => b.publishedAt - a.publishedAt)
+              .slice(0, MAX_ITEMS_PER_RSS_FEED);
+            rssItems.push(...parsed);
           } catch (err) {
             rssErrors.push(err instanceof Error ? err.message : String(err));
           }
@@ -434,13 +506,13 @@ async function runFeedSync(
 
   let syncedCount = 0;
   let deduplicatedCount = 0;
-  if (allParsedItems.length > 0) {
+  for (let offset = 0; offset < allParsedItems.length; offset += FEED_WRITE_CHUNK) {
     const batchRes = await ctx.runMutation((internal.geo as any).localFeeds.saveFeedBatch, {
-      items: allParsedItems,
+      items: allParsedItems.slice(offset, offset + FEED_WRITE_CHUNK),
       nowMs,
     });
-    syncedCount = Number(batchRes?.syncedCount ?? 0);
-    deduplicatedCount = Number(batchRes?.deduplicatedCount ?? 0);
+    syncedCount += Number(batchRes?.syncedCount ?? 0);
+    deduplicatedCount += Number(batchRes?.deduplicatedCount ?? 0);
   }
 
   return {

@@ -2,10 +2,13 @@ import { v } from 'convex/values';
 import { internal } from '../_generated/api';
 import { internalAction, internalQuery } from '../_generated/server';
 import { Doc } from '../_generated/dataModel';
-import { statusAt } from './geometry';
+import { dayScheduleFor, statusAt } from './geometry';
 import { facetsFor } from './lifeShapes';
 import { easternMinute } from './sim';
 import { TINY_MODEL_DEFAULT } from './tinyLlm';
+import { buildDayPlan, nightDutyFor, townClock } from './dayPlan';
+import { buildHome, classifyArchetype } from './schedules';
+import hubData from '../../data/geo/hubs.json';
 
 /**
  * Read-only proof surface. Nothing here decides anything: the timeline comes from
@@ -195,8 +198,7 @@ export const verifyDay = internalAction({
   },
   handler: async (ctx, args): Promise<VerifyDayResult> => {
     return executeVerifyDay(args, (pulseArgs) =>
-      // life.ts optional args are added by Worker 2; keep exact typed payload here.
-      (ctx.runAction as any)(internal.geo.life.pulseResidents, pulseArgs),
+      ctx.runAction(internal.geo.life.pulseResidents, pulseArgs),
     );
   },
 });
@@ -220,7 +222,7 @@ export const nightRoster = internalQuery({
     for (const agent of agents) {
       const st = statusAt(agent, m, dayNumber);
       const activity = st.state === 'walking' ? 'walking' : (st.activity ?? '');
-      const asleep = st.state === 'home' && /^(asleep|sleeping|resting)/i.test(activity);
+      const asleep = st.state === 'home' && SLEEPING.test(activity);
       if (asleep) continue;
       awake.push({
         idx: agent.idx,
@@ -231,5 +233,185 @@ export const nightRoster = internalQuery({
       });
     }
     return { total: agents.length, minute: m, dayNumber, awake };
+  },
+});
+
+/* ------------------------------------------------------------------ */
+/* Plan audit: every persisted row checked against the builder.        */
+/* ------------------------------------------------------------------ */
+
+/** Order-insensitive JSON, so a stored row compares equal to a fresh plan. */
+function canonical(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canonical);
+  if (v && typeof v === 'object') {
+    const obj = v as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(obj).sort().map((k) => [k, canonical(obj[k])]));
+  }
+  return v;
+}
+
+const SLEEPING = /^(asleep|sleeping|resting)/i;
+
+const LEGACY_PLAN_TOKENS = [
+  'making coffee & checking the morning forecast',
+  'cooking a late dinner & reading before bed',
+  'slow weekend morning with coffee on the porch',
+  'listening to music & winding down',
+];
+
+export const planAudit = internalQuery({
+  args: { hubSlug: v.string(), atMinute: v.optional(v.number()) },
+  handler: async (ctx, args) => {
+    const simMin = args.atMinute ?? easternMinute(Date.now());
+    const dayNumber = Math.floor(simMin / 1440);
+    const agents = await ctx.db
+      .query('townsfolk')
+      .withIndex('hubIdx', (q) => q.eq('hubSlug', args.hubSlug))
+      .collect();
+    const hub = hubData.hubs.find((h) => h.slug === args.hubSlug);
+
+    const firstActivities = new Map<string, number>();
+    const roster: Array<{
+      idx: number;
+      name: string;
+      shape: string;
+      state: string;
+      place: string;
+      activity: string;
+    }> = [];
+    let missingActivity = 0;
+    let legacyRows = 0;
+    let homeGapPairs = 0;
+    let selfWalks = 0;
+    let weekdayMismatch = 0;
+    let weekendMismatch = 0;
+    const homePairs: Array<{
+      idx: number;
+      name: string;
+      shape: string;
+      cause: string | null;
+      from: string;
+      to: string;
+      minutes: number;
+      firstActivity: string;
+      secondActivity: string;
+      transition: string;
+      justified: boolean;
+      justification: string;
+    }> = [];
+
+    for (const agent of agents) {
+      const day = agent.day ?? [];
+      if (day.some((s) => !s.activity || !String(s.activity).trim())) missingActivity += 1;
+
+      const shape = facetsFor(agent.idx).shape.id;
+      // Adjacent home blocks: only a night-duty window at home can explain them.
+      const duty = nightDutyFor(agent.idx);
+      for (let i = 1; i < day.length; i++) {
+        const prev = day[i - 1];
+        const cur = day[i];
+        if (prev.kind !== 'home' || cur.kind !== 'home') continue;
+        const inHomeDuty = (m: number) =>
+          Boolean(duty?.windows.some((w) => w.where === 'home' && m >= w.from && m < w.to));
+        const justified = inHomeDuty(prev.arrive) || inHomeDuty(cur.arrive);
+        const firstAwake = !SLEEPING.test(String(prev.activity ?? ''));
+        const secondAsleep = SLEEPING.test(String(cur.activity ?? ''));
+        homePairs.push({
+          idx: agent.idx,
+          name: agent.name,
+          shape,
+          cause: duty?.cause ?? null,
+          from: townClock(prev.arrive),
+          to: townClock(cur.arrive),
+          minutes: cur.arrive - prev.depart,
+          firstActivity: prev.activity ?? '',
+          secondActivity: cur.activity ?? '',
+          transition: firstAwake && secondAsleep ? 'awake→asleep' : firstAwake ? 'awake→awake' : 'asleep→awake',
+          justified,
+          justification: justified
+            ? `night duty ${duty?.slot ?? '?'} — ${duty?.cause}; ${prev.activity} → ${cur.activity}`
+            : 'no night-duty window covers this pair',
+        });
+      }
+
+      const blob = JSON.stringify([day, agent.weekendDay ?? []]);
+      if (LEGACY_PLAN_TOKENS.some((t) => blob.includes(t))) legacyRows += 1;
+
+      const firstAct = day[0]?.activity ?? '(missing)';
+      firstActivities.set(firstAct, (firstActivities.get(firstAct) ?? 0) + 1);
+
+      if (hub) {
+        const home = buildHome(hub, agent.idx);
+        const archetype = classifyArchetype(agent.role, agent.traits ?? [], agent.idx);
+        const expected = buildDayPlan({
+          hub,
+          idx: agent.idx,
+          archetype,
+          role: agent.role,
+          workplace: agent.workplace ?? hub.city,
+          homeName: home.homeName,
+          isWeekend: false,
+        });
+        if (JSON.stringify(canonical(expected.day)) !== JSON.stringify(canonical(day))) {
+          weekdayMismatch += 1;
+        }
+        if (
+          JSON.stringify(canonical(expected.weekendDay)) !==
+          JSON.stringify(canonical(agent.weekendDay ?? []))
+        ) {
+          weekendMismatch += 1;
+        }
+      }
+
+      // Derived timeline: a gap between two stops must never be a walk from a place to itself.
+      const stops = dayScheduleFor(agent, dayNumber);
+      for (let i = 1; i < stops.length; i++) {
+        const prev = stops[i - 1];
+        const cur = stops[i];
+        if (cur.arrive <= prev.depart) continue;
+        if (prev.kind === 'home' && cur.kind === 'home') homeGapPairs += 1;
+        const mid = Math.floor((prev.depart + cur.arrive) / 2);
+        const st = statusAt(agent, mid, dayNumber);
+        if (st.state === 'walking' && st.fromName === st.toName) selfWalks += 1;
+      }
+
+      const st = statusAt(agent, 180, dayNumber);
+      const activity = st.state === 'walking' ? 'walking' : (st.activity ?? '');
+      const asleep = st.state === 'home' && SLEEPING.test(activity);
+      if (asleep) continue;
+      roster.push({
+        idx: agent.idx,
+        name: agent.name,
+        shape,
+        state: st.state,
+        place:
+          st.state === 'at' ? st.placeName : st.state === 'walking' ? 'walking' : agent.homeName,
+        activity,
+      });
+    }
+
+    return {
+      hubSlug: args.hubSlug,
+      dayNumber,
+      minute: 180,
+      builder: 'convex/geo/dayPlan:buildDayPlan',
+      residents: agents.length,
+      weekdayMismatch,
+      weekendMismatch,
+      missingActivity,
+      legacyTemplateRows: legacyRows,
+      homeGapPairs,
+      adjacentHomeBlocks: homePairs.length,
+      adjacentHomeGaps: homePairs.filter((p) => p.minutes > 0).length,
+      adjacentHomeOverlaps: homePairs.filter((p) => p.minutes < 0).length,
+      awakeToAsleepPairs: homePairs.filter((p) => p.transition === 'awake→asleep').length,
+      unexplainedHomePairs: homePairs.filter((p) => !p.justified).length,
+      homePairs,
+      selfWalks,
+      distinctFirstActivities: firstActivities.size,
+      firstActivities: [...firstActivities.entries()].sort((a, b) => b[1] - a[1]),
+      awake: roster.length,
+      roster,
+    };
   },
 });

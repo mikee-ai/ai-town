@@ -33,8 +33,9 @@ export interface NormalizedLocalFeedItem {
 }
 
 /**
- * All 15 seeded Carolinas hubs from `data/geo/hubs.json` (plus `charlotte` / `raleigh`
- * aliases for regional RSS & E2E matching).
+ * The 15 seeded Carolinas hubs from `data/geo/hubs.json`, plus regional reference points
+ * used to *exclude* alerts from elsewhere (e.g. the NWS Newport/Morehead City office covers
+ * the Outer Banks, which is 400 km from the nearest hub).
  */
 export const CAROLINAS_HUB_LOCATIONS: readonly CarolinasHubLocation[] = [
   {
@@ -157,7 +158,8 @@ export const CAROLINAS_HUB_LOCATIONS: readonly CarolinasHubLocation[] = [
     lat: 35.0265108,
     lng: -80.7631713,
   },
-  // Regional aliases
+  // Regional reference points. Never a home for an item: text can name one of these
+  // (e.g. "Raleigh" in a wire story) to prove the story is not about a hub town.
   {
     slug: 'charlotte',
     state: 'NC',
@@ -175,6 +177,9 @@ export const CAROLINAS_HUB_LOCATIONS: readonly CarolinasHubLocation[] = [
     lng: -78.6382,
   },
 ];
+
+/** Hub slugs that may own an item; the reference points above are excluded. */
+export const PRIMARY_HUB_SLUGS = new Set(CAROLINAS_HUB_LOCATIONS.slice(0, 15).map((h) => h.slug));
 
 const HUB_BY_SLUG = new Map(CAROLINAS_HUB_LOCATIONS.map((h) => [h.slug, h]));
 
@@ -231,6 +236,8 @@ export function matchCarolinasHub(input: {
   lng?: number;
   text?: string;
   defaultHub?: string;
+  /** Allow "NC"/"SC" alone to pick a default town (off for zone-based NWS alerts). */
+  allowStateFallback?: boolean;
 }): string {
   const explicitRaw = typeof input.explicitHub === 'string' ? input.explicitHub.trim().toLowerCase() : '';
   if (explicitRaw) {
@@ -242,13 +249,21 @@ export function matchCarolinasHub(input: {
     }
   }
 
+  const text = typeof input.text === 'string' ? input.text.trim() : '';
+  // A story that names a reference city is about that city, not one of our 15 towns,
+  // even if its coordinates sit near a hub (e.g. "Charlotte-based" wire copy).
+  const namesReferenceCity = CAROLINAS_HUB_LOCATIONS.slice(15).some((hub) =>
+    new RegExp(`\\b${hub.city}\\b`, 'i').test(text),
+  );
+
   if (
+    !namesReferenceCity &&
     typeof input.lat === 'number' &&
     typeof input.lng === 'number' &&
     Number.isFinite(input.lat) &&
     Number.isFinite(input.lng)
   ) {
-    // Prefer the 15 primary hubs for coordinate matching; check aliases (like raleigh) only if no primary hub is within 65 km.
+    // Coordinates may route an item only to one of the 15 real towns.
     const primaryHubs = CAROLINAS_HUB_LOCATIONS.slice(0, 15);
     let bestSlug: string | null = null;
     let bestDist = Infinity;
@@ -260,17 +275,21 @@ export function matchCarolinasHub(input: {
       }
     }
     if (bestSlug) return bestSlug;
-    for (const hub of CAROLINAS_HUB_LOCATIONS.slice(15)) {
-      const d = haversineKm(input.lat, input.lng, hub.lat, hub.lng);
-      if (d <= MAX_HUB_MATCH_KM && d < bestDist) {
-        bestDist = d;
-        bestSlug = hub.slug;
-      }
-    }
-    if (bestSlug) return bestSlug;
   }
 
-  const text = typeof input.text === 'string' ? input.text.trim() : '';
+  const hasCoords =
+    typeof input.lat === 'number' &&
+    typeof input.lng === 'number' &&
+    Number.isFinite(input.lat) &&
+    Number.isFinite(input.lng);
+  // A Carolinas bounding box would still swallow the Outer Banks; use distance to
+  // the nearest real town instead.
+  const coordsNearAHub =
+    hasCoords &&
+    CAROLINAS_HUB_LOCATIONS.slice(0, 15).some(
+      (hub) => haversineKm(input.lat as number, input.lng as number, hub.lat, hub.lng) <= 120,
+    );
+
   if (text) {
     for (const rule of CITY_ALIASES) {
       if (rule.pattern.test(text)) return rule.slug;
@@ -278,14 +297,19 @@ export function matchCarolinasHub(input: {
     for (const rule of COUNTY_ALIASES) {
       if (rule.pattern.test(text)) return rule.slug;
     }
-    if (/\bNC\b|\bNorth Carolina\b/i.test(text)) {
-      return input.defaultHub && HUB_BY_SLUG.has(input.defaultHub) ? input.defaultHub : 'ballantyne';
-    }
-    if (/\bSC\b|\bSouth Carolina\b/i.test(text)) {
+    const namesState = /\bNC\b|\bNorth Carolina\b|\bSC\b|\bSouth Carolina\b/i.test(text);
+    // "NC" alone is not local enough: an Outer Banks advisory belongs to no town here.
+    // Only fall back to a state's default town when the coordinates sit in the Carolinas.
+    if (input.allowStateFallback !== false && namesState && (!hasCoords || coordsNearAHub)) {
+      if (/\bNC\b|\bNorth Carolina\b/i.test(text)) {
+        return input.defaultHub && HUB_BY_SLUG.has(input.defaultHub) ? input.defaultHub : 'ballantyne';
+      }
       return 'columbia';
     }
   }
 
+  // A picker default must not drag an out-of-region item into a town.
+  if (hasCoords && !coordsNearAHub) return 'network';
   if (typeof input.defaultHub === 'string') {
     const def = input.defaultHub.trim().toLowerCase();
     if (HUB_BY_SLUG.has(def)) return def;
@@ -461,6 +485,9 @@ export function parseNwsAlerts(
       text: [props.areaDesc, props.headline, props.event, props.description]
         .filter((v) => typeof v === 'string')
         .join(' '),
+      // A zone-only alert (e.g. "Hatteras Island") names no hub county; "NC" alone
+      // must not pull it into the Charlotte default.
+      allowStateFallback: false,
     });
     const url = sanitizeFeedUrl(props.uri ?? props['@id'] ?? props.url, upstreamUrl);
 
@@ -516,6 +543,8 @@ export function parseDotIncidents(
 
   const defaultHub = source === 'ncdot' ? 'ballantyne' : 'greenville';
   const out: NormalizedLocalFeedItem[] = [];
+  const declaredHub =
+    typeof (data as any)?.hubSlug === 'string' ? String((data as any).hubSlug) : undefined;
 
   for (const rawRec of rawRecords) {
     if (!rawRec || typeof rawRec !== 'object') continue;
@@ -574,7 +603,7 @@ export function parseDotIncidents(
       lat,
       lng,
       text: textBlob,
-      defaultHub,
+      defaultHub: declaredHub ?? defaultHub,
     });
 
     const url = sanitizeFeedUrl(props.url ?? props.link ?? props.uri, upstreamUrl);
@@ -653,10 +682,16 @@ function extractXmlBlocks(xml: string, tagName: 'item' | 'entry'): string[] {
   return blocks;
 }
 
+export interface RssParseOptions {
+  /** Town to use when the item text names no Carolinas place (e.g. a city press feed). */
+  defaultHub?: string;
+}
+
 export function parseRssOrAtom(
   rawText: string,
   upstreamUrl: string,
   nowMs: number,
+  opts: RssParseOptions = {},
 ): NormalizedLocalFeedItem[] {
   const trimmed = rawText.trim();
   if (!trimmed) throw new Error('Empty RSS/Atom XML payload');
@@ -715,7 +750,7 @@ export function parseRssOrAtom(
     const hubSlug = matchCarolinasHub({
       explicitHub: categoryClean || undefined,
       text: `${categoryClean} ${title} ${summary}`,
-      defaultHub: 'charlotte',
+      defaultHub: opts.defaultHub ?? 'charlotte',
     });
 
     out.push({

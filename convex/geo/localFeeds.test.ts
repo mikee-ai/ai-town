@@ -220,8 +220,19 @@ describe('localFeedsLogic', () => {
     expect(matchCarolinasHub({ explicitHub: 'Mount Pleasant' })).toBe('mount-pleasant');
     // Coordinates near Asheville
     expect(matchCarolinasHub({ lat: 35.60, lng: -82.55 })).toBe('asheville');
-    // Coordinates near Raleigh alias
-    expect(matchCarolinasHub({ lat: 35.78, lng: -78.64 })).toBe('raleigh');
+    // Reference cities are never a home: Raleigh is 200+ km from every town.
+    expect(matchCarolinasHub({ lat: 35.78, lng: -78.64 })).toBe('network');
+    expect(matchCarolinasHub({ text: 'Raleigh-based company opens Charlotte office' })).toBe('charlotte');
+    // An Outer Banks alert (NWS Newport/Morehead City office, ~400 km away) belongs
+    // to no town here — not to the fallback hub and not to whatever is nearest.
+    expect(
+      matchCarolinasHub({
+        lat: 34.74,
+        lng: -76.75,
+        text: 'Coastal Flood Advisory issued December 8 by NWS Newport/Morehead City NC',
+        defaultHub: 'ballantyne',
+      }),
+    ).toBe('network');
     // Coordinates far outside Carolinas (>65 km) fall back to text/state/network
     expect(matchCarolinasHub({ lat: 40.71, lng: -74.0 })).toBe('network');
     // County / city keyword match
@@ -322,6 +333,31 @@ describe('localFeedsLogic', () => {
     expect(realItems[0].publishedAt).toBe(Date.parse('2026-12-02T12:00:00Z'));
     expect(realItems[0].expiresAt).toBe(Date.parse('2026-12-02T16:00:00Z'));
 
+    // Zone-only alerts carry no geometry and no hub county. "NC" alone must not
+    // route an Outer Banks advisory into the Charlotte default.
+    const zoneOnlyRaw = JSON.stringify({
+      type: 'FeatureCollection',
+      features: [
+        {
+          id: 'https://api.weather.gov/alerts/urn:oid:hatteras',
+          geometry: null,
+          properties: {
+            id: 'https://api.weather.gov/alerts/urn:oid:hatteras',
+            areaDesc: 'Hatteras Island',
+            event: 'Coastal Flood Advisory',
+            headline: 'Coastal Flood Advisory issued December 8 at 8:24AM EST',
+            description: 'Minor coastal flooding is expected around the evening high tide.',
+            severity: 'Minor',
+            sent: '2026-12-08T13:24:00Z',
+            expires: '2026-12-08T21:00:00Z',
+          },
+        },
+      ],
+    });
+    const zoneOnly = parseNwsAlerts(zoneOnlyRaw, 'https://api.weather.gov/alerts/active?area=NC,SC', nowMs);
+    expect(zoneOnly).toHaveLength(1);
+    expect(zoneOnly[0].hubSlug).toBe('network');
+
     expect(() => parseNwsAlerts('{broken-json', 'https://api.weather.gov', nowMs)).toThrow();
     expect(() => parseNwsAlerts('{}', 'https://api.weather.gov', nowMs)).toThrow();
   });
@@ -414,6 +450,20 @@ describe('localFeedsLogic', () => {
     expect(atomItems).toHaveLength(1);
     expect(atomItems[0].hubSlug).toBe('asheville');
     expect(atomItems[0].url).toBe('https://wunc.org/asheville-arts');
+
+    // A city press feed has no place in its headline: the town default routes it,
+    // while a headline that names another Carolinas town still wins.
+    const cityXml =
+      '<rss version="2.0"><channel><title>City of Charleston news</title>' +
+      '<item><title>Holiday events schedule and road closures announced</title>' +
+      '<link>https://www.charleston-sc.gov/news/holiday-events</link></item>' +
+      '<item><title>Asheville transit route changes start Monday</title>' +
+      '<link>https://www.charleston-sc.gov/news/transit</link></item>' +
+      '</channel></rss>';
+    const cityItems = parseRssOrAtom(cityXml, 'https://www.charleston-sc.gov/rss', nowMs, {
+      defaultHub: 'charleston',
+    });
+    expect(cityItems.map((item) => item.hubSlug)).toEqual(['charleston', 'asheville']);
 
     expect(() =>
       parseRssOrAtom('<rss><channel><item><title>Unclosed', 'https://x.org/rss', nowMs),

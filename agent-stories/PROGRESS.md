@@ -772,3 +772,36 @@ Goal: "work on the locations to make them look real like ?mode=tv&ch=199 — wha
   in-flight convex/workers suites).
 - **Deviation:** story files list `SimsStage.tsx`/`types.ts` — superseded by the 3D engine path; the
   2D canvas stage already had per-resident colour variety.
+
+## Consequence engine shipped — a due beat moves its cast (agent-buffy-consequence, 2026-12-14)
+- **Story:** cross-cutting aliveness unit (no backlog id): an arc or storyline beat must change where
+  its participants actually are. Before this, `statusAt(agent, minute, day)` read only the static day
+  plan, so arcs, goals, reflections and storylines changed text while the camera showed the same
+  choreography.
+- **Read half (`convex/geo/intentLogic.ts` + `geometry.ts`):** one optional `townsfolk.currentIntent`
+  `{kind, placeName, placeId?, placeKind?, reason, sourceId, fromSimMinute, untilSimMinute, createdAt}`.
+  `statusAt` checks it before the plan and returns the `at` status at the venue with the beat headline
+  as `activity`; the window is absolute town minutes, so it cannot replay on a later day. A malformed
+  row is ignored, not trusted. Additive optional field — **no schema migration required**.
+- **Write half (`convex/geo/intent.ts`):** `parkCast` (one primitive for both producers) plus
+  `assignBeatIntent`. Called from `director.fireBeat` (storyline beats, the venue is the same real hub
+  place the ticker names) and `arc.applyTick` (arc beats, venue from `beatPlace`, the same helper the
+  beat text uses). No venue, no write, so nobody teleports: a bare city name is refused because
+  `positionAt` would fall back to home while the card claimed the city. Director now reads one indexed
+  resident per cast member instead of loading a 400-row hub roster inside a 15-hub mutation.
+- **Town clock:** `sim.ts` gains `currentSimMinute(ctx, now)`; `director.tick` and `arc.applyTick` both
+  use it, so an anchored or paused town moves its cast at the minute the screen renders (the arc tick
+  previously used the Eastern wall clock).
+- **Why it closes the loop:** `sim.pickConversation`, `life`, `chat`, the TV view, the guide, the map
+  and the share metadata all call `statusAt` with the full resident row, so the participants are now
+  co-located at the beat venue and the next chat can happen there.
+- **Gates:** `npx tsc --noEmit` 0 · new `convex/geo/intent.test.ts` **11/11** (statusAt window, plan
+  fallback, no next-day replay, malformed row, positionAt moves, writer patches, writer refuses a
+  blank venue, `parkCast` parks both arc participants on the tick minute, an unknown cast member is
+  skipped). `convex/geo/arc.test.ts` 4/4. Producer suites (`director.test.ts`, `living.test.ts`) still
+  cannot import `_generated/*` under the current jest config — pre-existing, same on HEAD.
+- **Headless channel check:** `node scripts/intent-channel-check.mjs` reads the live channel payload,
+  bundles the real code, renders in headless Chrome and asserts the move. On channel 541 (Lily Hartley,
+  Dilworth): plan = home at 35.21651,-80.86514; with the active storyline beat "The photographs go up
+  on the corkboard at Milk Cha-Cha" → at Milk Cha-Cha, 35.21314,-80.85874, activity = the beat title.
+  PASS. Not deployed: the script reads production read-only, and no schema push or migration was run.

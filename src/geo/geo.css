@@ -1,5 +1,47 @@
 /* AI Town · Carolinas — map-first UI */
 
+html {
+  -webkit-tap-highlight-color: transparent;
+  background: #0c0e10;
+}
+
+html,
+body {
+  margin: 0;
+  background: #0c0e10;
+  overscroll-behavior: none;
+}
+
+.geo-app button,
+.geo-app a,
+.geo-app [role='button'],
+.geo-app .geo-btn,
+.geo-app .tv-tab,
+.geo-app .sims-3d-btn,
+.geo-app .meta-chip {
+  touch-action: manipulation;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+
+.geo-app .geo-surf-mobile,
+.geo-app .tv-stream-meta .tv-mobile-audio-chip,
+.geo-app .tv-drawer-backdrop,
+.geo-app .tv-drawer-grabber,
+.geo-app .tv-drawer-collapse .collapse-mobile {
+  display: none;
+}
+
+@media (pointer: coarse) {
+  .geo-app input,
+  .geo-app textarea,
+  .geo-app select,
+  .geo-app .tv-ch-jump input {
+    font-size: 16px;
+  }
+}
+
 .geo-app {
   --ink: #0c0e10;
   --panel: #131619;
@@ -152,6 +194,13 @@
   text-transform: uppercase;
   letter-spacing: 0.1em;
 }
+.geo-now .time .tz {
+  margin-left: 5px;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
 .geo-clock .speed {
   font-size: 10px;
   color: var(--muted);
@@ -170,9 +219,11 @@
   cursor: pointer;
   transition: all 0.15s ease;
 }
-.geo-btn:hover {
-  border-color: #3b444c;
-  background: #1d2226;
+@media (hover: hover) and (pointer: fine) {
+  .geo-btn:hover {
+    border-color: #3b444c;
+    background: #1d2226;
+  }
 }
 .geo-btn.active {
   background: var(--accent);
@@ -1166,8 +1217,8 @@
 
 .tv-mind-cam {
   position: absolute;
-  top: 14px;
-  right: 14px;
+  left: 14px;
+  bottom: 138px;
   z-index: 520;
   max-width: 340px;
   background: rgba(13, 16, 19, 0.9);
@@ -1197,6 +1248,18 @@
   background: var(--accent);
   padding: 2px 7px;
   border-radius: 999px;
+}
+/* Chyron PREVIEW badge (story I3): amber, same family as .tv-preview-chip. */
+.tv-preview-badge {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #ffd15c;
+  background: rgba(58, 42, 8, 0.92);
+  border: 1px solid rgba(255, 196, 62, 0.55);
+  padding: 2px 7px;
+  border-radius: 999px;
+  white-space: nowrap;
 }
 .tv-mind-quote {
   font-size: 13px;
@@ -1835,6 +1898,25 @@ html[data-reduce-motion='1'] .tv-bumper-overlay {
   font-size: 12.5px;
   line-height: 1.4;
 }
+/* H6 reaction cut: marks a Multi-Cam tile whose last chat turn is the other speaker. */
+.mc-reaction-badge {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--destructive, #ff5a5a);
+  border: 1px solid color-mix(in srgb, var(--destructive, #ff5a5a) 55%, transparent);
+  border-radius: 6px;
+  padding: 2px 8px;
+  width: fit-content;
+  animation: mc-reaction-pulse 1.6s ease-in-out infinite;
+}
+@keyframes mc-reaction-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .mc-reaction-badge { animation: none; }
+}
 .mc-activity .lbl {
   font-size: 10px;
   font-weight: 700;
@@ -2125,11 +2207,16 @@ html[data-reduce-motion='1'] .tv-bumper-overlay {
   padding: 3px 8px;
   border-radius: 999px;
   cursor: pointer;
-  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+  transition: transform 110ms ease-out, background 140ms ease, color 140ms ease, border-color 140ms ease;
 }
-.sims-3d-btn:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.1);
+.sims-3d-btn:active {
+  transform: scale(0.95);
+}
+@media (hover: hover) and (pointer: fine) {
+  .sims-3d-btn:hover {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 0.1);
+  }
 }
 .sims-3d-btn.active {
   color: #0c0e10;
@@ -2628,119 +2715,283 @@ html[data-reduce-motion='1'] .tv-bumper-overlay {
   }
 }
 
-@media (max-width: 680px) {
+@media (max-width: 768px) {
   .geo-app {
-    --mobile-header-h: 96px;
-    --mobile-dock-h: 100px;
+    --mobile-header-h: 92px;
+    --mobile-dock-h: 0px;
   }
+
+  /* Full-screen locked 100dvh app shell in TV mode — zero bottom bar bloat or Safari URL-bar overflow */
+  .geo-app.geo-mode-tv {
+    height: 100vh;
+    height: 100dvh;
+    min-height: 0;
+    overflow: hidden;
+  }
+  .geo-app.geo-mode-tv .tv-body,
+  .geo-app.geo-mode-tv .tv-shell,
+  .geo-app.geo-mode-tv .tv-stage-grid,
+  .geo-app.geo-mode-tv .tv-viewport {
+    flex: 1 1 0%;
+    min-height: 0;
+    height: auto;
+  }
+
+  /* REMOVE #1 & #2 ON MOBILE: floating GPS street radar card & sticky bottom resident bar */
+  .geo-radar-hud,
+  .tv-pip-map,
+  .tv-pip-restore,
+  .tv-sticky-card {
+    display: none !important;
+  }
+
+  /* Uniform crisp Row 1 header controls (Brand + Channel Tuner + Surf + Clock) */
+  .geo-app .geo-header,
+  .geo-app .geo-header-one {
+    padding: max(6px, env(safe-area-inset-top, 0px)) max(10px, env(safe-area-inset-right, 0px)) 7px max(10px, env(safe-area-inset-left, 0px));
+    gap: 6px;
+    row-gap: 6px;
+  }
+  .geo-app .geo-navch {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .geo-app .geo-navch .geo-btn {
+    height: 34px;
+    min-height: 34px;
+    min-width: 34px;
+    padding: 0 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 12px;
+  }
+  .geo-app .geo-surf-mobile {
+    display: inline-flex;
+  }
+  .geo-app .tv-ch-jump {
+    margin: 0;
+    height: 34px;
+    min-height: 34px;
+    padding: 0 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .geo-app .tv-ch-jump input {
+    width: 40px;
+    height: 24px;
+    line-height: 24px;
+    padding: 0;
+    font-size: 16px;
+    text-align: center;
+  }
+  .geo-app .geo-now {
+    height: 32px;
+    padding: 0 9px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  /* Row 2 View Mode Tabs: all 5 tabs (TV, Multi-Cam, Guide, Map, Recaps) fit cleanly without right-edge clipping */
+  .geo-app .geo-header-one .geo-tabs {
+    width: 100%;
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 4px;
+    overflow-x: auto;
+    touch-action: pan-x;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    padding-bottom: 0;
+  }
+  .geo-app .geo-header-one .geo-tabs .geo-btn {
+    flex: 1 0 auto;
+    min-height: 36px;
+    padding: 6px 7px;
+    font-size: 11.5px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    text-align: center;
+  }
+
   /* Prevent iOS Safari auto-zoom on form inputs */
   .geo-ask input,
   .epg-search,
   .mc-select {
     font-size: 16px;
   }
-  .tv-ch-jump input {
-    font-size: 14px;
-    width: 44px;
-  }
 
-  /* 3D Camera Controls tucked cleanly under top-right LIVE/Companion row */
-  .sims-3d-controls {
-    top: 40px;
-    bottom: auto;
-    right: 8px;
-    padding: 3px 5px;
-    gap: 2px;
-  }
-  .sims-3d-badge {
-    display: none;
-  }
-  .sims-3d-btn {
-    font-size: 10.5px;
-    padding: 4px 7px;
-  }
-
-  /* Top-of-stage badges: single crisp non-overlapping row */
+  /* Sleek unobstructed Mobile Stage HUD: tappable top-left Resident Pill + top-right Sound/Companion + bottom-right Camera Pill */
   .geo-app .tv-video-topline {
-    top: 8px;
-    left: 8px;
-    gap: 4px;
-    max-width: calc(100% - 210px);
+    top: 10px;
+    left: 10px;
+    gap: 6px;
+    max-width: calc(100% - 158px);
+    pointer-events: auto;
+    cursor: pointer;
+    background: rgba(10, 13, 18, 0.82);
+    border: 1px solid rgba(216, 255, 62, 0.28);
+    border-radius: 999px;
+    padding: 5px 11px 5px 9px;
+    backdrop-filter: blur(8px);
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.42);
+    transition: transform 110ms ease-out, border-color 140ms ease;
+  }
+  .geo-app .tv-video-topline:active {
+    transform: scale(0.96);
+    border-color: var(--accent, #d8ff3e);
   }
   .geo-app .tv-video-topline .onair {
-    white-space: nowrap;
-    font-size: 9.5px;
-    padding: 3px 7px;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    backdrop-filter: none;
   }
-  .geo-app .tv-video-topline .np-ch,
-  .geo-app .tv-video-topline .np-name,
+  .geo-app .tv-video-topline .onair-lbl,
   .geo-app .tv-video-topline .np-show {
     display: none;
   }
-  .geo-app .tv-stream-meta {
-    top: 8px;
-    right: 8px;
-    gap: 4px;
+  .geo-app .tv-video-topline .np-ch {
+    display: inline-flex;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    font-size: 10.5px;
+    font-weight: 800;
   }
-  .geo-app .tv-stream-meta .meta-chip {
-    font-size: 10px;
-    padding: 3px 7px;
+  .geo-app .tv-video-topline .np-name {
+    display: inline;
+    font-size: 12.5px;
+    font-weight: 700;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
-  /* Compact Sticky Bottom Card (~96px tall) showing ALL key non-episode info */
-  .tv-sticky-card {
-    padding: 8px max(10px, env(safe-area-inset-right)) max(9px, env(safe-area-inset-bottom)) max(10px, env(safe-area-inset-left));
-    gap: 9px;
-    height: var(--mobile-dock-h);
-    overflow: hidden;
+  .geo-app .tv-stream-meta {
+    top: 10px;
+    right: 10px;
+    gap: 5px;
   }
-  .tv-sticky-card .tv-chyron-avatar {
-    width: 36px;
-    height: 36px;
+  .geo-app .tv-stream-meta .tv-live-uptime-chip,
+  .geo-app .tv-stream-meta .tv-viewer-count-chip {
+    display: none;
+  }
+  .geo-app .tv-stream-meta .tv-mobile-audio-chip {
+    display: inline-flex !important;
+    pointer-events: auto !important;
+    cursor: pointer;
+    min-height: 30px;
+    min-width: 32px;
+    justify-content: center;
+    padding: 4px 8px;
     font-size: 12px;
+    transition: transform 110ms ease-out;
   }
-  .tv-sticky-body {
-    gap: 2px;
+  .geo-app .tv-stream-meta .tv-mobile-audio-chip.active {
+    border-color: var(--accent, #d8ff3e);
+    color: var(--accent, #d8ff3e);
   }
-  .tv-sticky-top {
-    gap: 4px 6px;
-    flex-wrap: nowrap;
-    overflow: hidden;
-  }
-  .tv-sticky-top .ch-pill {
-    font-size: 10px;
-    padding: 1px 5px;
-  }
-  .tv-sticky-top .name {
-    font-size: 14.5px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .tv-sticky-top .role {
-    display: none;
-  }
-  .tv-sticky-top .town {
-    font-size: 10.5px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .tv-sticky-sub {
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 1px;
+  .geo-app .tv-stream-meta .tv-companion-chip {
+    min-height: 30px;
+    padding: 4px 10px;
     font-size: 11px;
+    font-weight: 600;
+    border-color: rgba(216, 255, 62, 0.34);
+    background: rgba(10, 13, 18, 0.84);
+    transition: transform 110ms ease-out;
   }
-  .tv-sticky-sub .sep {
+  .geo-app .tv-stream-meta .tv-mobile-audio-chip:active,
+  .geo-app .tv-stream-meta .tv-companion-chip:active {
+    transform: scale(0.95);
+  }
+
+  /* Hide 12-icon desktop hover strip on mobile so 3D scene stays clean */
+  .geo-app .tv-video-controls {
+    display: none !important;
+  }
+
+  /* Tuck compact 3D Camera Preset Pill into bottom-right safe area (pinch-to-zoom handles zoom natively) */
+  .sims-3d-controls {
+    top: auto;
+    bottom: max(12px, calc(env(safe-area-inset-bottom, 0px) + 10px));
+    right: max(10px, env(safe-area-inset-right, 0px));
+    padding: 4px 6px;
+    gap: 2px;
+    background: rgba(10, 13, 18, 0.84);
+    border-color: rgba(255, 255, 255, 0.16);
+  }
+  .sims-3d-badge,
+  .sims-3d-zoom-btn {
     display: none;
   }
-  .tv-sticky-sub .loc,
-  .tv-sticky-sub .act,
-  .tv-sticky-sub .ev {
-    width: 100%;
+  .sims-3d-btn {
+    font-size: 11.5px;
+    min-height: 30px;
+    padding: 5px 10px;
   }
-  .tv-sticky-cta {
-    font-size: 10.5px;
-    padding: 5px 9px;
+
+  .tv-lower-wrap {
+    bottom: max(54px, calc(env(safe-area-inset-bottom, 0px) + 50px));
+    left: 10px;
+    right: 10px;
+  }
+  .tv-captions {
+    max-width: 100%;
+  }
+
+  /* Native Rounded Bottom Sheet for Companion Panel on Mobile */
+  .geo-app .tv-drawer-backdrop {
+    display: block;
+    position: fixed;
+    inset: 0;
+    z-index: 608;
+    background: rgba(4, 6, 10, 0.46);
+    backdrop-filter: blur(2px);
+  }
+  .geo-app .tv-drawer {
+    position: fixed;
+    left: 0;
+    right: 0;
+    top: auto;
+    bottom: 0;
+    height: min(72dvh, calc(100dvh - 86px));
+    z-index: 615;
+    border-left: 0;
+    border-top: 1px solid rgba(216, 255, 62, 0.34);
+    border-radius: 18px 18px 0 0;
+    box-shadow: 0 -18px 48px rgba(0, 0, 0, 0.78);
+    overflow: hidden;
+  }
+  .geo-app .tv-drawer-grabber {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    padding: 8px 0 4px;
+    background: #101316;
+    cursor: pointer;
+  }
+  .geo-app .tv-drawer-grabber span {
+    width: 38px;
+    height: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.24);
+  }
+  .geo-app .tv-drawer-collapse .collapse-desktop {
+    display: none;
+  }
+  .geo-app .tv-drawer-collapse .collapse-mobile {
+    display: inline;
+    font-size: 14px;
+    font-weight: 700;
+  }
+  .tv-drawer .geo-panel-scroll {
+    padding-bottom: max(24px, calc(16px + env(safe-area-inset-bottom, 0px)));
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
   }
 
   /* Single-column Multi-Cam wall on phones */
@@ -2749,6 +3000,7 @@ html[data-reduce-motion='1'] .tv-bumper-overlay {
     grid-template-columns: 1fr;
     padding: 10px;
     gap: 10px;
+    overscroll-behavior: contain;
   }
   .mc-actions .geo-btn:nth-child(1),
   .mc-actions .geo-btn:nth-child(2) {
@@ -2780,6 +3032,7 @@ html[data-reduce-motion='1'] .tv-bumper-overlay {
     grid-column: 1 / -1;
     flex-wrap: nowrap;
     overflow-x: auto;
+    touch-action: pan-x;
     -webkit-overflow-scrolling: touch;
     scrollbar-width: none;
     padding-bottom: 2px;
@@ -2789,7 +3042,7 @@ html[data-reduce-motion='1'] .tv-bumper-overlay {
   }
   .epg-pills .geo-btn {
     flex: 0 0 auto;
-    min-height: 34px;
+    min-height: 36px;
   }
   .epg-meta {
     flex-wrap: wrap;
@@ -2798,11 +3051,12 @@ html[data-reduce-motion='1'] .tv-bumper-overlay {
 
   /* Recaps modal phone sheet */
   .recaps-overlay {
-    padding: max(8px, env(safe-area-inset-top)) 8px max(12px, env(safe-area-inset-bottom));
+    padding: max(8px, env(safe-area-inset-top, 0px)) 8px max(12px, env(safe-area-inset-bottom, 0px));
   }
   .recaps-modal {
     padding: 12px 12px 18px;
     border-radius: 12px;
+    overscroll-behavior: contain;
   }
   .recaps-head {
     margin: -12px -12px 10px;
@@ -2815,31 +3069,26 @@ html[data-reduce-motion='1'] .tv-bumper-overlay {
   }
 }
 
-@media (max-width: 400px) {
+@media (max-width: 380px) {
   .geo-brand h1 {
-    font-size: 14px;
+    font-size: 13.5px;
   }
   .geo-now {
-    padding: 3px 6px;
+    padding: 0 6px;
   }
   .geo-now .time {
     font-size: 11.5px;
   }
-  .tv-ch-jump {
-    padding: 2px 5px;
+  .geo-app .tv-ch-jump {
+    padding: 0 5px;
     font-size: 11px;
   }
-  .tv-ch-jump input {
-    width: 38px;
-    font-size: 12.5px;
+  .geo-app .tv-ch-jump input {
+    width: 34px;
   }
-  .tv-sticky-top .town {
-    display: none;
-  }
-  .tv-sticky-card .tv-chyron-avatar {
-    width: 32px;
-    height: 32px;
+  .geo-app .geo-header-one .geo-tabs .geo-btn {
     font-size: 11px;
+    padding: 6px 5px;
   }
   .tv-tab {
     font-size: 10.5px;
@@ -2850,12 +3099,24 @@ html[data-reduce-motion='1'] .tv-bumper-overlay {
 @media (max-height: 520px) and (orientation: landscape) {
   .geo-app {
     --mobile-header-h: 48px;
-    --mobile-dock-h: 58px;
+    --mobile-dock-h: 0px;
+  }
+  .geo-radar-hud,
+  .tv-pip-map,
+  .tv-pip-restore,
+  .tv-sticky-card,
+  .tv-video-controls {
+    display: none !important;
+  }
+  .geo-app.geo-mode-tv {
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
   }
   .geo-app .geo-header,
   .geo-app .geo-header-one {
     flex-wrap: nowrap;
-    padding: 4px 10px;
+    padding: 4px max(12px, env(safe-area-inset-right, 0px)) 4px max(12px, env(safe-area-inset-left, 0px));
     min-height: 44px;
   }
   .geo-app .geo-header-one .geo-tabs {
@@ -2870,29 +3131,21 @@ html[data-reduce-motion='1'] .tv-bumper-overlay {
     display: none;
   }
   .tv-viewport {
-    height: calc(100dvh - 48px);
-    min-height: 240px;
+    flex: 1 1 0%;
+    min-height: 0;
+    height: auto;
   }
   .sims-3d-controls {
-    top: 8px;
-    right: 220px;
-    bottom: auto;
-  }
-  .tv-sticky-card {
-    min-height: 54px;
-    padding: 6px 12px;
-  }
-  .tv-sticky-sub {
-    flex-direction: row;
-    gap: 8px;
-  }
-  .tv-sticky-sub .ev {
-    display: none;
+    top: auto;
+    bottom: max(10px, env(safe-area-inset-bottom, 0px));
+    right: max(12px, env(safe-area-inset-right, 0px));
   }
   .tv-drawer {
     left: 46%;
     top: 48px;
-    bottom: 58px;
+    bottom: 0;
+    height: auto;
+    border-radius: 0;
     border-left: 1px solid var(--line);
   }
 }
@@ -3005,9 +3258,13 @@ html[data-reduce-motion='1'] .tv-bumper-overlay {
 }
 
 .tv-profile-face {
+  display: block;
   width: 100%;
   height: 100%;
+  aspect-ratio: 1 / 1;
   object-fit: cover;
+  object-position: center 20%;
+  border-radius: 0;
 }
 
 .tv-profile-id {
@@ -3101,4 +3358,701 @@ html[data-reduce-motion='1'] .tv-bumper-overlay {
   background: var(--card-accent, #d8ff3e);
   border-color: var(--card-accent, #d8ff3e);
   color: #090c12;
+}
+
+/* ---------- Realtime Channel Guide Live Grid (lazy-scroll) ---------- */
+.epg-live-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent, #d8ff3e);
+  margin-right: 6px;
+  vertical-align: middle;
+  box-shadow: 0 0 8px var(--accent, #d8ff3e);
+}
+
+.epg-live-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+  gap: 12px;
+  padding: 6px 0 24px;
+}
+
+.epg-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: rgba(16, 20, 29, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  content-visibility: auto;
+  contain-intrinsic-size: 184px;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.epg-card:hover {
+  border-color: var(--card-accent, rgba(216, 255, 62, 0.45));
+}
+
+.epg-card.hot {
+  border-color: rgba(216, 255, 62, 0.45);
+  box-shadow: 0 0 0 1px rgba(216, 255, 62, 0.16) inset;
+}
+
+.epg-card-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+}
+
+.epg-card-id {
+  min-width: 0;
+  flex: 1;
+}
+
+.epg-card-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.epg-state-pill {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #cbd5e1;
+}
+
+.epg-state-pill.hot {
+  background: rgba(216, 255, 62, 0.18);
+  color: var(--accent, #d8ff3e);
+}
+
+.epg-state-pill.walk {
+  background: rgba(56, 189, 248, 0.18);
+  color: #7dd3fc;
+}
+
+.epg-viewers {
+  font-size: 11px;
+  color: var(--accent, #d8ff3e);
+  margin-left: auto;
+}
+
+.epg-card-name {
+  font-size: 15px;
+  font-weight: 700;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 2px;
+}
+
+.epg-card-sub {
+  font-size: 11.5px;
+  color: var(--muted, #94a3b8);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.epg-card-now {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.epg-card-loc {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #e2e8f0;
+}
+
+.epg-card-act {
+  font-size: 12.5px;
+  color: #cbd5e1;
+  line-height: 1.35;
+}
+
+.epg-card-thought {
+  font-size: 11.5px;
+  font-style: italic;
+  color: #94a3b8;
+  line-height: 1.35;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.epg-card-progress {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+  margin-top: 4px;
+}
+
+.epg-card-progress-fill {
+  height: 100%;
+  background: var(--card-accent, #d8ff3e);
+  transition: width 0.5s linear;
+}
+
+.epg-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.epg-card-next {
+  font-size: 11.5px;
+  color: #cbd5e1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.epg-sentinel {
+  display: flex;
+  justify-content: center;
+  padding: 16px 0 32px;
+}
+
+/* ================================================================== */
+/* GTA-Style Real-World GPS Street Radar Mini-Map (SimsStage HUD)     */
+/* ================================================================== */
+.geo-radar-hud {
+  position: absolute;
+  right: 14px;
+  top: 58px;
+  z-index: 525;
+  width: 174px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px;
+  border-radius: 20px;
+  background: rgba(10, 13, 18, 0.88);
+  border: 1px solid rgba(216, 255, 62, 0.30);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+  user-select: none;
+}
+
+.geo-radar-hud.is-collapsed {
+  width: auto;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+}
+
+.geo-radar-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: rgba(10, 13, 18, 0.88);
+  border: 1px solid rgba(216, 255, 62, 0.38);
+  color: var(--accent, #d8ff3e);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5);
+}
+
+.geo-radar-pill:hover {
+  background: rgba(16, 21, 28, 0.95);
+  border-color: var(--accent, #d8ff3e);
+}
+
+.geo-radar-pill-street {
+  font-family: system-ui, -apple-system, sans-serif;
+  color: #e2e8f0;
+  font-weight: 600;
+  max-width: 118px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.geo-radar-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent, #d8ff3e);
+  box-shadow: 0 0 7px var(--accent, #d8ff3e);
+  flex-shrink: 0;
+}
+
+.geo-radar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 1px 5px 0;
+}
+
+.geo-radar-coords {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 9.5px;
+  color: #aeb8c4;
+  letter-spacing: 0.04em;
+}
+
+.geo-radar-toggle {
+  appearance: none;
+  border: 1px solid rgba(216, 255, 62, 0.28);
+  background: rgba(216, 255, 62, 0.10);
+  color: var(--accent, #d8ff3e);
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  padding: 1px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.geo-radar-toggle:hover {
+  background: var(--accent, #d8ff3e);
+  color: #0b0e12;
+}
+
+.geo-radar-screen {
+  position: relative;
+  width: 164px;
+  height: 164px;
+  margin: 0 auto;
+  border-radius: 22px;
+  overflow: hidden;
+}
+
+.geo-radar-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.geo-radar-north {
+  position: absolute;
+  top: 5px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 0 5px;
+  border-radius: 4px;
+  background: rgba(9, 12, 16, 0.88);
+  border: 1px solid rgba(216, 255, 62, 0.35);
+  color: var(--accent, #d8ff3e);
+  font-size: 8.5px;
+  font-weight: 800;
+  line-height: 1.35;
+  pointer-events: none;
+}
+
+.geo-radar-scale {
+  position: absolute;
+  bottom: 5px;
+  right: 7px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(9, 12, 16, 0.78);
+  color: #94a3b8;
+  font-size: 8.5px;
+  pointer-events: none;
+}
+
+.geo-radar-eta {
+  position: absolute;
+  bottom: 5px;
+  left: 6px;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(10, 14, 18, 0.92);
+  border: 1px solid rgba(216, 255, 62, 0.45);
+  color: var(--accent, #d8ff3e);
+  font-size: 8.5px;
+  font-weight: 700;
+  pointer-events: none;
+  max-width: 112px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.geo-radar-tip {
+  position: absolute;
+  top: 22px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(9, 12, 16, 0.95);
+  border: 1px solid var(--accent, #d8ff3e);
+  font-size: 9.5px;
+  white-space: nowrap;
+  pointer-events: none;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.65);
+}
+
+.geo-radar-tip .name {
+  color: #f8fafc;
+  font-weight: 700;
+}
+
+.geo-radar-tip .ch {
+  color: var(--accent, #d8ff3e);
+  font-size: 9px;
+  font-weight: 800;
+}
+
+.geo-radar-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 5px;
+  padding: 1px 3px 1px 5px;
+}
+
+.geo-radar-street {
+  flex: 1;
+  min-width: 0;
+  font-size: 10px;
+  font-weight: 600;
+  color: #e2e8f0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.geo-radar-realbtn {
+  appearance: none;
+  flex-shrink: 0;
+  border: 1px solid rgba(216, 255, 62, 0.36);
+  background: rgba(216, 255, 62, 0.12);
+  color: var(--accent, #d8ff3e);
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.geo-radar-realbtn:hover {
+  background: var(--accent, #d8ff3e);
+  color: #0b0e12;
+}
+
+@media (max-width: 900px) {
+  .geo-radar-hud {
+    right: 8px;
+    top: 114px;
+  }
+}
+
+@media (max-width: 768px) {
+  .geo-radar-hud {
+    display: none !important;
+  }
+}
+
+/* ================================================================== */
+/* Broadcast Storytelling HUD & Multi-Cam Reaction Indicators         */
+/* ================================================================== */
+.mc-card.is-reaction {
+  border-color: rgba(216, 255, 62, 0.52);
+  box-shadow: 0 0 0 1px rgba(216, 255, 62, 0.16) inset;
+}
+
+.mc-livechat-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.36);
+  color: #7dd3fc;
+  white-space: nowrap;
+}
+
+.mc-livechat-pill.is-reaction {
+  background: rgba(216, 255, 62, 0.15);
+  border-color: rgba(216, 255, 62, 0.55);
+  color: var(--accent, #d8ff3e);
+}
+
+.mc-livechat-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #ff4d4f;
+  box-shadow: 0 0 6px #ff4d4f;
+  animation: pulse 1.4s infinite;
+}
+
+.mc-goal-line {
+  font-size: 11px;
+  color: #aeb8c4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mc-goal-line .mono {
+  color: var(--accent, #d8ff3e);
+  font-size: 9.5px;
+  font-weight: 700;
+  margin-right: 4px;
+}
+
+.tv-sticky-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  cursor: pointer;
+}
+
+.tv-sticky-main:focus-visible {
+  outline: 2px solid var(--accent, #d8ff3e);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
+.tv-sticky-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.tv-locate-btn {
+  appearance: none;
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  background: rgba(24, 30, 38, 0.9);
+  color: #e2e8f0;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 5px 10px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
+}
+
+.tv-locate-btn:hover {
+  border-color: var(--accent, #d8ff3e);
+  color: var(--accent, #d8ff3e);
+  background: rgba(216, 255, 62, 0.10);
+}
+
+.tv-energy-chip {
+  font-size: 10px;
+  font-weight: 700;
+  color: #cbd5e1;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  padding: 1px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.tv-arc-chip {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--accent, #d8ff3e);
+  background: rgba(216, 255, 62, 0.10);
+  border: 1px solid rgba(216, 255, 62, 0.28);
+  padding: 1px 8px;
+  border-radius: 999px;
+  max-width: 260px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tv-goal-inline {
+  flex: 0 1 280px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: #aeb8c4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tv-life-card {
+  border: 1px solid rgba(216, 255, 62, 0.24);
+  border-radius: 11px;
+  padding: 11px 12px;
+  background: linear-gradient(145deg, rgba(20, 25, 31, 0.94), rgba(14, 18, 22, 0.94));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.tv-life-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.tv-life-role {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #f4f2ed;
+  margin-top: 2px;
+}
+
+.tv-life-meta {
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: #aeb8c4;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.tv-life-meta b {
+  color: #e2e8f0;
+  font-weight: 600;
+}
+
+.tv-arc-box {
+  border: 1px solid rgba(216, 255, 62, 0.22);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: rgba(216, 255, 62, 0.05);
+}
+
+.tv-arc-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12.5px;
+  color: #f8fafc;
+}
+
+.tv-arc-stage {
+  font-size: 10px;
+  color: var(--accent, #d8ff3e);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.tv-arc-beat {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.42;
+  color: #e2e8f0;
+}
+
+.tv-arc-with {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.tv-arc-bar {
+  height: 3px;
+  border-radius: 99px;
+  background: #1e252c;
+  margin-top: 6px;
+  overflow: hidden;
+}
+
+.tv-arc-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+}
+
+.tv-life-goal {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+  color: #e2e8f0;
+}
+
+.tv-life-goal .lbl {
+  font-size: 9.5px;
+  font-weight: 800;
+  color: var(--accent, #d8ff3e);
+  background: rgba(216, 255, 62, 0.12);
+  padding: 1px 5px;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.tv-life-thought {
+  font-size: 12px;
+  font-style: italic;
+  color: #cbd5e1;
+  border-left: 2px solid rgba(216, 255, 62, 0.45);
+  padding-left: 8px;
+}
+
+@media (max-width: 680px) {
+  .tv-arc-chip,
+  .tv-goal-inline,
+  .tv-energy-chip {
+    display: none;
+  }
+  .tv-locate-btn {
+    padding: 5px 8px;
+    font-size: 10px;
+  }
+}
+
+@media (max-width: 420px) {
+  .tv-locate-btn {
+    padding: 5px 7px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mc-livechat-dot {
+    animation: none !important;
+  }
+}
+
+html[data-reduce-motion='1'] .mc-livechat-dot {
+  animation: none !important;
 }

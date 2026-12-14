@@ -12,18 +12,19 @@ resident's shape is in `stories/cast/life-shapes.md`.
 
 ## What this library covers
 
-The adjacent-home-block audit (`geo/verify:planAudit`) reports six contiguous
-home pairs across four residents. All six are contiguous (`adjacentHomeGaps: 0`,
-`adjacentHomeOverlaps: 0`, `unexplainedHomePairs: 0`), and all are explained by a
-night-duty window. That audit proves the old home-to-home walking artifact is gone.
+The adjacent-home-block audit (`geo/verify:planAudit`) reported six contiguous
+home pairs across four residents before DL-R06 Stage 1; Denise's three-beat night
+raises the count to eight, and Ivy's car/kitchen split raises it to nine. All are
+contiguous (`adjacentHomeGaps: 0`, `adjacentHomeOverlaps: 0`,
+`unexplainedHomePairs: 0`), and all are explained by a night-duty window. That audit proves the old home-to-home walking artifact is gone.
 It does not prove the night is *lived*. These briefs cover the next layer:
 
 | Resident | Idx | Shape | Audit pair(s), raw plan | Viewer blocks, day 36 |
 |---|---|---|---|---|
-| Ivy Curry | 2 | `lifer` | 01:40 → 03:20 | 00:00 work tail, 02:04–03:44 car, then asleep |
+| Ivy Curry | 2 | `lifer` | 01:40 → 02:30, 02:30 → 03:20 | 00:00–01:55 work, 01:59–02:49 car, 02:49–03:39 kitchen, 03:39–06:31 sleep |
 | Etta Leigh | 3 | `carrying_a_number` | 01:00 → 02:50, 02:50 → 05:00, 05:00 → 05:58 | 00:00–05:54 home (bottle/rocking/kitchen), asleep |
 | Sawyer Zimmerman | 4 | `mismatched_gift` | 00:40 → 04:28 | 00:00–04:21 kitchen, asleep, then awake |
-| Denise Glover | 6 | `last_of_it` | 00:00 → 05:40 | 00:00–00:02 work tail, 00:02–10:37 home |
+| Denise Glover | 6 | `last_of_it` | 00:00 → 01:50, 01:50 → 02:50, 02:50 → 05:40 | 00:00–00:02 work tail, 00:02–05:46 chair/boots/ledger, 05:46–10:37 sleep |
 
 System-level briefs cover the four behaviors that audit exposes:
 
@@ -31,6 +32,9 @@ System-level briefs cover the four behaviors that audit exposes:
 - `DL-S2` — a night-duty cause changes the following morning, not only 03:00.
 - `DL-S3` — contiguous home blocks stay contiguous and never become duplicated rows.
 - `DL-S4` — the midnight/pre-dawn seam stops inventing slices and borrowed activities.
+
+DL-S3, DL-S4, DL-S1, DL-R06 (Stage 0 + Stage 1), and DL-R02 are `DONE` as of
+2026-12-11; see `CLAIMS.md` and `stories/work/ledger.md`.
 
 ## Dependency order
 
@@ -93,15 +97,17 @@ resident briefs; S1 must release it before a resident brief starts.
 idx 2 `+15`, idx 3 `-14`, idx 4 `-11`, idx 6 `+2`. Quote both clocks when debugging;
 acceptance below names which one it means.
 
-**The tiny LLM is not configured locally right now.** `port 11435` is closed and
-`.env.local` has no `LLM_API_URL`/`FAST_LLM_API_URL`. `llmConfigured('fast')` is
-therefore false, so `geo/life:pulseResidents` returns `LLM not configured` and
-`geo/verify:verifyDay` cannot produce live ticks. Every brief's required acceptance is
-deterministic and must pass without the model. Where a brief uses the LLM, it says so
-and marks the live check optional/blocked.
+**The tiny LLM is configured locally.** Ollama serves `qwen2.5:3b` at
+`http://127.0.0.1:11435/v1`; `FAST_LLM_API_URL` and `LLM_API_URL` point there, and
+`FAST_LLM_MODEL`/`LLM_MODEL` are `qwen2.5:3b`. `geo/verify:verifyDay` produces live
+ticks; the DL-R02 check at 03:00 returned a real Ivy thought. The contract's 0.5B
+model is installed but returned unparseable JSON on the batched pulse, so the legacy
+3B fast lane is in use. Every brief's required acceptance is deterministic and must
+pass without the model. Where a brief uses the LLM, it says so.
 
 **Which LLM path exists.** The wired path is `pulseResidents` in `convex/geo/life.ts`:
-one batched `chat()` call (from `convex/geo/llm.ts`) produces `thought`, `activity`,
+one batched `chat()` call (from `convex/geo/llm.ts`), with one low-temperature retry
+when the reply is not JSON, produces `thought`, `activity`,
 `mood`, and optional feed text, then `applyPulseBatch` writes `residentState`.
 The per-resident `CHOOSE`/`VOICE` functions in `convex/geo/tinyLlm.ts`
 (`chooseUser`, `voiceUser`, `validateVoice`) exist but have **no production caller**.

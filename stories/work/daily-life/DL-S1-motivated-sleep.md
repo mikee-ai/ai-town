@@ -113,14 +113,10 @@ TMPDIR=/tmp NODE_OPTIONS=--experimental-vm-modules node_modules/.bin/jest \
 node_modules/.bin/tsc -p convex/tsconfig.json --noEmit
 ```
 
-Verified 2026-12-09 on the current code, with the sleep-text change **not** applied:
-the re-seed returned `108`. A raw `residentDay` diff for idx 2, 3 and 4 is **not**
-empty; it shows one changed line per resident, the `agentId`. The
-`jq 'del(.agentId)'` step is required, not cosmetic; after it, the diff is empty for
-all three. `planAudit` reports all five counts at `0`: `weekdayMismatch`,
-`weekendMismatch`, `unexplainedHomePairs`, `adjacentHomeGaps`,
-`adjacentHomeOverlaps`. The re-seed changed the live resident row IDs. Rerun this
-check after the `buildDayPlan` edit.
+Verified 2026-12-11 with the sleep-text change applied: the re-seed returned `108`;
+`planAudit` reports all five counts at `0`; zero `homePairs` end in `asleep again,
+badly`; the Jest suites pass (19 tests at the R06 run); `tsc` exits `0`. A re-seed
+still changes every `agentId`; strip it before comparing rows.
 
 Required:
 

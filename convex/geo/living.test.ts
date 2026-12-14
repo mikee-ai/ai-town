@@ -1,7 +1,9 @@
 import { syncTuneInSession } from './life';
 import { buildFallbackReflection, extractReflectionsFromReply } from './reflect';
-import { baselineVitals, dayOf, effectiveVitals, formatTownTime, inPriorDayWindow, minuteOfDay, positionAt, priorDayWindow, statusAt } from './geometry';
+import { baselineVitals, dayOf, dayScheduleFor, effectiveVitals, formatTownTime, inPriorDayWindow, minuteOfDay, positionAt, priorDayWindow, statusAt } from './geometry';
 import { buildBaselinePersona, buildHome, buildRichSchedules, classifyArchetype } from './schedules';
+import { buildDayPlan, nightDutyFor } from './dayPlan';
+import { roleFor as mirrorRoleFor } from './townsfolk';
 import hubData from '../../data/geo/hubs.json';
 
 describe('Geo living simulation core', () => {
@@ -95,6 +97,44 @@ describe('Geo living simulation core', () => {
     // 10:30 PM
     const lateStatus = statusAt(agent, 22 * 60 + 30, 0);
     expect(lateStatus.state).toBe('at');
+  });
+
+  test('no resident is ever shown walking from a place to itself', () => {
+    for (let idx = 0; idx < 108; idx++) {
+      const home = buildHome(asheville, idx);
+      const archetype = idx % 4 === 0 ? 'evening_service' : idx % 4 === 1 ? 'early_craft' : 'office_day';
+      const sched = buildRichSchedules(asheville, idx, archetype, 'attorney', 'The Rhu', home.homeName);
+      const agent = {
+        idx,
+        day: sched.day,
+        weekendDay: sched.weekendDay,
+        homeName: home.homeName,
+        workplace: 'The Rhu',
+      };
+      for (let day = 0; day < 7; day++) {
+        const stops = dayScheduleFor(agent, day);
+        for (let i = 1; i < stops.length; i++) {
+          const prev = stops[i - 1];
+          const cur = stops[i];
+          if (cur.arrive < prev.depart) {
+            throw new Error(
+              `overlap idx=${idx} day=${day} i=${i}: ${prev.placeId} ${prev.depart}, ${cur.placeId} ${cur.arrive}`,
+            );
+          }
+          if (prev.placeId === cur.placeId && cur.arrive !== prev.depart) {
+            // Same-place blocks must be contiguous: a gap here becomes walking to yourself.
+            throw new Error(
+              `self-walk gap idx=${idx} day=${day} i=${i}: ${prev.placeId} departs ${prev.depart}, ${cur.placeId} arrives ${cur.arrive}`,
+            );
+          }
+          const mid = Math.floor((prev.depart + cur.arrive) / 2);
+          if (mid >= prev.depart && mid < cur.arrive) {
+            const st = statusAt(agent, mid, day);
+            if (st.state === 'walking') expect(st.toName).not.toBe(st.fromName);
+          }
+        }
+      }
+    }
   });
 
   test('weekend schedules differ from weekday schedules', () => {
@@ -292,5 +332,216 @@ describe('Geo living simulation core', () => {
     const fb = buildFallbackReflection(src);
     expect(fb.length).toBeGreaterThanOrEqual(25);
     expect(fb).toContain('The Rhu');
+  });
+
+  test('contiguous home blocks never duplicate a row', () => {
+    for (let idx = 0; idx < 108; idx++) {
+      const home = buildHome(asheville, idx);
+      const archetype = idx % 4 === 0 ? 'evening_service' : idx % 4 === 1 ? 'early_craft' : 'office_day';
+      const sched = buildRichSchedules(asheville, idx, archetype, 'attorney', 'The Rhu', home.homeName);
+      const agent = {
+        idx,
+        day: sched.day,
+        weekendDay: sched.weekendDay,
+        homeName: home.homeName,
+        workplace: 'The Rhu',
+      };
+      for (let day = 0; day < 7; day++) {
+        const stops = dayScheduleFor(agent, day);
+        for (let i = 1; i < stops.length; i++) {
+          const prev = stops[i - 1];
+          const cur = stops[i];
+          if (cur.arrive < prev.depart) {
+            throw new Error(
+              `overlap idx=${idx} day=${day} i=${i}: ${prev.placeId} ${prev.depart}, ${cur.placeId} ${cur.arrive}`,
+            );
+          }
+          if (prev.placeId === cur.placeId) {
+            if (cur.arrive !== prev.depart) {
+              throw new Error(
+                `same-place gap idx=${idx} day=${day} i=${i}: ${prev.placeId} departs ${prev.depart}, ${cur.placeId} arrives ${cur.arrive}`,
+              );
+            }
+            if (prev.activity === cur.activity) {
+              throw new Error(
+                `duplicated row idx=${idx} day=${day} i=${i}: ${prev.placeId} "${prev.activity}"`,
+              );
+            }
+          }
+        }
+      }
+    }
+  });
+
+  test('townsfolk mirror gives Ivy the live cafe role', () => {
+    expect(mirrorRoleFor(asheville, 2)).toEqual({
+      role: 'café manager at Over Easy Cafe',
+      workplace: 'Over Easy Cafe',
+      officeWorker: false,
+    });
+  });
+
+  test('Ivy keeps the car and kitchen beats before a lifer sleep', () => {
+    const home = buildHome(asheville, 2);
+    const role = 'café manager at Over Easy Cafe';
+    const plan = buildDayPlan({
+      hub: asheville,
+      idx: 2,
+      archetype: classifyArchetype(role, [], 2),
+      role,
+      workplace: 'Over Easy Cafe',
+      homeName: home.homeName,
+      isWeekend: false,
+    });
+    const sleepText = 'asleep in the chair with the radio still on';
+    const sleepAt = plan.day.findIndex((s) => s.activity === sleepText);
+    expect(sleepAt).toBeGreaterThanOrEqual(2);
+    const beats = plan.day.slice(sleepAt - 2, sleepAt);
+    expect(beats.map((s) => s.kind)).toEqual(['home', 'home']);
+    expect(beats[0].activity).toBe('in the car outside the house, radio on, not going in');
+    expect(beats[1].activity).toBe('at the kitchen table with her coat on, listening to the fridge');
+    expect([beats[0].arrive, beats[0].depart, beats[1].arrive, beats[1].depart, plan.day[sleepAt].arrive]).toEqual([
+      100, 150, 150, 200, 200,
+    ]);
+    expect(nightDutyFor(2)?.cause).toBe('closed up and has not gone home yet');
+    expect(nightDutyFor(2)?.cause).not.toContain('bar');
+
+    const agent = {
+      idx: 2,
+      day: plan.day,
+      weekendDay: plan.weekendDay,
+      homeName: home.homeName,
+      workplace: 'Over Easy Cafe',
+    };
+    for (let day = 0; day < 7; day++) {
+      const stops = dayScheduleFor(agent, day);
+      for (let i = 1; i < stops.length; i++) {
+        const prev = stops[i - 1];
+        const cur = stops[i];
+        expect(cur.arrive).toBeGreaterThanOrEqual(prev.depart);
+        if (prev.placeId === cur.placeId) {
+          expect(cur.arrive).toBe(prev.depart);
+          expect(prev.activity).not.toBe(cur.activity);
+        }
+      }
+    }
+
+    const shifted = dayScheduleFor(agent, 36);
+    const firstHome = shifted.find((s) => s.kind === 'home');
+    expect(firstHome?.arrive).toBe(104);
+    expect(firstHome?.depart).toBe(154);
+    expect(shifted.find((s) => s.activity === sleepText)?.arrive).toBe(204);
+    for (let m = 0; m < 130; m++) {
+      const st = statusAt(agent, m, 36);
+      expect(
+        st.state === 'home' && typeof st.activity === 'string' && /^asleep/.test(st.activity),
+      ).toBe(false);
+    }
+  });
+
+  test('Denise keeps three home beats before the last_of_it sleep', () => {
+    const home = buildHome(asheville, 6);
+    const plan = buildDayPlan({
+      hub: asheville,
+      idx: 6,
+      archetype: classifyArchetype('shopkeeper at Lola Salon & Gallery', [], 6),
+      role: 'shopkeeper at Lola Salon & Gallery',
+      workplace: 'Lola Salon & Gallery',
+      homeName: home.homeName,
+      isWeekend: false,
+    });
+    const sleepText = 'asleep with her boots off, the ledger on the floor';
+    const sleepAt = plan.day.findIndex((s) => s.activity === sleepText);
+    expect(sleepAt).toBeGreaterThanOrEqual(3);
+    const beats = plan.day.slice(sleepAt - 3, sleepAt);
+    expect(beats.map((s) => s.kind)).toEqual(['home', 'home', 'home']);
+    expect(beats[0].activity).toBe('awake in the chair, boots still on, the house dark except the kitchen');
+    expect(beats[1].activity).toBe('boots by the door, lunch packed, the second job starts at six');
+    expect(beats[2].activity).toBe('awake in the chair, the ledger open to the column that does not add up');
+    expect(beats[0].arrive).toBe(0);
+    expect(beats[1].arrive).toBe(110);
+    expect(beats[2].arrive).toBe(170);
+    expect(plan.day[sleepAt].arrive).toBe(340);
+    expect(plan.day[sleepAt].depart).toBeGreaterThan(340);
+
+    const agent = {
+      idx: 6,
+      day: plan.day,
+      weekendDay: plan.weekendDay,
+      homeName: home.homeName,
+      workplace: 'Lola Salon & Gallery',
+    };
+    const shifted = dayScheduleFor(agent, 36);
+    const firstHome = shifted.find((s) => s.kind === 'home');
+    expect(firstHome?.arrive).toBe(0);
+    expect(firstHome?.depart).toBe(114);
+    expect(shifted.find((s) => s.activity === sleepText)?.arrive).toBe(344);
+  });
+
+  test('night duty sleep is shape-specific, never generic', () => {
+    const seen = new Set<string>();
+    for (let idx = 0; idx < 7; idx++) {
+      const home = buildHome(asheville, idx);
+      const archetype = idx % 4 === 0 ? 'evening_service' : idx % 4 === 1 ? 'early_craft' : 'office_day';
+      const sched = buildRichSchedules(asheville, idx, archetype, 'attorney', 'The Rhu', home.homeName);
+      const sleep = sched.day.find((s) => /^asleep/.test(s.activity ?? ''));
+      expect(sleep).toBeDefined();
+      const text = sleep!.activity!;
+      expect(text).not.toBe('asleep again, badly');
+      seen.add(text);
+    }
+    expect(seen.size).toBe(7);
+  });
+
+  test('midnight continues the previous day\'s last block', () => {
+    for (let idx = 0; idx < 108; idx++) {
+      const home = buildHome(asheville, idx);
+      const archetype = idx % 4 === 0 ? 'evening_service' : idx % 4 === 1 ? 'early_craft' : 'office_day';
+      const sched = buildRichSchedules(asheville, idx, archetype, 'attorney', 'The Rhu', home.homeName);
+      const agent = {
+        idx,
+        day: sched.day,
+        weekendDay: sched.weekendDay,
+        homeName: home.homeName,
+        workplace: 'The Rhu',
+      };
+      for (let day = 1; day < 7; day++) {
+        const raw = day % 7 >= 5 ? (agent.weekendDay ?? agent.day) : agent.day;
+        // The equality is about a day whose previous block is at home. A synthetic
+        // evening-service day ends at work, so there is no home block to carry.
+        if (!raw[0] || raw[0].arrive === 0 || raw[raw.length - 1]?.kind !== 'home') continue;
+        const shape = (s: ReturnType<typeof statusAt>) => ({
+          state: s.state,
+          placeName: 'placeName' in s ? s.placeName : undefined,
+          activity: 'activity' in s ? s.activity : undefined,
+        });
+        expect(shape(statusAt(agent, 0, day))).toEqual(shape(statusAt(agent, 1425, day)));
+      }
+    }
+
+    // The old first-home branch made the first duty activity leak back to midnight.
+    const home = buildHome(asheville, 2);
+    const sched = buildRichSchedules(asheville, 2, 'office_day', 'attorney', 'The Rhu', home.homeName);
+    const agent = { idx: 2, day: sched.day, weekendDay: sched.weekendDay, homeName: home.homeName, workplace: 'The Rhu' };
+    for (let m = 0; m < 30; m++) {
+      const st = statusAt(agent, m, 36);
+      expect(
+        st.state === 'home' && typeof st.activity === 'string' && /^asleep/.test(st.activity),
+      ).toBe(false);
+    }
+  });
+
+  test('adjacent home pairs in the persisted plan never repeat an activity', () => {
+    for (let idx = 0; idx < 7; idx++) {
+      const home = buildHome(asheville, idx);
+      const archetype = idx % 4 === 0 ? 'evening_service' : idx % 4 === 1 ? 'early_craft' : 'office_day';
+      const sched = buildRichSchedules(asheville, idx, archetype, 'attorney', 'The Rhu', home.homeName);
+      const day = sched.day;
+      for (let i = 1; i < day.length; i++) {
+        if (day[i - 1].kind === 'home' && day[i].kind === 'home') {
+          expect(day[i - 1].activity).not.toBe(day[i].activity);
+        }
+      }
+    }
   });
 });

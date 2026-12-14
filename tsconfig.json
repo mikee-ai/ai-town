@@ -25,5 +25,7 @@
     }
   },
   "include": ["**/*.ts", "**/*.tsx", "**/*.js", "postcss.config.js"],
-  "exclude": ["node_modules"]
+  // Test files are typechecked by jest (ts-jest) when they run; they are kept
+  // out of the app build so the production typecheck only covers shipped code.
+  "exclude": ["node_modules", "dist", "scripts", "**/*.test.ts", "**/*.test.tsx"]
 }

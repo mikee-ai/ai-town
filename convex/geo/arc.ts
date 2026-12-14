@@ -20,7 +20,8 @@ import { internalAction, internalMutation, internalQuery, query } from '../_gene
 import { Doc } from '../_generated/dataModel';
 import { chat, llmConfigured, parseJsonBlock } from './llm';
 import { KnownNames, stripUnknownSentences } from './names';
-import { easternMinute } from './sim';
+import { currentSimMinute } from './sim';
+import { parkCast } from './intent';
 import {
   ARC_STAGES,
   ArcKind,
@@ -185,29 +186,36 @@ type Grounding = {
 /* ------------------------------------------------------- beat composition */
 
 
+/**
+ * Where a beat happens. One helper for both the beat text and the intent that
+ * moves the cast, so the words and the bodies can never name different places.
+ */
+function beatPlace(g: Grounding, kind: ArcKind): string {
+  if (kind === 'career') return g.a?.workplace ?? '';
+  if (kind === 'community' && g.a && g.hub) {
+    return (
+      residentPlaceForKinds(g.a, g.hub, COMMUNITY_PLACE_KINDS) ??
+      g.a.favoritePlaceName ??
+      g.a.workplace ??
+      g.hub.city
+    );
+  }
+  if (kind === 'wellness' && g.a && g.hub) {
+    return (
+      residentPlaceForKinds(g.a, g.hub, WELLNESS_PLACE_KINDS) ??
+      g.a.favoritePlaceName ??
+      g.a.workplace ??
+      g.hub.city
+    );
+  }
+  return g.b?.favoritePlaceName ?? g.a?.favoritePlaceName ?? g.a?.workplace ?? g.hub?.city ?? '';
+}
+
 function fallbackBeat(g: Grounding): string {
   const kind = isArcKind(g.arc.kind) ? g.arc.kind : 'career';
   const aFirst = g.a?.name.split(' ')[0] ?? g.arc.aName.split(' ')[0];
   const bFirst = g.b?.name.split(' ')[0] ?? g.arc.bName ?? null;
-  let place = '';
-  if (kind === 'career') {
-    place = g.a?.workplace ?? '';
-  } else if (kind === 'community' && g.a && g.hub) {
-    place =
-      residentPlaceForKinds(g.a, g.hub, COMMUNITY_PLACE_KINDS) ??
-      g.a.favoritePlaceName ??
-      g.a.workplace ??
-      g.hub.city;
-  } else if (kind === 'wellness' && g.a && g.hub) {
-    place =
-      residentPlaceForKinds(g.a, g.hub, WELLNESS_PLACE_KINDS) ??
-      g.a.favoritePlaceName ??
-      g.a.workplace ??
-      g.hub.city;
-  } else {
-    place = g.b?.favoritePlaceName ?? g.a?.favoritePlaceName ?? g.a?.workplace ?? g.hub?.city ?? '';
-  }
-  return templateBeat(kind, g.arc.stage, aFirst, bFirst, place);
+  return templateBeat(kind, g.arc.stage, aFirst, bFirst, beatPlace(g, kind));
 }
 
 async function composeBeat(
@@ -601,22 +609,62 @@ async function seedArcs(ctx: any, now: number) {
   return seeded;
 }
 
+/** The consequence half of an arc beat: park both participants at the venue. */
+async function parkArcCast(
+  ctx: any,
+  arc: ArcDoc,
+  label: string,
+  venue: { name: string; id?: string; kind?: string } | undefined,
+  simMin: number,
+  now: number,
+) {
+  if (!venue) return;
+  const cast =
+    arc.bIdx != null
+      ? [
+          { hubSlug: arc.hubSlug, idx: arc.aIdx },
+          { hubSlug: arc.hubSlug, idx: arc.bIdx },
+        ]
+      : [{ hubSlug: arc.hubSlug, idx: arc.aIdx }];
+  await parkCast(ctx, {
+    cast,
+    kind: 'arc-beat',
+    venue,
+    reason: `${arc.title} — ${label}`,
+    sourceId: String(arc._id),
+    simMinute: simMin,
+    now,
+  });
+}
+
 export const applyTick = internalMutation({
   args: {
-    beats: v.array(v.object({ arcId: v.id('geoArcs'), beat: v.string() })),
+    beats: v.array(
+      v.object({
+        arcId: v.id('geoArcs'),
+        beat: v.string(),
+        /** The venue the beat text names, resolved from real hub places. */
+        place: v.optional(v.string()),
+        placeId: v.optional(v.string()),
+        placeKind: v.optional(v.string()),
+      }),
+    ),
   },
   handler: async (ctx, args) => {
     const now = Date.now();
-    const simMin = easternMinute(now);
-    for (const { arcId, beat } of args.beats) {
+    // The same clock the screen renders: an anchored town must move people at its own minute.
+    const simMin = await currentSimMinute(ctx, now);
+    for (const { arcId, beat, place, placeId, placeKind } of args.beats) {
       const arc = await ctx.db.get(arcId);
       if (!arc || arc.status !== 'active') continue;
       const stages = ARC_STAGES[isArcKind(arc.kind) ? arc.kind : 'career'];
       // Resolve any beat that never made it into a conversation.
       await resolveStaleBeat(ctx, arc, simMin, now);
       const nextStage = arc.stage + 1;
+      const venue = place ? { name: place, id: placeId, kind: placeKind } : undefined;
       if (nextStage >= stages.length) {
         await completeArc(ctx, arc, beat, simMin, now);
+        await parkArcCast(ctx, arc, 'finale', venue, simMin, now);
       } else {
         await ctx.db.patch(arc._id, {
           stage: nextStage,
@@ -626,6 +674,7 @@ export const applyTick = internalMutation({
           progress: arcProgress(nextStage, stages.length),
           lastAdvancedAt: now,
         });
+        await parkArcCast(ctx, arc, stages[nextStage], venue, simMin, now);
       }
     }
     const seeded = await seedArcs(ctx, now);
@@ -637,9 +686,26 @@ export const tick = internalAction({
   args: {},
   handler: async (ctx): Promise<{ advanced: number; seeded: number }> => {
     const batch = await ctx.runQuery(internal.geo.arc.dueArcs, {});
-    const beats: { arcId: Doc<'geoArcs'>['_id']; beat: string }[] = [];
+    const beats: {
+      arcId: Doc<'geoArcs'>['_id'];
+      beat: string;
+      place?: string;
+      placeId?: string;
+      placeKind?: string;
+    }[] = [];
     for (const g of batch.grounding) {
-      beats.push({ arcId: g.arc._id, beat: await composeBeat(g, ctx) });
+      const kind = isArcKind(g.arc.kind) ? g.arc.kind : 'career';
+      const placeName = beatPlace(g, kind);
+      // Only a real hub place can host the cast: a bare city name has no coordinates,
+      // and `positionAt` would fall back to home while the card claimed the city.
+      const place = placeName ? g.hub?.places.find((p) => p.name === placeName) : undefined;
+      beats.push({
+        arcId: g.arc._id,
+        beat: await composeBeat(g, ctx),
+        ...(place ? { place: place.name } : {}),
+        ...(place?.id ? { placeId: place.id } : {}),
+        ...(place?.kind ? { placeKind: place.kind } : {}),
+      });
     }
     const res = await ctx.runMutation(internal.geo.arc.applyTick, { beats });
     return { advanced: beats.length, seeded: res.seeded };

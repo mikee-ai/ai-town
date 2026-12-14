@@ -30,6 +30,7 @@ import {
   type CommunityResidentLike,
   type CommunityThreadLike,
 } from './communityLogic';
+import type { Id, TableNames } from '../_generated/dataModel';
 import { deriveVoiceProfile } from './groundedPresenceLogic';
 import {
   canApproveDraft,
@@ -88,18 +89,18 @@ const INDEXES: Record<string, Record<string, string[]>> = {
   },
 };
 
-class FakeQuery {
+class FakeQuery<TableName extends TableNames> {
   private predicates: Array<(doc: Doc) => boolean> = [];
   private sortFields: string[] = [];
   private dir: 1 | -1 = 1;
 
   constructor(
     private readonly db: FakeDb,
-    private readonly table: string,
+    private readonly table: TableName,
   ) {}
 
-  withIndex(name: string, build?: (q: any) => any) {
-    this.sortFields = INDEXES[this.table]?.[name] ?? [];
+  withIndex(name: PropertyKey, build?: (q: any) => any) {
+    this.sortFields = INDEXES[this.table]?.[String(name)] ?? [];
     if (build) {
       const builder = {
         eq: (field: string, val: unknown) => {
@@ -139,7 +140,7 @@ class FakeQuery {
     return this;
   }
 
-  private rows(): Doc[] {
+  private stored(): Doc[] {
     let rows = [...(this.db.tables[this.table] ?? [])];
     rows = rows.filter((d) => this.predicates.every((p) => p(d)));
     const fields = this.sortFields.length > 0 ? this.sortFields : ['_id'];
@@ -158,22 +159,48 @@ class FakeQuery {
     return rows;
   }
 
-  collect() {
+  /** Convex brands every stored id by table; the fake mints strings, so brand at the seam. */
+  private rows(): Array<Record<string, any> & { _id: Id<TableName> }> {
+    return this.stored() as unknown as Array<Record<string, any> & { _id: Id<TableName> }>;
+  }
+
+  async collect() {
     return this.rows();
   }
 
-  take(n: number) {
+  async take(n: number) {
     return this.rows().slice(0, Math.max(0, n));
   }
 
-  first() {
+  async first() {
     return this.rows()[0] ?? null;
   }
 
-  unique() {
+  async unique() {
     const rows = this.rows();
     if (rows.length > 1) throw new Error(`unique() found ${rows.length} rows in ${this.table}`);
     return rows[0] ?? null;
+  }
+
+  fullTableScan() {
+    this.sortFields = ['_id'];
+    return this;
+  }
+
+  withSearchIndex(name: PropertyKey, build?: (q: any) => any) {
+    return this.withIndex(name, build);
+  }
+
+  async paginate(opts: { numItems: number; cursor?: string | null }) {
+    const start = opts.cursor ? Number(opts.cursor) : 0;
+    const rows = this.rows();
+    const page = rows.slice(start, start + opts.numItems);
+    const next = start + page.length;
+    return { page, isDone: next >= rows.length, continueCursor: String(next) };
+  }
+
+  async *[Symbol.asyncIterator]() {
+    for (const row of this.rows()) yield row;
   }
 }
 
@@ -182,19 +209,26 @@ class FakeDb {
   readonly indexes = INDEXES;
   private seq = 0;
 
-  query(table: string) {
+  query<TableName extends TableNames>(table: TableName) {
     if (!this.tables[table]) this.tables[table] = [];
     return new FakeQuery(this, table);
   }
 
-  insert(table: string, doc: Record<string, any>) {
+  async insert<TableName extends TableNames>(
+    table: TableName,
+    doc: Record<string, any>,
+  ): Promise<Id<TableName>> {
     if (!this.tables[table]) this.tables[table] = [];
     const id = `${table}:${++this.seq}`;
     this.tables[table].push({ ...doc, _id: id });
-    return id;
+    // Convex brands ids at runtime; the fake mints its own, so this is the one seam.
+    return id as Id<TableName>;
   }
 
-  patch(id: string, patch: Record<string, any>) {
+  async patch<TableName extends TableNames>(
+    id: Id<TableName>,
+    patch: Record<string, any>,
+  ): Promise<void> {
     for (const rows of Object.values(this.tables)) {
       const hit = rows.find((d) => d._id === id);
       if (hit) {
@@ -205,7 +239,7 @@ class FakeDb {
     throw new Error(`patch: ${id} not found`);
   }
 
-  get(id: string) {
+  async get<TableName extends TableNames>(id: Id<TableName>): Promise<Record<string, any> | null> {
     for (const rows of Object.values(this.tables)) {
       const hit = rows.find((d) => d._id === id);
       if (hit) return hit;
@@ -213,9 +247,40 @@ class FakeDb {
     return null;
   }
 
-  normalizeId(table: string, id: string) {
+  async replace<TableName extends TableNames>(id: Id<TableName>, doc: Record<string, any>) {
+    const hit = this.find(id);
+    for (const key of Object.keys(hit)) {
+      if (key !== '_id' && key !== '_creationTime') delete hit[key];
+    }
+    Object.assign(hit, doc);
+  }
+
+  async delete<TableName extends TableNames>(id: Id<TableName>) {
+    for (const rows of Object.values(this.tables)) {
+      const i = rows.findIndex((d) => d._id === id);
+      if (i >= 0) {
+        rows.splice(i, 1);
+        return;
+      }
+    }
+    throw new Error(`delete: ${id} not found`);
+  }
+
+  get system(): never {
+    throw new Error('FakeDb.system is not implemented: tests only use app tables');
+  }
+
+  private find(id: string): Doc {
+    for (const rows of Object.values(this.tables)) {
+      const hit = rows.find((d) => d._id === id);
+      if (hit) return hit;
+    }
+    throw new Error(`doc not found: ${id}`);
+  }
+
+  normalizeId<TableName extends TableNames>(table: TableName, id: string): Id<TableName> | null {
     const hit = (this.tables[table] ?? []).find((d) => d._id === id);
-    return hit ? id : null;
+    return hit ? (id as Id<TableName>) : null;
   }
 
   dump(table: string): Doc[] {
@@ -284,10 +349,10 @@ function withVoiceCasing(text: string, channelNumber: number): string {
     : text;
 }
 
-function seedBase(db: FakeDb) {
-  db.insert('hubs', { slug: 'dilworth', name: 'Charlotte (Dilworth)', order: 3, state: 'NC' });
-  db.insert('hubs', { slug: 'asheville', name: 'Asheville', order: 1, state: 'NC' });
-  db.insert('townsfolk', {
+async function seedBase(db: FakeDb) {
+  await db.insert('hubs', { slug: 'dilworth', name: 'Charlotte (Dilworth)', order: 3, state: 'NC' });
+  await db.insert('hubs', { slug: 'asheville', name: 'Asheville', order: 1, state: 'NC' });
+  await db.insert('townsfolk', {
     hubSlug: 'dilworth',
     hubName: 'Charlotte (Dilworth)',
     idx: 0,
@@ -300,7 +365,7 @@ function seedBase(db: FakeDb) {
     traits: ['curious', 'neighborly'],
     persona: { characterfile: { bio: [], lore: [], knowledge: [], style: { all: [], chat: [] } } },
   });
-  db.insert('townsfolk', {
+  await db.insert('townsfolk', {
     hubSlug: 'asheville',
     hubName: 'Asheville',
     idx: 0,
@@ -1120,9 +1185,9 @@ describe('Community Desk matching + drafting rules', () => {
 describe('Community Desk Convex handlers', () => {
   let db: FakeDb;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     db = new FakeDb();
-    seedBase(db);
+    await seedBase(db);
   });
 
   test('seedOutlets inserts the registry, re-seeds without clobbering the operator toggle', async () => {
@@ -1132,7 +1197,7 @@ describe('Community Desk Convex handlers', () => {
       .dump('communityOutlets')
       .find((o) => o.slug === 'charlotte-observer');
     expect(row.name).toBe('Charlotte Observer');
-    db.patch(row._id, { enabled: false });
+    await db.patch(row._id, { enabled: false });
 
     const second = await communityHandlers.seedOutlets(db, { nowMs: NOW + 1000 });
     expect(second.inserted).toBe(0);
@@ -1193,7 +1258,7 @@ describe('Community Desk Convex handlers', () => {
     const outletDoc: any = db
       .dump('communityOutlets')
       .find((o) => o.slug === 'mountain-xpress');
-    const threadDocId = db.insert('communityThreads', {
+    const threadDocId = await db.insert('communityThreads', {
       externalId: 'https://mountainx.com/news/river-flood-repair',
       outletSlug: 'mountain-xpress',
       outletName: 'Mountain Xpress',
@@ -1211,7 +1276,7 @@ describe('Community Desk Convex handlers', () => {
 
     const draftText =
       'I live in Asheville and drive Riverside Drive most mornings, so the river flood repair is not abstract to me. As a nurse, I care about whether the clinic route stays open during the next storm. What is the first fix residents will actually see?';
-    const draftId = db.insert('communityDrafts', {
+    const draftId = await db.insert('communityDrafts', {
       draftKey: '110:https://mountainx.com/news/river-flood-repair',
       threadExternalId: 'https://mountainx.com/news/river-flood-repair',
       threadTitle: 'Asheville approves river flood repair plan for Riverside Drive',
@@ -1248,7 +1313,7 @@ describe('Community Desk Convex handlers', () => {
     expect(db.dump('stalwartOutbox')[0].fromAddress).toBe('ch0110@aitown.tv');
     expect(db.dump('stalwartOutbox')[0].body).toContain('drafted with AI assistance');
     expect(db.dump('adminAuditLog')).toHaveLength(1);
-    const updated: any = db.get(draftId);
+    const updated: any = await db.get(draftId);
     expect(updated.operatorStatus).toBe('approved');
     expect(updated.mailId).toBe(result.send.mailId);
     expect(outletDoc.contactEmail).toBe('letters@mountainx.com');
@@ -1257,7 +1322,7 @@ describe('Community Desk Convex handlers', () => {
 
   test('rejecting an approved email cancels the queued Stalwart row', async () => {
     await communityHandlers.seedOutlets(db, { nowMs: NOW });
-    db.insert('communityThreads', {
+    await db.insert('communityThreads', {
       externalId: 'https://mountainx.com/news/river-flood-repair',
       outletSlug: 'mountain-xpress',
       outletName: 'Mountain Xpress',
@@ -1272,7 +1337,7 @@ describe('Community Desk Convex handlers', () => {
       status: 'open',
       fetchedAt: NOW,
     });
-    const draftId = db.insert('communityDrafts', {
+    const draftId = await db.insert('communityDrafts', {
       draftKey: '110:https://mountainx.com/news/river-flood-repair',
       threadExternalId: 'https://mountainx.com/news/river-flood-repair',
       threadTitle: 'Asheville approves river flood repair plan for Riverside Drive',
@@ -1307,12 +1372,12 @@ describe('Community Desk Convex handlers', () => {
     });
     expect(rejected.cancelledMail).toBe(true);
     expect(db.dump('stalwartOutbox')[0].status).toBe('cancelled');
-    expect((db.get(draftId) as any).operatorStatus).toBe('rejected');
+    expect((await db.get(draftId) as any).operatorStatus).toBe('rejected');
   });
 
   test('approval refuses a stale thread even if the text passes the lint', async () => {
     await communityHandlers.seedOutlets(db, { nowMs: NOW });
-    db.insert('communityThreads', {
+    await db.insert('communityThreads', {
       externalId: 'https://mountainx.com/news/old-river-plan',
       outletSlug: 'mountain-xpress',
       outletName: 'Mountain Xpress',
@@ -1327,7 +1392,7 @@ describe('Community Desk Convex handlers', () => {
       status: 'open',
       fetchedAt: NOW,
     });
-    const draftId = db.insert('communityDrafts', {
+    const draftId = await db.insert('communityDrafts', {
       draftKey: '110:https://mountainx.com/news/old-river-plan',
       threadExternalId: 'https://mountainx.com/news/old-river-plan',
       threadTitle: 'Asheville approves river flood repair plan for Riverside Drive',
@@ -1370,7 +1435,7 @@ describe('Community Desk Convex handlers', () => {
 
   test('approval uses the character index, not a global newest-80 window', async () => {
     await communityHandlers.seedOutlets(db, { nowMs: NOW });
-    db.insert('communityThreads', {
+    await db.insert('communityThreads', {
       externalId: 'https://mountainx.com/news/river-plan',
       outletSlug: 'mountain-xpress',
       outletName: 'Mountain Xpress',
@@ -1387,7 +1452,7 @@ describe('Community Desk Convex handlers', () => {
     });
     // This character already drafted 30 seconds ago; it must be found via the character index
     // even after 80 unrelated newer drafts push it out of the global window.
-    db.insert('communityDrafts', {
+    await db.insert('communityDrafts', {
       draftKey: '110:prior',
       threadExternalId: 'prior',
       outletSlug: 'the-state',
@@ -1400,7 +1465,7 @@ describe('Community Desk Convex handlers', () => {
       updatedAt: NOW - 30_000,
     });
     for (let i = 0; i < 90; i += 1) {
-      db.insert('communityDrafts', {
+      await db.insert('communityDrafts', {
         draftKey: `filler-${i}`,
         threadExternalId: `filler-${i}`,
         outletSlug: 'charlotte-observer',
@@ -1413,7 +1478,7 @@ describe('Community Desk Convex handlers', () => {
         updatedAt: NOW + i,
       });
     }
-    const draftId = db.insert('communityDrafts', {
+    const draftId = await db.insert('communityDrafts', {
       draftKey: '110:target',
       threadExternalId: 'https://mountainx.com/news/river-plan',
       threadTitle: 'Asheville approves river flood repair plan for Riverside Drive',
@@ -1444,14 +1509,14 @@ describe('Community Desk Convex handlers', () => {
 
   test('reject refuses to cancel an email the sender already claimed', async () => {
     await communityHandlers.seedOutlets(db, { nowMs: NOW });
-    db.insert('stalwartOutbox', {
+    await db.insert('stalwartOutbox', {
       mailId: 'ch0110-mail-0009',
       channelNumber: 110,
       status: 'claimed',
       createdAt: NOW,
       updatedAt: NOW,
     });
-    const draftId = db.insert('communityDrafts', {
+    const draftId = await db.insert('communityDrafts', {
       draftKey: '110:claimed',
       threadExternalId: 'claimed',
       outletSlug: 'mountain-xpress',
@@ -1467,13 +1532,13 @@ describe('Community Desk Convex handlers', () => {
     await expect(
       communityHandlers.rejectDraft(db, { draftId, reviewedBy: 'tester', nowMs: NOW }),
     ).rejects.toThrow('already claimed');
-    expect((db.get(draftId) as any).operatorStatus).toBe('approved');
+    expect((await db.get(draftId) as any).operatorStatus).toBe('approved');
     expect(db.dump('stalwartOutbox')[0].status).toBe('claimed');
   });
 
   test('approval refuses an outlet that does not cover the resident', async () => {
     await communityHandlers.seedOutlets(db, { nowMs: NOW });
-    db.insert('communityThreads', {
+    await db.insert('communityThreads', {
       externalId: 'https://www.charlotteobserver.com/news/transit-plan',
       outletSlug: 'charlotte-observer',
       outletName: 'Charlotte Observer',
@@ -1488,7 +1553,7 @@ describe('Community Desk Convex handlers', () => {
       status: 'open',
       fetchedAt: NOW,
     });
-    const draftId = db.insert('communityDrafts', {
+    const draftId = await db.insert('communityDrafts', {
       draftKey: '110:https://www.charlotteobserver.com/news/transit-plan',
       threadExternalId: 'https://www.charlotteobserver.com/news/transit-plan',
       threadTitle: 'Charlotte council weighs new transit plan for Independence Boulevard',
@@ -1519,7 +1584,7 @@ describe('Community Desk Convex handlers', () => {
 
   test('approving a web-form draft queues no email and exposes copy text', async () => {
     await communityHandlers.seedOutlets(db, { nowMs: NOW });
-    db.insert('communityThreads', {
+    await db.insert('communityThreads', {
       externalId: 'https://www.charlotteobserver.com/news/transit-plan-independence',
       outletSlug: 'charlotte-observer',
       outletName: 'Charlotte Observer',
@@ -1534,7 +1599,7 @@ describe('Community Desk Convex handlers', () => {
       status: 'open',
       fetchedAt: NOW,
     });
-    const draftId = db.insert('communityDrafts', {
+    const draftId = await db.insert('communityDrafts', {
       draftKey: '326:https://www.charlotteobserver.com/news/transit-plan-independence',
       threadExternalId: 'https://www.charlotteobserver.com/news/transit-plan-independence',
       threadTitle: 'Charlotte council weighs new transit plan for Independence Boulevard',
@@ -1566,7 +1631,7 @@ describe('Community Desk Convex handlers', () => {
     expect(result.ok).toBe(true);
     expect(result.send).toBeNull();
     expect(db.dump('stalwartOutbox')).toHaveLength(0);
-    const updated: any = db.get(draftId);
+    const updated: any = await db.get(draftId);
     expect(updated.operatorStatus).toBe('approved');
     expect(updated.copyText).toContain('drafted with AI assistance');
 
@@ -1576,7 +1641,7 @@ describe('Community Desk Convex handlers', () => {
       nowMs: NOW + 1000,
     });
     expect(posted.ok).toBe(true);
-    expect((db.get(draftId) as any).operatorStatus).toBe('posted');
+    expect((await db.get(draftId) as any).operatorStatus).toBe('posted');
 
     await expect(
       communityHandlers.markDraftPosted(db, { draftId, nowMs: NOW + 2000 }),
@@ -1585,7 +1650,7 @@ describe('Community Desk Convex handlers', () => {
 
   test('approving a new-thread draft keeps the source link and title', async () => {
     await communityHandlers.seedOutlets(db, { nowMs: NOW });
-    db.insert('communityThreads', {
+    await db.insert('communityThreads', {
       externalId: 'new-thread:weddington:https://example.com/transit',
       outletSlug: 'city-data-charlotte',
       outletName: 'City-Data Charlotte forum',
@@ -1602,7 +1667,7 @@ describe('Community Desk Convex handlers', () => {
       threadKind: 'new_thread',
       fetchedAt: NOW,
     });
-    const draftId = db.insert('communityDrafts', {
+    const draftId = await db.insert('communityDrafts', {
       draftKey: '326:new-thread:weddington:https://example.com/transit',
       threadExternalId: 'new-thread:weddington:https://example.com/transit',
       threadTitle: 'Charlotte transit plan would add bus lanes on Independence Boulevard',
@@ -1635,7 +1700,7 @@ describe('Community Desk Convex handlers', () => {
     });
     expect(result.ok).toBe(true);
     expect(result.send).toBeNull();
-    const updated: any = db.get(draftId);
+    const updated: any = await db.get(draftId);
     expect(updated.operatorStatus).toBe('approved');
     expect(updated.sourceUrl).toBe('https://example.com/transit');
     expect(updated.copyText).toContain('Title: Charlotte transit plan');
@@ -1643,7 +1708,7 @@ describe('Community Desk Convex handlers', () => {
 
   test('reject blocks later approval and records the note', async () => {
     await communityHandlers.seedOutlets(db, { nowMs: NOW });
-    const draftId = db.insert('communityDrafts', {
+    const draftId = await db.insert('communityDrafts', {
       draftKey: '326:reject-test',
       threadExternalId: 'reject-test',
       threadTitle: 'Charlotte council weighs new transit plan for Independence Boulevard',
@@ -1672,7 +1737,7 @@ describe('Community Desk Convex handlers', () => {
       reviewedBy: 'tester',
       nowMs: NOW,
     });
-    const rejected: any = db.get(draftId);
+    const rejected: any = await db.get(draftId);
     expect(rejected.operatorStatus).toBe('rejected');
     expect(rejected.reviewNote).toContain('Too close');
     await expect(
@@ -1681,7 +1746,7 @@ describe('Community Desk Convex handlers', () => {
   });
 
   test('reconcile flips approved drafts to sent or failed from the outbox', async () => {
-    const sentDraft = db.insert('communityDrafts', {
+    const sentDraft = await db.insert('communityDrafts', {
       draftKey: 'a',
       threadExternalId: 'a',
       outletSlug: 'mountain-xpress',
@@ -1693,7 +1758,7 @@ describe('Community Desk Convex handlers', () => {
       createdAt: NOW,
       updatedAt: NOW,
     });
-    const failedDraft = db.insert('communityDrafts', {
+    const failedDraft = await db.insert('communityDrafts', {
       draftKey: 'b',
       threadExternalId: 'b',
       outletSlug: 'mountain-xpress',
@@ -1705,13 +1770,13 @@ describe('Community Desk Convex handlers', () => {
       createdAt: NOW,
       updatedAt: NOW,
     });
-    db.insert('stalwartOutbox', {
+    await db.insert('stalwartOutbox', {
       mailId: 'ch0110-mail-0001',
       status: 'sent',
       sentAt: NOW + 500,
       updatedAt: NOW + 500,
     });
-    db.insert('stalwartOutbox', {
+    await db.insert('stalwartOutbox', {
       mailId: 'ch0110-mail-0002',
       status: 'bounced',
       bounceType: 'hard',
@@ -1721,14 +1786,14 @@ describe('Community Desk Convex handlers', () => {
     const out = await communityHandlers.reconcileDraftStatuses(db, { nowMs: NOW + 1000 });
     expect(out.sent).toBe(1);
     expect(out.failed).toBe(1);
-    expect((db.get(sentDraft) as any).operatorStatus).toBe('sent');
-    expect((db.get(failedDraft) as any).operatorStatus).toBe('failed');
-    expect((db.get(failedDraft) as any).error).toContain('550');
+    expect((await db.get(sentDraft) as any).operatorStatus).toBe('sent');
+    expect((await db.get(failedDraft) as any).operatorStatus).toBe('failed');
+    expect((await db.get(failedDraft) as any).error).toContain('550');
   });
 
   test('listDrafts/overview filter by status and hub without leaking other towns', async () => {
     await communityHandlers.seedOutlets(db, { nowMs: NOW });
-    db.insert('communityThreads', {
+    await db.insert('communityThreads', {
       externalId: 'https://mountainx.com/news/a',
       outletSlug: 'mountain-xpress',
       outletName: 'Mountain Xpress',
@@ -1743,7 +1808,7 @@ describe('Community Desk Convex handlers', () => {
       status: 'open',
       fetchedAt: NOW,
     });
-    db.insert('communityDrafts', {
+    await db.insert('communityDrafts', {
       draftKey: 'x',
       threadExternalId: 'x',
       outletSlug: 'mountain-xpress',

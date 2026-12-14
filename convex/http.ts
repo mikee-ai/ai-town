@@ -2,10 +2,15 @@ import { httpRouter } from 'convex/server';
 import { httpAction } from './_generated/server';
 import { api } from './_generated/api';
 import { registerAdminHttpRoutes } from './geo/adminHttp';
+import { voiceTts, voiceTtsOptions } from './geo/voiceHttp';
 import { handleReplicateWebhook } from './music';
 
 const http = httpRouter();
 registerAdminHttpRoutes(http);
+
+// Town dialogue voice: short lines, proxy-held key, browser speech fallback.
+http.route({ path: '/voice/tts', method: 'OPTIONS', handler: voiceTtsOptions });
+http.route({ path: '/voice/tts', method: 'POST', handler: voiceTts });
 http.route({
   path: '/replicate_webhook',
   method: 'POST',
