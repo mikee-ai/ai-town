@@ -8,6 +8,7 @@ import {
 } from './candidates';
 import { easternDayKey } from './day';
 import { auctionFor, type SlotContext } from './logic/auction';
+import { clickEligible } from './logic/clicks';
 import { applySpend } from './logic/ledger';
 import { SPONSOR_LABEL, STICKY_MINUTES, billboardSlotId, productSeedFor } from './logic/worldLogic';
 import { placementKindValidator } from './schema';
@@ -195,6 +196,21 @@ export const recordClick = mutation({
     if (!campaign || !advertiser) throw new Error('campaign not found');
 
     const nowMs = Date.now();
+
+    // A click only counts if this viewer saw this creative in the last 30 minutes.
+    const lastImpression = await ctx.db
+      .query('adsEvents')
+      .withIndex('creativeViewer', (q) =>
+        q.eq('viewerKey', args.viewerKey).eq('creativeId', args.creativeId),
+      )
+      .order('desc')
+      .first();
+    const eligible = clickEligible({
+      lastImpressionAtMs: lastImpression?.kind === 'impression' ? lastImpression.atMs : null,
+      nowMs,
+    });
+    if (!eligible.ok) return { ok: false as const, reason: eligible.reason, costMicros: 0 };
+
     const costMicros = campaign.objective === 'cpc' ? campaign.bidMicros : 0;
 
     if (costMicros > 0) {
@@ -219,7 +235,9 @@ export const recordClick = mutation({
       campaignId: campaign._id,
       creativeId: creative._id,
       kind: 'click',
-      placementKind: (campaign.placementKinds[0] ?? 'feed_post') as SlotArgs['placementKind'],
+      placementKind: (lastImpression?.placementKind ??
+        campaign.placementKinds[0] ??
+        'feed_post') as SlotArgs['placementKind'],
       hubSlug: '',
       viewerKey: args.viewerKey,
       costMicros,

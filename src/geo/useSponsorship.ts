@@ -48,7 +48,7 @@ function billedKey(kind: string, hubSlug: string): string {
 }
 
 export function useSponsorship(
-  placementKind: 'ticker' | 'tv_bumper' | 'lower_third' | 'feed_post',
+  placementKind: 'ticker' | 'tv_bumper' | 'lower_third' | 'feed_post' | 'venue_sign' | 'billboard',
   hubSlug: string,
   options: { enabled?: boolean; placeId?: string } = {},
 ): Sponsorship | null {

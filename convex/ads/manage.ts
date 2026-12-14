@@ -1,6 +1,6 @@
 import { v } from 'convex/values';
 import type { Id } from '../_generated/dataModel';
-import { mutation, query, type MutationCtx, type QueryCtx } from '../_generated/server';
+import { internalQuery, mutation, query, type MutationCtx, type QueryCtx } from '../_generated/server';
 import { easternDayKey } from './day';
 import { applyCredit } from './logic/ledger';
 import {
@@ -231,8 +231,8 @@ export const myStats = query({
   },
 });
 
-/** Operator view: the whole platform in one read, no keys exposed. */
-export const platformSummary = query({
+/** Operator view: the whole platform in one read, no keys exposed. Internal only. */
+export const platformSummary = internalQuery({
   args: {},
   handler: async (ctx) => {
     const advertisers = await ctx.db.query('adsAdvertisers').take(500);

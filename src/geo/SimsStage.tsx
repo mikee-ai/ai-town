@@ -28,14 +28,7 @@ import {
 import { loadFaceDnaManifest, subscribeFaceDna } from './stage3d/faceDna';
 import { buildBubbleFrame, type BubbleLine } from './stage3d/chatter';
 import GeoRadarMiniMap from './GeoRadarMiniMap';
-import { makeFunctionReference } from 'convex/server';
-import { useQuery } from 'convex/react';
-
-const venueSponsorRef = makeFunctionReference<
-  'query',
-  { hubSlug: string; placeId: string; venueKind?: string },
-  { sponsored: boolean; accentColor?: string } | null
->('ads/world:venueSponsor');
+import { useSponsorship } from './useSponsorship';
 
 const GOOGLE_MAPS_EMBED_KEY = (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined) || '';
 
@@ -718,18 +711,13 @@ export default function SimsStage({
     setRealPhotoIdx(0);
   }, [hub.slug, activePlaceId, resident.idx]);
 
-  // A paid venue sign: the sponsor's accent replaces the venue sign accent only.
-  const venueSponsor = useQuery(
-    venueSponsorRef,
-    activePlaceId
-      ? {
-          hubSlug: hub.slug,
-          placeId: activePlaceId,
-          venueKind: status.state === 'at' ? status.kind : undefined,
-        }
-      : 'skip',
-  );
-  const sponsorAccent = venueSponsor?.sponsored ? venueSponsor.accentColor : null;
+  // A paid venue sign: the sponsor's accent replaces the venue sign accent only,
+  // and the hook bills the impression once per session for this place.
+  const venueSponsor = useSponsorship('venue_sign', hub.slug, {
+    enabled: Boolean(activePlaceId),
+    placeId: activePlaceId,
+  });
+  const sponsorAccent = venueSponsor?.accentColor ?? null;
 
   // Keep latest reactive props in a ref so the 60fps WebGL2 rAF loop never restarts.
   const stateRef = useRef({

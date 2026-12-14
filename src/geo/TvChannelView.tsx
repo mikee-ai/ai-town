@@ -1183,7 +1183,14 @@ export default function TvChannelView({
                   void fetch('/api/ads/click', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ creativeId: lowerThird.creativeId }),
+                    body: JSON.stringify({
+                      creativeId: lowerThird.creativeId,
+                      // The click only counts if this viewer saw the creative.
+                      viewerKey:
+                        (typeof window !== 'undefined' &&
+                          localStorage.getItem('aitown_ads_viewer')) ||
+                        'anonymous',
+                    }),
                   }).catch(() => undefined);
                 }}
               >
