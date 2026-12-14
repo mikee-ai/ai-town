@@ -36,6 +36,7 @@ type PreviewOut =
       ok: true;
       campaignId: string;
       creativeId: string;
+      slotToken: string;
       label: string;
       creative: CreativeOut;
     }
@@ -72,7 +73,7 @@ export function useSponsorship(
   const preview = useQuery(
     previewRef,
     enabled && hubSlug
-      ? { placementKind, hubSlug, viewerKey: `${client.viewerKey}:preview` }
+      ? { placementKind, hubSlug, viewerKey: client.viewerKey }
       : 'skip',
   );
   const lastBilled = useRef<string>('');
@@ -94,6 +95,8 @@ export function useSponsorship(
         hubSlug,
         placeId: options.placeId,
         viewerKey: client.viewerKey,
+        // Billing needs the preview's signed slot token; a bare key cannot bill.
+        slotToken: preview.slotToken,
       }),
     }).catch(() => {
       // A failed impression must never break the show; it simply is not billed.

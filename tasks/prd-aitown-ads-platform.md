@@ -52,6 +52,16 @@ with the ledger chain balanced (5,000,000 → 4,999,800 → 4,999,320), a sticky
 6 hours, a frequency cap and hub targeting refusing correctly, and the panel, ticker line and TV
 lower third seen in the browser.
 
+Serve is auth-gated now: the preview signs the winning creative, cost and viewer into a
+slot token (HMAC-SHA256, 10-minute expiry, `convex/ads/logic/slotToken.ts`), and `serveSlot`
+refuses any serve without a token that matches the auction's own pick. A creative also bills
+at most once per slot per 30 minutes server-side, so replaying a token or rotating the viewer
+key cannot bill again. Verified live: serve with token billed once (1,000), token replay
+refused, rotated viewerKey with a fresh valid token billed nothing, unsigned and tampered
+serves refused as `invalid_slot_token`, and the TV lower third in the browser billed once per
+session on the token path. Set `ADS_SLOT_TOKEN_SECRET` in any real deployment; the code falls
+back to a dev-only constant for local runs.
+
 ## Not built
 
 Payments of any kind (the ledger is simulated), refunds, disputes, advertiser approval

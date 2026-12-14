@@ -17,6 +17,7 @@ import type * as ads_logic_ledger from "../ads/logic/ledger.js";
 import type * as ads_logic_manageLogic from "../ads/logic/manageLogic.js";
 import type * as ads_logic_money from "../ads/logic/money.js";
 import type * as ads_logic_pricing from "../ads/logic/pricing.js";
+import type * as ads_logic_slotToken from "../ads/logic/slotToken.js";
 import type * as ads_logic_worldLogic from "../ads/logic/worldLogic.js";
 import type * as ads_manage from "../ads/manage.js";
 import type * as ads_serve from "../ads/serve.js";
@@ -161,6 +162,7 @@ declare const fullApi: ApiFromModules<{
   "ads/logic/manageLogic": typeof ads_logic_manageLogic;
   "ads/logic/money": typeof ads_logic_money;
   "ads/logic/pricing": typeof ads_logic_pricing;
+  "ads/logic/slotToken": typeof ads_logic_slotToken;
   "ads/logic/worldLogic": typeof ads_logic_worldLogic;
   "ads/manage": typeof ads_manage;
   "ads/serve": typeof ads_serve;

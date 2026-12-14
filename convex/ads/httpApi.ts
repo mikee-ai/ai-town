@@ -250,6 +250,9 @@ export function registerAdsHttpRoutes(http: HttpRouter): void {
           venueKind: str(input.venueKind) || undefined,
           placeId: str(input.placeId) || undefined,
           viewerKey: str(input.viewerKey) || undefined,
+          // The slot token is the auth on serve: billing needs the preview's
+          // signature, so no api key or viewer key alone can bill a campaign.
+          slotToken: str(input.slotToken) || undefined,
         });
         // A no-fill is a successful request with no ad. It must carry its
         // reason, and a 204 response may not have a body.
