@@ -80,13 +80,15 @@ export function useSponsorship(
 
   useEffect(() => {
     if (!enabled || !preview || !preview.ok) return;
-    const key = billedKey(placementKind, hubSlug);
-    const stamp = `${preview.campaignId}:${preview.creativeId}`;
     if (typeof window === 'undefined') return;
-    if (sessionStorage.getItem(key) === stamp) return;
-    if (lastBilled.current === stamp) return;
-    lastBilled.current = stamp;
-    sessionStorage.setItem(key, stamp);
+    const key = billedKey(placementKind, hubSlug);
+    // One painted surface bills exactly one creative per session. Once this
+    // slot has billed, later query winners in the same session must not bill
+    // again, or one bumper can charge two creatives.
+    if (sessionStorage.getItem(key)) return;
+    if (lastBilled.current) return;
+    lastBilled.current = preview.campaignId;
+    sessionStorage.setItem(key, preview.campaignId);
     void fetch('/api/ads/serve', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -100,6 +102,7 @@ export function useSponsorship(
       }),
     }).catch(() => {
       // A failed impression must never break the show; it simply is not billed.
+      lastBilled.current = '';
       sessionStorage.removeItem(key);
     });
   }, [enabled, hubSlug, placementKind, preview, client.viewerKey, options.placeId]);

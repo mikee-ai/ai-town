@@ -49,6 +49,7 @@ async function ensureState(
 /** Public observer hook: called when a viewer tunes into a TV channel. */
 import { loadCandidates, seedsTodayFor } from '../ads/candidates';
 import { productSeedFor, productSeedLine } from '../ads/logic/worldLogic';
+import { recordProductSeedImpression } from '../ads/world';
 
 export const tuneIn = mutation({
   args: { channelNumber: v.number(), sessionId: v.optional(v.string()) },
@@ -384,6 +385,7 @@ export const pulseContext = internalQuery({
         nowMs,
       });
       let sponsor: string | undefined;
+      let seedRef: { campaignId: string; creativeId: string } | undefined;
       if (seedCandidates.length) {
         const seed = productSeedFor({
           candidates: seedCandidates,
@@ -405,7 +407,11 @@ export const pulseContext = internalQuery({
                 placeName: status.state === 'at' ? status.placeName : seedAgent.hubName,
               })
             : null;
-          sponsor = line ?? undefined;
+          if (line) {
+            sponsor = line;
+            // Handed to applyPulseBatch so the daily cap sees this seed.
+            seedRef = { campaignId: seed.winner.campaignId, creativeId: seed.winner.creativeId };
+          }
         }
       }
 
@@ -433,6 +439,7 @@ export const pulseContext = internalQuery({
         activeStory: activeArc ? `${activeArc.title} (${activeArc.stageName}): ${activeArc.beat}` : undefined,
         localNews,
         sponsor,
+        seed: seedRef,
       });
     }
     return { simMin, timeLabel, items };
@@ -458,6 +465,9 @@ export const applyPulseBatch = internalMutation({
         feedText: v.optional(v.string()),
         friendIdx: v.optional(v.number()),
         friendName: v.optional(v.string()),
+        seed: v.optional(
+          v.object({ campaignId: v.string(), creativeId: v.string() }),
+        ),
       }),
     ),
   },
@@ -539,6 +549,17 @@ export const applyPulseBatch = internalMutation({
           addedMemories += 1;
         }
       }
+
+      // A product seed delivered in the prompt burns today's slot for this
+      // resident and bills the advertiser once.
+      if (u.seed) {
+        await recordProductSeedImpression(ctx, {
+          hubSlug: u.hubSlug,
+          idx: u.idx,
+          campaignId: u.seed.campaignId,
+          creativeId: u.seed.creativeId,
+        });
+      }
     }
     if (addedPosts || addedMemories) {
       await bumpSimStats(ctx, { posts: addedPosts, memories: addedMemories });
@@ -575,6 +596,8 @@ type PulseContextData = {
     localNews?: string;
     /** A paid product seed: sponsor="Brand — headline" at "Place". */
     sponsor?: string;
+    /** The creative that produced `sponsor`, recorded when the update applies. */
+    seed?: { campaignId: string; creativeId: string };
   }[];
 };
 
@@ -779,6 +802,7 @@ export const pulseResidents = internalAction({
           feedText: hit.feedText ?? '',
           friendIdx: item.friendIdx,
           friendName: item.friendName,
+          seed: item.seed,
         });
       }
       if (!args.dryRun && updates.length) {

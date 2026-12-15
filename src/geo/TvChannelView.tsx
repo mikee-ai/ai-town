@@ -549,9 +549,13 @@ export default function TvChannelView({
     });
   }
   const hub = payload?.hub ?? null;
-  // One paid lower third per town. The bumper above it stays the network's own.
+  // Paid overlay slots: one lower third per town, and the TV bumper painted
+  // only while the channel-change bumper card is actually on screen.
   const hubSlugForAds = (hub as { slug?: string } | null)?.slug ?? '';
   const lowerThird = useSponsorship('lower_third', hubSlugForAds, { enabled: Boolean(hub) });
+  const bumper = useSponsorship('tv_bumper', hubSlugForAds, {
+    enabled: Boolean(hub) && bumperKey > 0,
+  });
   const weather = payload?.weather ?? null;
   const stateDoc = payload?.state ?? null;
   const arcs = useQuery(
@@ -1162,11 +1166,25 @@ export default function TvChannelView({
           </div>
 
           {bumperKey > 0 ? (
-            <div key={`bumper-${bumperKey}`} className="tv-bumper-overlay" aria-hidden="true">
-              <div className="bumper-brand mono">AI TOWN · CAROLINAS</div>
-              <div className="bumper-ch mono">
+            <div key={`bumper-${bumperKey}`} className="tv-bumper-overlay">
+              <div className="bumper-brand mono" aria-hidden="true">
+                AI TOWN · CAROLINAS
+              </div>
+              <div className="bumper-ch mono" aria-hidden="true">
                 {formatCh(resident.channelNumber)} · {hub.name.toUpperCase()}
               </div>
+              {bumper ? (
+                <div
+                  className="tv-sponsored-bumper"
+                  role="note"
+                  aria-label="Sponsored"
+                  style={{ borderLeftColor: bumper.accentColor }}
+                >
+                  <span className="sponsored-tag mono">{bumper.label}</span>
+                  <span className="sponsored-head">{bumper.headline}</span>
+                  {bumper.body ? <span className="sponsored-body">{bumper.body}</span> : null}
+                </div>
+              ) : null}
             </div>
           ) : null}
           {lowerThird ? (
