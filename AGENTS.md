@@ -4,21 +4,29 @@
 
 ## Production URLs & Routing
 - **Primary Site:** `https://aitown.tv/` (also `https://www.aitown.tv/`)
-- **Convex Client API:** `https://aitown.tv` (`^/(api|version|ws)(/|$)` -> `http://127.0.0.1:3210`)
-- **Convex HTTP Actions:** `https://aitown.tv` (`http://127.0.0.1:3211`)
-- **Static Frontend Origin:** `http://127.0.0.1:8808`
+- **Convex Client API:** `https://aitown.tv` (`^/(api|version|ws)(/|$)` -> spark `192.168.0.111:3210`)
+- **Convex HTTP Actions:** `https://aitown.tv` (spark `192.168.0.111:3211`)
+- **Ads API:** `https://aitown.tv/api/ads/*` -> spark `192.168.0.111:3211` (the tunnel rule `path: ^/api/ads(/|$)` must come before the `/api` client rule)
+- **Static Frontend Origin:** `http://127.0.0.1:8808` on mikee-eq
 
-## Services on `spark`
+## Services on `mikee-eq` (public origin)
 - **Cloudflare Tunnel:** `aitown` (`bb56cf77-e704-4829-b3c6-88376c929607`)
-  - Config: `/home/mikeshattuck/.cloudflared/config-aitown.yml`
+  - Config: `~/.cloudflared-migrated/config-aitown.yml` (host mikee-eq)
   - Systemd unit: `systemctl --user status aitown-tunnel.service`
 - **Frontend Static Server:**
+  - Root: `~/ai-town`, served from `dist/` on port 8808
   - Systemd unit: `systemctl --user status aitown-web.service`
-  - Build command: `npm run build` (reads `.env.production` with `VITE_CONVEX_URL=https://aitown.tv` and `VITE_CONVEX_SITE_URL=https://aitown.tv`)
-- **Convex Backend:**
-  - Compose file: `/home/mikeshattuck/ai-town/docker-compose.aitown.yml`
-  - Containers: `aitown-convex-backend`, `aitown-convex-dashboard`
-  - Origins: `CONVEX_CLOUD_ORIGIN=https://aitown.tv`, `CONVEX_SITE_ORIGIN=https://aitown.tv`
+  - Build locally, then rsync `dist/` to `mikee-eq:~/ai-town/dist/` and restart `aitown-web.service`. The build reads `.env.production` with `VITE_CONVEX_URL=https://aitown.tv` and `VITE_CONVEX_SITE_URL=https://aitown.tv`.
+
+## Convex backend on `spark`
+- Compose file: `~/aitown-convex/docker-compose.yml` (host network; port 3210 client API, 3211 HTTP actions)
+- Container: `aitown-convex-backend`; self-hosted env file `~/.aitown-selfhost.env`
+- Origins: `CONVEX_CLOUD_ORIGIN=https://aitown.tv`, `CONVEX_SITE_ORIGIN=https://aitown.tv`
+
+## Ads platform
+- **Secret:** `ADS_SLOT_TOKEN_SECRET` must be in the Convex deployment env and in `spark:~/.aitown-selfhost.env` so `npx convex deploy --env-file` keeps it. Set it by piping a value through stdin to `npx convex env set ADS_SLOT_TOKEN_SECRET`.
+- **Demo inventory:** `npx convex run ads/seed:seedDemoAds '{}'` fills all 7 placement kinds (`billboard`, `venue_sign`, `tv_bumper`, `lower_third`, `ticker`, `feed_post`, `product_seed`). It is idempotent and re-arms exhausted campaigns.
+- **HTTP routes:** `/api/ads/*` is served by Convex HTTP actions on spark port 3211. Without the tunnel rule above it returns 404.
 
 ## Community Desk (real-world comments)
 
