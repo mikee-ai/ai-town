@@ -1,22 +1,25 @@
 import { v } from 'convex/values';
-import type { Id } from '../_generated/dataModel';
+import type { Doc, Id } from '../_generated/dataModel';
 import { mutation, query, type MutationCtx, type QueryCtx } from '../_generated/server';
 import {
   loadCandidates,
   lastSeenMsByCreative,
   seedsTodayFor,
+  toCandidate,
 } from './candidates';
 import { easternDayKey } from './day';
-import { auctionFor, type SlotContext } from './logic/auction';
+import { auctionFor, eligibilityFor, type SlotContext } from './logic/auction';
 import { clickEligible } from './logic/clicks';
 import { applySpend } from './logic/ledger';
+import type { PlacementKind } from './logic/pricing';
 import { signSlotToken, verifySlotToken } from './logic/slotToken';
-import { SPONSOR_LABEL, STICKY_MINUTES, billboardSlotId, productSeedFor } from './logic/worldLogic';
+import { SPONSOR_LABEL, STICKY_MINUTES, billboardSlotId } from './logic/worldLogic';
 import { placementKindValidator } from './schema';
 
 /**
- * Serving. A query previews a slot and never bills; the mutation is the only path
- * that writes an impression, debits the balance and holds a venue sign.
+ * Serving. A query previews a slot and never bills. `serveSlot` bills a painted
+ * surface and holds a venue sign; `recordProductSeedImpression` bills the one
+ * product seed a resident carries each day. Both go through `billImpression`.
  *
  * That split matters in Convex: a query can run many times (React re-render,
  * websocket refresh) and must stay free of side effects, so billing happens once,
@@ -38,7 +41,7 @@ function slotTokenSecret(): string {
 const BILLED_WINDOW_MS = 30 * 60 * 1000;
 
 type SlotArgs = {
-  placementKind: (typeof import('./logic/pricing').PLACEMENT_KINDS)[number];
+  placementKind: PlacementKind;
   hubSlug: string;
   venueKind?: string;
   viewerKey?: string;
@@ -66,11 +69,68 @@ async function previewSlot(ctx: QueryCtx | MutationCtx, args: SlotArgs) {
     lastSeenMsByCreative: lastSeen,
   };
   const result = auctionFor(candidates, slot);
-  return { result, slot, candidates, nowMs };
+  return { result, slot, nowMs };
 }
 
 function creativeFor(ctx: QueryCtx | MutationCtx, creativeId: string) {
   return ctx.db.get(creativeId as Id<'adsCreatives'>);
+}
+
+/** The creative fields every response and surface reads. */
+function creativeFields(creative: Doc<'adsCreatives'>) {
+  return {
+    headline: creative.headline,
+    body: creative.body,
+    ctaLabel: creative.ctaLabel,
+    ctaUrl: creative.ctaUrl,
+    accentColor: creative.accentColor,
+    productName: creative.productName,
+  };
+}
+
+type Impression = {
+  advertiser: Doc<'adsAdvertisers'>;
+  campaign: Doc<'adsCampaigns'>;
+  creativeId: Id<'adsCreatives'>;
+  placementKind: PlacementKind;
+  hubSlug: string;
+  viewerKey: string;
+  costMicros: number;
+  nowMs: number;
+};
+
+/** The one write path for a billable impression: spend, ledger row, event. */
+async function billImpression(ctx: MutationCtx, args: Impression): Promise<number> {
+  const { advertiser, campaign, costMicros, nowMs } = args;
+  const spend = applySpend({
+    balanceMicros: advertiser.balanceMicros,
+    amountMicros: costMicros,
+    memo: `impression ${args.placementKind} ${args.hubSlug}`,
+    atMs: nowMs,
+  });
+  const today = easternDayKey(nowMs);
+  const spentMicros = campaign.spentMicros + costMicros;
+  await ctx.db.patch(campaign._id, {
+    spentMicros,
+    spentTodayMicros: (campaign.spentDayKey === today ? campaign.spentTodayMicros : 0) + costMicros,
+    spentDayKey: today,
+    status: spentMicros >= campaign.totalBudgetMicros ? 'exhausted' : campaign.status,
+  });
+  await ctx.db.patch(advertiser._id, { balanceMicros: spend.balanceMicros });
+  await ctx.db.insert('adsLedger', { advertiserId: advertiser._id, ...spend.row });
+  await ctx.db.insert('adsEvents', {
+    advertiserId: advertiser._id,
+    campaignId: campaign._id,
+    creativeId: args.creativeId,
+    kind: 'impression',
+    placementKind: args.placementKind,
+    hubSlug: args.hubSlug,
+    viewerKey: args.viewerKey,
+    costMicros,
+    dayKey: today,
+    atMs: nowMs,
+  });
+  return spend.balanceMicros;
 }
 
 /** What the ticker, bumper or panel should paint. Read-only. */
@@ -106,19 +166,12 @@ export const slotPreview = query({
       costMicros: result.winner.costMicros,
       slotToken,
       label: SPONSOR_LABEL,
-      creative: {
-        headline: creative.headline,
-        body: creative.body,
-        ctaLabel: creative.ctaLabel,
-        ctaUrl: creative.ctaUrl,
-        accentColor: creative.accentColor,
-        productName: creative.productName,
-      },
+      creative: creativeFields(creative),
     };
   },
 });
 
-/** The one write path: auction, impression, spend, ledger row, venue contract. */
+/** A painted slot: auction, token check, impression, spend, venue contract. */
 export const serveSlot = mutation({
   args: {
     placementKind: placementKindValidator,
@@ -181,48 +234,19 @@ export const serveSlot = mutation({
         costMicros: 0,
         balanceMicros: advertiser.balanceMicros,
         label: SPONSOR_LABEL,
-        creative: {
-          headline: creative.headline,
-          body: creative.body,
-          ctaLabel: creative.ctaLabel,
-          ctaUrl: creative.ctaUrl,
-          accentColor: creative.accentColor,
-          productName: creative.productName,
-        },
+        creative: creativeFields(creative),
       };
     }
 
-    const spend = applySpend({
-      balanceMicros: advertiser.balanceMicros,
-      amountMicros: winner.costMicros,
-      memo: `impression ${winner.placementKind} ${winner.hubSlug}`,
-      atMs: nowMs,
-    });
-
-    const today = easternDayKey(nowMs);
-    const spentTodayMicros =
-      (campaign.spentDayKey === today ? campaign.spentTodayMicros : 0) + winner.costMicros;
-    const spentMicros = campaign.spentMicros + winner.costMicros;
-
-    await ctx.db.patch(campaign._id, {
-      spentMicros,
-      spentTodayMicros,
-      spentDayKey: today,
-      status: spentMicros >= campaign.totalBudgetMicros ? 'exhausted' : campaign.status,
-    });
-    await ctx.db.patch(advertiser._id, { balanceMicros: spend.balanceMicros });
-    await ctx.db.insert('adsLedger', { advertiserId: advertiser._id, ...spend.row });
-    await ctx.db.insert('adsEvents', {
-      advertiserId: advertiser._id,
-      campaignId: campaign._id,
+    const balanceMicros = await billImpression(ctx, {
+      advertiser,
+      campaign,
       creativeId: creative._id,
-      kind: 'impression',
       placementKind: winner.placementKind,
       hubSlug: winner.hubSlug,
       viewerKey: winner.viewerKey,
       costMicros: winner.costMicros,
-      dayKey: today,
-      atMs: nowMs,
+      nowMs,
     });
 
     // A venue sign or billboard is a contract: hold it for the sticky window.
@@ -253,19 +277,71 @@ export const serveSlot = mutation({
       campaignId: winner.campaignId,
       creativeId: winner.creativeId,
       costMicros: winner.costMicros,
-      balanceMicros: spend.balanceMicros,
+      balanceMicros,
       label: SPONSOR_LABEL,
-      creative: {
-        headline: creative.headline,
-        body: creative.body,
-        ctaLabel: creative.ctaLabel,
-        ctaUrl: creative.ctaUrl,
-        accentColor: creative.accentColor,
-        productName: creative.productName,
-      },
+      creative: creativeFields(creative),
     };
   },
 });
+
+/**
+ * Record one product-seed impression for a resident. The pulse path writes the
+ * sponsor line into the prompt and calls this when it applies the update, so
+ * `seedsTodayFor` sees the seed and the daily cap fires. Nothing is written
+ * when the cap is already used or the campaign is no longer eligible.
+ */
+export async function recordProductSeedImpression(
+  ctx: MutationCtx,
+  args: { hubSlug: string; idx: number; campaignId: string; creativeId: string },
+): Promise<{ recorded: boolean; reason?: string }> {
+  const nowMs = Date.now();
+  const viewerKey = `resident:${args.hubSlug}:${args.idx}`;
+  if ((await seedsTodayFor(ctx.db, viewerKey, nowMs)) >= 1) {
+    return { recorded: false, reason: 'daily_seed_used' };
+  }
+  const creative = await ctx.db.get(args.creativeId as Id<'adsCreatives'>);
+  const campaign = await ctx.db.get(args.campaignId as Id<'adsCampaigns'>);
+  if (
+    !creative ||
+    !campaign ||
+    creative.campaignId !== campaign._id ||
+    creative.status !== 'active'
+  ) {
+    return { recorded: false, reason: 'not_active' };
+  }
+  const advertiser = await ctx.db.get(campaign.advertiserId);
+  if (!advertiser || advertiser.status !== 'active') {
+    return { recorded: false, reason: 'not_active' };
+  }
+  const check = eligibilityFor(
+    toCandidate({
+      campaign,
+      creativeId: creative._id as string,
+      advertiser,
+      today: easternDayKey(nowMs),
+    }),
+    {
+      placementKind: 'product_seed',
+      hubSlug: args.hubSlug,
+      nowMs,
+      viewerKey,
+      lastSeenMsByCreative: {},
+    },
+  );
+  if (!check.ok) return { recorded: false, reason: check.reason };
+
+  await billImpression(ctx, {
+    advertiser,
+    campaign,
+    creativeId: creative._id,
+    placementKind: 'product_seed',
+    hubSlug: args.hubSlug,
+    viewerKey,
+    costMicros: check.costMicros,
+    nowMs,
+  });
+  return { recorded: true };
+}
 
 /** A cpc click. Charges the bid once; a cpm campaign records the click free. */
 export const recordClick = mutation({
@@ -294,6 +370,7 @@ export const recordClick = mutation({
     if (!eligible.ok) return { ok: false as const, reason: eligible.reason, costMicros: 0 };
 
     const costMicros = campaign.objective === 'cpc' ? campaign.bidMicros : 0;
+    const today = easternDayKey(nowMs);
 
     if (costMicros > 0) {
       const spend = applySpend({
@@ -307,8 +384,8 @@ export const recordClick = mutation({
       await ctx.db.patch(campaign._id, {
         spentMicros: campaign.spentMicros + costMicros,
         spentTodayMicros:
-          (campaign.spentDayKey === easternDayKey(nowMs) ? campaign.spentTodayMicros : 0) + costMicros,
-        spentDayKey: easternDayKey(nowMs),
+          (campaign.spentDayKey === today ? campaign.spentTodayMicros : 0) + costMicros,
+        spentDayKey: today,
       });
     }
 
@@ -319,11 +396,11 @@ export const recordClick = mutation({
       kind: 'click',
       placementKind: (lastImpression?.placementKind ??
         campaign.placementKinds[0] ??
-        'feed_post') as SlotArgs['placementKind'],
+        'feed_post') as PlacementKind,
       hubSlug: '',
       viewerKey: args.viewerKey,
       costMicros,
-      dayKey: easternDayKey(nowMs),
+      dayKey: today,
       atMs: nowMs,
     });
 
@@ -331,4 +408,3 @@ export const recordClick = mutation({
   },
 });
 
-export { seedsTodayFor, productSeedFor };

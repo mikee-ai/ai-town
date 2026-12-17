@@ -1,8 +1,35 @@
-import type { Id } from '../_generated/dataModel';
+import type { Doc, Id } from '../_generated/dataModel';
 import type { DatabaseReader } from '../_generated/server';
 import type { AdCandidate } from './logic/auction';
 import type { PlacementKind } from './logic/pricing';
 import { easternDayKey } from './day';
+
+/** One auction candidate from a campaign and its chosen creative. */
+export function toCandidate(args: {
+  campaign: Doc<'adsCampaigns'>;
+  creativeId: string;
+  advertiser: Doc<'adsAdvertisers'>;
+  today: string;
+}): AdCandidate {
+  const { campaign, advertiser, creativeId, today } = args;
+  return {
+    campaignId: campaign._id as string,
+    creativeId,
+    advertiserId: advertiser._id as string,
+    objective: campaign.objective,
+    bidMicros: campaign.bidMicros,
+    dailyBudgetMicros: campaign.dailyBudgetMicros,
+    totalBudgetMicros: campaign.totalBudgetMicros,
+    spentMicros: campaign.spentMicros,
+    spentTodayMicros: campaign.spentDayKey === today ? campaign.spentTodayMicros : 0,
+    balanceMicros: advertiser.balanceMicros,
+    status: campaign.status,
+    startAtMs: campaign.startAtMs,
+    endAtMs: campaign.endAtMs,
+    hubSlugs: campaign.hubSlugs,
+    placementKinds: campaign.placementKinds,
+  };
+}
 
 /**
  * Load every active campaign as an auction candidate for one slot.
@@ -35,23 +62,7 @@ export async function loadCandidates(
     const advertiser = await db.get(campaign.advertiserId);
     if (!advertiser || advertiser.status !== 'active') continue;
 
-    candidates.push({
-      campaignId: campaign._id as string,
-      creativeId: creative._id as string,
-      advertiserId: advertiser._id as string,
-      objective: campaign.objective,
-      bidMicros: campaign.bidMicros,
-      dailyBudgetMicros: campaign.dailyBudgetMicros,
-      totalBudgetMicros: campaign.totalBudgetMicros,
-      spentMicros: campaign.spentMicros,
-      spentTodayMicros: campaign.spentDayKey === today ? campaign.spentTodayMicros : 0,
-      balanceMicros: advertiser.balanceMicros,
-      status: campaign.status,
-      startAtMs: campaign.startAtMs,
-      endAtMs: campaign.endAtMs,
-      hubSlugs: campaign.hubSlugs,
-      placementKinds: campaign.placementKinds,
-    });
+    candidates.push(toCandidate({ campaign, creativeId: creative._id, advertiser, today }));
   }
   return candidates;
 }

@@ -78,7 +78,7 @@ the preview browser on `127.0.0.1:5199`: a channel change painted `SPONSORED · 
 · Trail layers built for the Blue Ridge.` over the bumper card (accent `#ff7a45`), and the
 serve for that run recorded a `tv_bumper` impression at 4,500 micros. Product-seed cap:
 `applyPulseBatch` (`convex/geo/life.ts`) now hands the delivered seed to
-`recordProductSeedImpression` (`convex/ads/world.ts`), which checks the daily cap, re-checks
+`recordProductSeedImpression` (`convex/ads/serve.ts`), which checks the daily cap, re-checks
 eligibility, debits the advertiser, writes the `adsLedger` row and inserts the `product_seed`
 `adsEvents` row. Proven live on `asheville:0`: `pulseContext` returned the seed and sponsor
 line; after `applyPulseBatch` with that seed, a `product_seed` impression row for
@@ -87,8 +87,8 @@ line; after `applyPulseBatch` with that seed, a `product_seed` impression row fo
 (`daily_seed_used`), while `asheville:1` still got one.
 
 Slot billing churn (fixed after the live check): `useSponsorship` now bills at most one
-creative per slot per browser session. It stores the billed campaign in session storage on
-the first serve and never serves that slot again in the session, so the preview query
+creative per slot per browser session. It marks the slot as billed in session storage on
+the first serve and never bills that slot again in the session, so the preview query
 re-running after the serve cannot bill a second creative. The flags clear only when the
 serve fetch fails. Verified live on `127.0.0.1:5199`: a fresh viewer on channel change got
  exactly one `tv_bumper` impression (creative `jh7eppqjaw4ngfbhtwfqgcq7mh8m4fc9`, 6,000

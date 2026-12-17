@@ -47,9 +47,8 @@ async function ensureState(
 }
 
 /** Public observer hook: called when a viewer tunes into a TV channel. */
-import { loadCandidates, seedsTodayFor } from '../ads/candidates';
-import { productSeedFor, productSeedLine } from '../ads/logic/worldLogic';
-import { recordProductSeedImpression } from '../ads/world';
+import { recordProductSeedImpression } from '../ads/serve';
+import { productSeedOffer } from '../ads/world';
 
 export const tuneIn = mutation({
   args: { channelNumber: v.number(), sessionId: v.optional(v.string()) },
@@ -375,45 +374,15 @@ export const pulseContext = internalQuery({
         : undefined;
 
       // A paid product seed: at most one per resident per town day, and only
-      // when a product_seed campaign targets this town. `seedAgent` is a narrow
-      // alias: the generated schema union is unresolvable from this file today.
-      const seedAgent = agent as unknown as { hubSlug: string; idx: number; hubName: string };
-      const seedViewer = `resident:${seedAgent.hubSlug}:${seedAgent.idx}`;
-      const seedCandidates = await loadCandidates(ctx.db, {
-        hubSlug: seedAgent.hubSlug,
-        placementKind: 'product_seed',
-        nowMs,
+      // when a product_seed campaign targets this town.
+      const seedOffer = await productSeedOffer(ctx, {
+        hubSlug: agent.hubSlug,
+        idx: agent.idx,
+        placeName: status.state === 'at' ? status.placeName : agent.hubName,
       });
-      let sponsor: string | undefined;
-      let seedRef: { campaignId: string; creativeId: string } | undefined;
-      if (seedCandidates.length) {
-        const seed = productSeedFor({
-          candidates: seedCandidates,
-          slot: {
-            placementKind: 'product_seed',
-            hubSlug: seedAgent.hubSlug,
-            nowMs,
-            viewerKey: seedViewer,
-            lastSeenMsByCreative: {},
-          },
-          seedsToday: await seedsTodayFor(ctx.db, seedViewer, nowMs),
-        });
-        if (seed.ok) {
-          const seedCreative = await ctx.db.get(seed.winner.creativeId as never);
-          const line = seedCreative
-            ? productSeedLine({
-                productName: (seedCreative as { productName?: string }).productName ?? '',
-                headline: (seedCreative as { headline?: string }).headline ?? '',
-                placeName: status.state === 'at' ? status.placeName : seedAgent.hubName,
-              })
-            : null;
-          if (line) {
-            sponsor = line;
-            // Handed to applyPulseBatch so the daily cap sees this seed.
-            seedRef = { campaignId: seed.winner.campaignId, creativeId: seed.winner.creativeId };
-          }
-        }
-      }
+      const sponsor = seedOffer.ok ? seedOffer.line : undefined;
+      // Handed to applyPulseBatch so the daily cap sees this seed.
+      const seedRef = seedOffer.ok ? seedOffer.seed : undefined;
 
       items.push({
         hubSlug: agent.hubSlug,

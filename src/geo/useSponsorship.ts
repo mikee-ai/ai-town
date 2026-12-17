@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { useEffect, useMemo } from 'react';
 import { makeFunctionReference } from 'convex/server';
 import { useQuery } from 'convex/react';
 
@@ -11,14 +11,12 @@ import { useQuery } from 'convex/react';
  */
 
 export type Sponsorship = {
-  campaignId: string;
   creativeId: string;
   headline: string;
   body: string;
   ctaLabel: string;
   ctaUrl: string;
   accentColor: string;
-  productName: string;
   label: string;
 };
 
@@ -28,13 +26,11 @@ type CreativeOut = {
   ctaLabel: string;
   ctaUrl: string;
   accentColor: string;
-  productName: string;
 };
 
 type PreviewOut =
   | {
       ok: true;
-      campaignId: string;
       creativeId: string;
       slotToken: string;
       label: string;
@@ -44,9 +40,6 @@ type PreviewOut =
 
 const previewRef = makeFunctionReference<'query', Record<string, unknown>, PreviewOut>(
   'ads/serve:slotPreview',
-);
-const serveRef = makeFunctionReference<'mutation', Record<string, unknown>, unknown>(
-  'ads/serve:serveSlot',
 );
 
 function viewerKey(): string {
@@ -76,19 +69,14 @@ export function useSponsorship(
       ? { placementKind, hubSlug, viewerKey: client.viewerKey }
       : 'skip',
   );
-  const lastBilled = useRef<string>('');
-
   useEffect(() => {
     if (!enabled || !preview || !preview.ok) return;
-    if (typeof window === 'undefined') return;
     const key = billedKey(placementKind, hubSlug);
-    // One painted surface bills exactly one creative per session. Once this
-    // slot has billed, later query winners in the same session must not bill
-    // again, or one bumper can charge two creatives.
+    // One painted surface bills one creative per session. A later query winner
+    // for the same slot must not bill again, or one bumper can charge two
+    // creatives. A failed serve clears the flag and never breaks the show.
     if (sessionStorage.getItem(key)) return;
-    if (lastBilled.current) return;
-    lastBilled.current = preview.campaignId;
-    sessionStorage.setItem(key, preview.campaignId);
+    sessionStorage.setItem(key, '1');
     void fetch('/api/ads/serve', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -101,8 +89,6 @@ export function useSponsorship(
         slotToken: preview.slotToken,
       }),
     }).catch(() => {
-      // A failed impression must never break the show; it simply is not billed.
-      lastBilled.current = '';
       sessionStorage.removeItem(key);
     });
   }, [enabled, hubSlug, placementKind, preview, client.viewerKey, options.placeId]);
@@ -111,7 +97,6 @@ export function useSponsorship(
   // The preview nests the creative; the surfaces read flat fields.
   const { creative } = preview;
   return {
-    campaignId: preview.campaignId,
     creativeId: preview.creativeId,
     label: preview.label,
     headline: creative.headline,
@@ -119,6 +104,5 @@ export function useSponsorship(
     ctaLabel: creative.ctaLabel,
     ctaUrl: creative.ctaUrl,
     accentColor: creative.accentColor,
-    productName: creative.productName,
   };
 }
