@@ -17,7 +17,7 @@
 - **Frontend Static Server:**
   - Root: `~/ai-town`, served from `dist/` on port 8808
   - Systemd unit: `systemctl --user status aitown-web.service`
-  - Build locally, then rsync `dist/` to `mikee-eq:~/ai-town/dist/` and restart `aitown-web.service`. The build reads `.env.production` with `VITE_CONVEX_URL=https://aitown.tv` and `VITE_CONVEX_SITE_URL=https://aitown.tv`.
+  - Deploy source is the `main` branch. Build from a `main` checkout: run `npm ci`, then `npm run build`, then rsync `dist/` to `mikee-eq:~/ai-town/dist/` and restart `aitown-web.service`. The source trees on `mikee-eq:~/ai-town` and `spark:~/ai-town` are synced from `main`; do not build from an old worktree without the ads code. The build reads `.env.production` with `VITE_CONVEX_URL=https://aitown.tv` and `VITE_CONVEX_SITE_URL=https://aitown.tv`.
 
 ## Convex backend on `spark`
 - Compose file: `~/aitown-convex/docker-compose.yml` (host network; port 3210 client API, 3211 HTTP actions)
