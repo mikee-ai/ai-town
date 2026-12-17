@@ -4157,3 +4157,50 @@ html[data-reduce-motion='1'] .mc-livechat-dot {
     backdrop-filter: none;
   }
 }
+
+/* ---- Sponsored billboard & feed post (ads platform) ---------------------- */
+.sponsored-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 9px 11px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-left: 3px solid #d8ff3e;
+  font-size: 12px;
+  color: #e8ebf0;
+  pointer-events: auto;
+}
+
+.sponsored-card .sponsored-tag {
+  font-size: 9px;
+  letter-spacing: 0.14em;
+  color: #0a0b0f;
+  background: #d8ff3e;
+  padding: 2px 5px;
+}
+
+.sponsored-card .sponsored-head {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.sponsored-card .sponsored-body {
+  color: #a7adbb;
+}
+
+.sponsored-card .sponsored-cta {
+  margin-left: auto;
+  font-size: 10px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  text-decoration: none;
+  border: 1px solid;
+  padding: 2px 6px;
+}
+
+.sponsored-feed {
+  margin-top: 0;
+}

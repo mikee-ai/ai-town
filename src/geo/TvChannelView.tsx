@@ -11,7 +11,7 @@ import SimsStage from './SimsStage';
 
 const AdminPanel = lazy(() => import('./AdminPanel'));
 const MapCanvas = lazy(() => import('./MapCanvas'));
-import { useSponsorship } from './useSponsorship';
+import { trackSponsorClick, useSponsorship } from './useSponsorship';
 import StreamChat from './StreamChat';
 import TeaserCard from './TeaserCard';
 import Timeline from './Timeline';
@@ -1198,21 +1198,7 @@ export default function TvChannelView({
                 target="_blank"
                 rel="noopener noreferrer nofollow sponsored"
                 style={{ borderColor: lowerThird.accentColor, color: lowerThird.accentColor }}
-                onClick={() => {
-                  // A click is the only billable event for a cpc campaign.
-                  void fetch('/api/ads/click', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({
-                      creativeId: lowerThird.creativeId,
-                      // The click only counts if this viewer saw the creative.
-                      viewerKey:
-                        (typeof window !== 'undefined' &&
-                          localStorage.getItem('aitown_ads_viewer')) ||
-                        'anonymous',
-                    }),
-                  }).catch(() => undefined);
-                }}
+                onClick={() => trackSponsorClick(lowerThird.creativeId)}
               >
                 {lowerThird.ctaLabel}
               </a>

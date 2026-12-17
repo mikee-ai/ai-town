@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { makeFunctionReference } from 'convex/server';
 import { useQuery } from 'convex/react';
 
@@ -56,6 +56,33 @@ function billedKey(kind: string, hubSlug: string): string {
   return `aitown_ads_billed:${kind}:${hubSlug}`;
 }
 
+/** Record a click on a paid creative for the current viewer (cpc billing). */
+export function trackSponsorClick(creativeId: string): void {
+  if (typeof window === 'undefined') return;
+  void fetch('/api/ads/click', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      creativeId,
+      // The click only counts if this viewer saw the creative.
+      viewerKey: localStorage.getItem('aitown_ads_viewer') || 'anonymous',
+    }),
+  }).catch(() => undefined);
+}
+
+function toSponsorship(preview: Extract<PreviewOut, { ok: true }>): Sponsorship {
+  const { creative } = preview;
+  return {
+    creativeId: preview.creativeId,
+    label: preview.label,
+    headline: creative.headline,
+    body: creative.body,
+    ctaLabel: creative.ctaLabel,
+    ctaUrl: creative.ctaUrl,
+    accentColor: creative.accentColor,
+  };
+}
+
 export function useSponsorship(
   placementKind: 'ticker' | 'tv_bumper' | 'lower_third' | 'feed_post' | 'venue_sign' | 'billboard',
   hubSlug: string,
@@ -63,6 +90,8 @@ export function useSponsorship(
 ): Sponsorship | null {
   const enabled = options.enabled ?? true;
   const client = useMemo(() => ({ viewerKey: viewerKey() }), []);
+  const painted = useRef(new Map<string, Sponsorship>());
+  const slotKey = `${placementKind}:${hubSlug}`;
   const preview = useQuery(
     previewRef,
     enabled && hubSlug
@@ -70,7 +99,8 @@ export function useSponsorship(
       : 'skip',
   );
   useEffect(() => {
-    if (!enabled || !preview || !preview.ok) return;
+    if (!enabled || !hubSlug || !preview || !preview.ok) return;
+    painted.current.set(slotKey, toSponsorship(preview));
     const key = billedKey(placementKind, hubSlug);
     // One painted surface bills one creative per session. A later query winner
     // for the same slot must not bill again, or one bumper can charge two
@@ -91,18 +121,11 @@ export function useSponsorship(
     }).catch(() => {
       sessionStorage.removeItem(key);
     });
-  }, [enabled, hubSlug, placementKind, preview, client.viewerKey, options.placeId]);
+  }, [enabled, hubSlug, slotKey, placementKind, preview, client.viewerKey, options.placeId]);
 
-  if (!enabled || !preview || !preview.ok) return null;
-  // The preview nests the creative; the surfaces read flat fields.
-  const { creative } = preview;
-  return {
-    creativeId: preview.creativeId,
-    label: preview.label,
-    headline: creative.headline,
-    body: creative.body,
-    ctaLabel: creative.ctaLabel,
-    ctaUrl: creative.ctaUrl,
-    accentColor: creative.accentColor,
-  };
+  if (!enabled || !hubSlug) return null;
+  if (preview && preview.ok) return toSponsorship(preview);
+  // Once this slot has painted in the session, keep that creative on screen
+  // when the billed impression makes the live preview hit the frequency cap.
+  return painted.current.get(slotKey) ?? null;
 }

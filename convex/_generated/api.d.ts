@@ -20,6 +20,7 @@ import type * as ads_logic_pricing from "../ads/logic/pricing.js";
 import type * as ads_logic_slotToken from "../ads/logic/slotToken.js";
 import type * as ads_logic_worldLogic from "../ads/logic/worldLogic.js";
 import type * as ads_manage from "../ads/manage.js";
+import type * as ads_seed from "../ads/seed.js";
 import type * as ads_serve from "../ads/serve.js";
 import type * as ads_world from "../ads/world.js";
 import type * as agent_conversation from "../agent/conversation.js";
@@ -165,6 +166,7 @@ declare const fullApi: ApiFromModules<{
   "ads/logic/slotToken": typeof ads_logic_slotToken;
   "ads/logic/worldLogic": typeof ads_logic_worldLogic;
   "ads/manage": typeof ads_manage;
+  "ads/seed": typeof ads_seed;
   "ads/serve": typeof ads_serve;
   "ads/world": typeof ads_world;
   "agent/conversation": typeof agent_conversation;

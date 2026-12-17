@@ -3,7 +3,9 @@ import { dayOf, formatTownTime, minuteOfDay, statusAt } from '../../convex/geo/g
 import { formatCh, type HubDetail, type HubWeather, type Resident, type TownEvent } from './types';
 import PollsPanel from './PollsPanel';
 import EventsPanel from './EventsPanel';
+import SponsoredCard from './SponsoredCard';
 import TownSquarePanel from './TownSquarePanel';
+import { useSponsorship } from './useSponsorship';
 
 type Chat = {
   _id?: string;
@@ -107,6 +109,8 @@ export default function TownPanel({
 }) {
   const [placeFilter, setPlaceFilter] = useState<PlaceFilter>('all');
   const [expandedPlaceId, setExpandedPlaceId] = useState<string | null>(null);
+  // A paid billboard for this town, billed once per session when it paints.
+  const billboard = useSponsorship('billboard', hub.slug);
 
   const now = minuteOfDay(minute);
   const minuteBucket = Math.floor(now);
@@ -212,6 +216,7 @@ export default function TownPanel({
       </div>
 
       <p className="geo-blurb">{hub.blurb}</p>
+      {billboard ? <SponsoredCard sponsor={billboard} variant="billboard" /> : null}
 
       {storylines.length ? (
         <div style={{ marginTop: 12 }}>

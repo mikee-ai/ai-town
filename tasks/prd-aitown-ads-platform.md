@@ -97,3 +97,17 @@ micros), and a second channel change in the same session added no second bill.
 Payments of any kind (the ledger is simulated), refunds, disputes, advertiser approval
 workflow, per-impression reporting exports, a venue-sign headline (the sign takes the
 sponsor's accent colour only).
+
+## Demo inventory (all 7 placement kinds)
+
+`convex/ads/seed.ts` (`npx convex run ads/seed:seedDemoAds`) ensures one active advertiser
+and one active campaign plus creative for each of the 7 placement kinds: all hubs, $2.00
+CPM bids, $1.00 total and $0.50 daily budgets over 30 days, funded with $10 of simulated
+credit. It is idempotent: a second run adds what is missing, refreshes the demo copy,
+re-arms demo campaigns whose budget or window ran out, and restores the demo credit to
+$10. Every impression still goes through the auction, slot token and ledger.
+
+Surfaces for all seven kinds: ticker (`NetworkTicker`), lower third and TV bumper
+(`TvChannelView`), venue sign accent (`SimsStage`), product seed (`pulseContext` /
+`applyPulseBatch`), billboard (`TownPanel` in the town map view) and sponsored feed post
+(`Overview` at the top of the map view's network feed).

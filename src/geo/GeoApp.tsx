@@ -6,7 +6,8 @@ import { makeFunctionReference } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import { formatTownTime, minuteOfDay, statusAt, dayOf, townDate, MINUTES_PER_DAY } from '../../convex/geo/geometry';
 import NetworkTicker from './NetworkTicker';
-import { useSponsorship } from './useSponsorship';
+import SponsoredCard from './SponsoredCard';
+import { useSponsorship, type Sponsorship } from './useSponsorship';
 import TvChannelView from './TvChannelView';
 import { formatCh, type HubSummary, type ViewMode } from './types';
 
@@ -325,6 +326,11 @@ function GeoAppInner() {
   const tickerHubSlug =
     (currentEntry as { hubSlug?: string } | null)?.hubSlug ?? hubs[0]?.slug ?? '';
   const tickerSponsor = useSponsorship('ticker', tickerHubSlug, { enabled: mode !== 'admin' });
+  // The sponsored feed post rides the map's network feed, so it only previews
+  // while that feed is on screen.
+  const feedSponsor = useSponsorship('feed_post', tickerHubSlug, {
+    enabled: mode === 'map' && !slug && Boolean(tickerHubSlug),
+  });
   const activeKeys = useMemo(() => new Set(directory?.activeKeys ?? []), [directory?.activeKeys]);
   const hub = hubQ?.hub ?? null;
   const residents = hubQ?.residents ?? [];
@@ -648,6 +654,7 @@ function GeoAppInner() {
                         stats={stats}
                         live={netFeed?.chats ?? []}
                         posts={netFeed?.posts ?? []}
+                        feedSponsor={feedSponsor}
                         onPick={(s) => setSlug(s)}
                         onTuneChannel={tuneToChannel}
                       />
@@ -695,10 +702,12 @@ function Overview({
   stats,
   live,
   posts,
+  feedSponsor,
   onPick,
   onTuneChannel,
 }: {
   stats?: { hubs: number; residents: number; places: number; chats: number; meters: number; posts?: number };
+  feedSponsor: Sponsorship | null;
   live: {
     _id?: string;
     hubName: string;
@@ -739,6 +748,7 @@ function Overview({
       </div>
 
       <div className="geo-section-title">live across the network</div>
+      {feedSponsor ? <SponsoredCard sponsor={feedSponsor} variant="feed" /> : null}
       {posts.slice(0, 4).map((p) => (
         <button
           key={p._id}
