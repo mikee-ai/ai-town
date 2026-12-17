@@ -13,6 +13,7 @@
 - **Cloudflare Tunnel:** `aitown` (`bb56cf77-e704-4829-b3c6-88376c929607`)
   - Config: `~/.cloudflared-migrated/config-aitown.yml` (host mikee-eq)
   - Systemd unit: `systemctl --user status aitown-tunnel.service`
+  - A second connector runs on spark (`~/.cloudflared/config-aitown.yml`, unit `aitown-tunnel.service` on spark). Both configs must carry the `^/api/ads(/|$)` rule before the `/api` rule; an old rule on either connector makes `/api/ads/*` return intermittent 404s.
 - **Frontend Static Server:**
   - Root: `~/ai-town`, served from `dist/` on port 8808
   - Systemd unit: `systemctl --user status aitown-web.service`
@@ -26,7 +27,7 @@
 ## Ads platform
 - **Secret:** `ADS_SLOT_TOKEN_SECRET` must be in the Convex deployment env and in `spark:~/.aitown-selfhost.env` so `npx convex deploy --env-file` keeps it. Set it by piping a value through stdin to `npx convex env set ADS_SLOT_TOKEN_SECRET`.
 - **Demo inventory:** `npx convex run ads/seed:seedDemoAds '{}'` fills all 7 placement kinds (`billboard`, `venue_sign`, `tv_bumper`, `lower_third`, `ticker`, `feed_post`, `product_seed`). It is idempotent and re-arms exhausted campaigns.
-- **HTTP routes:** `/api/ads/*` is served by Convex HTTP actions on spark port 3211. Without the tunnel rule above it returns 404.
+- **HTTP routes:** `/api/ads/*` is served by Convex HTTP actions on spark port 3211. Without the tunnel rule on both connectors it returns intermittent 404s.
 
 ## Community Desk (real-world comments)
 
