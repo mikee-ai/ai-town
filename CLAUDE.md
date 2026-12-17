@@ -13,6 +13,7 @@
 - **Cloudflare Tunnel:** `aitown` (`bb56cf77-e704-4829-b3c6-88376c929607`)
   - Config: `~/.cloudflared-migrated/config-aitown.yml` (host mikee-eq)
   - Systemd unit: `systemctl --user status aitown-tunnel.service`
+  - A second connector runs on spark (`~/.cloudflared/config-aitown.yml`, unit `aitown-tunnel.service` on spark). Both configs must carry the `^/api/ads(/|$)` rule before the `/api` rule; an old rule on either connector makes `/api/ads/*` return intermittent 404s.
 - **Frontend Static Server:**
   - Root: `~/ai-town`, served from `dist/` on port 8808
   - Systemd unit: `systemctl --user status aitown-web.service`
