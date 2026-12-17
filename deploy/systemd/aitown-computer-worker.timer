@@ -1,0 +1,10 @@
+[Unit]
+Description=Watchdog Timer for AI Town Per-Character Computer Worker
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=1m
+Unit=aitown-computer-worker.service
+
+[Install]
+WantedBy=timers.target

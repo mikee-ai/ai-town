@@ -1,0 +1,78 @@
+{
+  "_note": "One tick of one channel, after the contract in 03-tiny-llm-contract.md is implemented. Fields marked (existing) are already written by applyPulseBatch; the rest are additions. Shapes are from cast/life-shapes.md. This object is illustrative, not a schema file.",
+  "simMin": 2831,
+  "timeLabel": "12:41 PM (Tuesday)",
+  "hubSlug": "ballantyne",
+  "hubName": "Ballantyne",
+  "idx": 44,
+  "channelNumber": 222,
+  "name": "Ruth Abernathy",
+  "shape": "carrying_a_number",
+  "age": 44,
+  "role": "paralegal",
+
+  "want": "to get to the other side of a number",
+  "cantSay": "what the number is",
+  "favoritePlaceName": "Cafe on Commons Pkwy",
+  "neighborName": "the man in 2A with the dog",
+  "unfinished": "envelope of receipts in the car door",
+
+  "weather": "84F, humid",
+  "placeName": "Cafe on Commons Pkwy",
+  "state": "at",
+  "stopActivity": "picking at a sandwich and the same page of an invoice",
+
+  "choice": {
+    "options": [
+      "order nothing and keep working",
+      "order a second coffee she does not want",
+      "leave and walk the long way back",
+      "text her sister back, briefly"
+    ],
+    "picked": 2,
+    "by": "llm",
+    "tokensIn": 171,
+    "tokensOut": 6,
+    "ms": 412
+  },
+
+  "drift": false,
+
+  "thought": "Three-forty. It's fine. It's Thursday.",
+  "activity": "walking the long way back past the lot",
+  "mood": "flat",
+
+  "feedKind": "none",
+  "feedText": "",
+
+  "memoryWritten": {
+    "kind": "money",
+    "importance": 0.65,
+    "text": "Walked past the truck instead of looking at it. 340 still.",
+    "recalledAs": "Walked past the truck instead of looking at it. 430 still.",
+    "drifted": true
+  },
+
+  "claims": [
+    {
+      "subject": "ruth",
+      "predicate": "truck_repair_cost",
+      "value": 340,
+      "heardValue": 430,
+      "sourceChar": "ruth",
+      "confidence": 0.9,
+      "retold": 0
+    }
+  ],
+
+  "vitals": { "energy": 61, "hunger": 38, "social": 33, "focus": 55, "moodScore": 46 },
+
+  "voice": {
+    "fired": true,
+    "line": "It's three-forty. It's fine.",
+    "validators": ["json", "no-third-person", "word-count", "banned-tokens", "proper-nouns", "trigram"],
+    "fallback": false
+  },
+
+  "_timing_note": "CHOOSE fires every tick. VOICE fires only when watchedUntil > now or the 25% roll hits. 40%+ of ticks must carry no feed item at all; this tick is one of them."
+}

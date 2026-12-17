@@ -1,0 +1,86 @@
+{
+  "project": "AI Town Carolinas - Autonomy Wave 2",
+  "branchName": "ralph/aitown-autonomy-wave2",
+  "description": "Stuck-job & stale-claim crash recovery, Cloudflare Email Worker DMARC/TLS-RPT parser, secure env-file proxy & headless Agent Zero task runner, fail-closed autonomy dispatcher, and /admin Autonomy & Mail UI panel.",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "Stuck-Job & Stale-Claim Reclaimer + Stalwart Brake Reset",
+      "description": "As an operator, I want automatic recovery for timed-out computer jobs and stale Stalwart outbox claims plus an admin bounce-brake reset so crashes never permanently wedge the 15-PC pool or mail queue.",
+      "acceptanceCriteria": [
+        "Add reclaimStaleComputerJobs handler and Convex mutation in convex/geo/characterComputers.ts reclaiming claimed/running jobs older than (timeoutSec + 60) seconds and returning affected computers to idle",
+        "Add reclaimStaleStalwartClaims (requeues claimed rows older than 10 min) and resetStalwartBounceBrake (resolves open stalwart_bounce_brake alerts and records a brakeResetAt cutoff so prior bounces do not re-trip the brake) in convex/geo/stalwartOutbox.ts",
+        "Wire POST /admin-api/computer/reclaim-stale, POST /admin-api/comms/stalwart/reclaim-stale, and POST /admin-api/comms/stalwart/reset-brake in convex/geo/adminHttp.ts",
+        "Add scheduled 10-minute cron jobs in convex/crons.ts (using internalMutation wrappers) for stale computer jobs and stale stalwart claims",
+        "Add unit tests in convex/geo/characterComputers.test.ts and convex/geo/stalwartOutbox.test.ts covering stale reclaim and brake reset",
+        "Tests pass: bun test convex/geo/characterComputers.test.ts convex/geo/stalwartOutbox.test.ts",
+        "Typecheck passes: npx tsc --noEmit"
+      ],
+      "priority": 1,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-002",
+      "title": "Cloudflare Email Worker DMARC & TLS-RPT Auto-Ingest",
+      "description": "As an operator, I want incoming dmarc@aitown.tv and tlsrpt@aitown.tv emails automatically parsed and ingested into /admin-api/email/deliverability/ingest instead of being rejected.",
+      "acceptanceCriteria": [
+        "Create workers/email-inbound/src/reports.ts exporting pure parseDmarcXml(xmlText) and parseTlsRptJson(jsonText) plus maybeGunzip(bytes)",
+        "Update workers/email-inbound/src/index.ts to detect recipients dmarc@aitown.tv and tlsrpt@aitown.tv, extract XML/JSON (including .gz attachments), and POST to /admin-api/email/deliverability/ingest",
+        "Create workers/email-inbound/src/reports.test.ts testing DMARC aggregate XML parsing (multiple records, spf/dkim pass + alignment) and TLS-RPT JSON parsing",
+        "Tests pass: bun test workers/email-inbound/src/reports.test.ts",
+        "Typecheck passes: npx tsc --noEmit"
+      ],
+      "priority": 2,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-003",
+      "title": "Per-Character Proxy Env-File & Headless Agent Zero Task Mode",
+      "description": "As an operator, I want computer_orchestrator.py to inject per-character proxy/LLM secrets via a 0600 temp --env-file (never in docker argv) and run headless mode=task jobs cleanly to completion.",
+      "acceptanceCriteria": [
+        "Extend claimNextComputerJob in convex/geo/characterComputers.ts to return characterEmail (chXXXX@aitown.tv) and optional egressHint (homeSignupExitIp / proxyRef if bound on characterDevices, never raw credentials)",
+        "Update scripts/computer_orchestrator.py to pass proxy/LLM env vars via a 0600 temporary --env-file deleted in a finally block instead of inline -e secrets in argv",
+        "Update scripts/computer_orchestrator.py so mode='task' runs a non-interactive headless Python runner inside agent0ai/agent-zero:latest that calls OpenAI-compatible AITOWN_LLM_BASE_URL (or prints dry-run summary) and exits cleanly with stdout",
+        "Update scripts/test_computer_orchestrator.py to test --env-file creation/cleanup, zero secrets in command argv, and mode='task' command assembly",
+        "Tests pass: python3 -m unittest scripts/test_computer_orchestrator.py && bun test convex/geo/characterComputers.test.ts",
+        "Typecheck passes: npx tsc --noEmit"
+      ],
+      "priority": 3,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-004",
+      "title": "Fail-Closed Autonomous Trigger Dispatcher Script & Tests",
+      "description": "As an operator, I want a paced Python dispatcher (scripts/autonomy_dispatcher.py) that connects character schedules/inbound comms to Per-Character Computers and the # A Pre-Post Self-Check gate without ever auto-publishing externally.",
+      "acceptanceCriteria": [
+        "Create scripts/autonomy_dispatcher.py supporting --once, --dry-run, --base-url (default http://127.0.0.1:8808), and --channels (comma list or sample)",
+        "Implement pure decision helper select_eligible_trigger(profile, computer_status, local_hour, now_ms) that skips characters outside chronotype active hours, quarantined, busy, or posted within 24h",
+        "When eligible (and not --dry-run), enqueue a fail-closed mode='task' computer job via POST /admin-api/computer/run with character voice context",
+        "Create scripts/test_autonomy_dispatcher.py covering active-hour gating, 24h cooldown, busy/quarantined skip, and dry-run output",
+        "Tests pass: python3 -m unittest scripts/test_autonomy_dispatcher.py",
+        "Typecheck passes: npx tsc --noEmit"
+      ],
+      "priority": 4,
+      "passes": true,
+      "notes": ""
+    },
+    {
+      "id": "US-005",
+      "title": "/admin Console Autonomy & Mail Operations Panel",
+      "description": "As an operator, I want an Autonomy & Mail tab in src/geo/AdminConsole.tsx to inspect and control Per-Character Computers, Grounded Presence (# A) drafts, Stalwart Outbox/Bounce Brake, and DMARC/TLS-RPT deliverability.",
+      "acceptanceCriteria": [
+        "Add an 'Autonomy & Mail' tab/section to src/geo/AdminConsole.tsx fetching /admin-api/computer/jobs, /admin-api/presence/drafts, /admin-api/comms/stalwart/health, and /admin-api/email/deliverability/summary",
+        "Include interactive controls: 'Run Computer Job' form (ch, mode, prompt -> POST /admin-api/computer/run), 'Reclaim Stale Jobs' button, and 'Reset Bounce Brake' button when tripped",
+        "Display DMARC/TLS-RPT health grade badge, SPF/DKIM/DMARC rates, and recent # A draft verdicts",
+        "Build passes: npm run build",
+        "Typecheck passes: npx tsc --noEmit"
+      ],
+      "priority": 5,
+      "passes": true,
+      "notes": ""
+    }
+  ]
+}

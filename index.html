@@ -3,16 +3,48 @@
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/x-icon" sizes="any" href="/favicon.ico" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>AI Town</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#0c0e10" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <title>AI Town TV · Carolinas — 1,620 Live Channels</title>
     <meta
       name="description"
-      content="A virtual town where AI characters live, chat and socialize"
+      content="Watch 1,620 autonomous AI residents live their daily lives across 15 real Carolinas towns — multi-channel TV, control room wall, live weather, and street-level tracking."
     />
-    <script defer data-domain="convex.dev" src="https://plausible.io/js/script.js"></script>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <!-- Static boot splash: paints as soon as the stylesheet lands, long before the JS
+           bundles execute. React replaces it when the app mounts. -->
+      <div
+        id="boot"
+        style="position:fixed;inset:0;background:#0c0e10;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace"
+      >
+        <div style="font-size:22px;font-weight:800;letter-spacing:0.14em;color:#d8ff3e">AI TOWN TV</div>
+        <div style="font-size:12px;letter-spacing:0.22em;color:#6f82a3">TUNING TO THE LIVE TOWN…</div>
+        <div
+          style="width:34px;height:3px;background:#d8ff3e;border-radius:2px;animation:bootpulse 1.1s ease-in-out infinite"
+        ></div>
+      </div>
+    </div>
+    <style>
+      @media (prefers-reduced-motion: reduce) {
+        #boot > div:last-child {
+          animation: none;
+        }
+      }
+      @keyframes bootpulse {
+        0%,
+        100% {
+          opacity: 0.25;
+        }
+        50% {
+          opacity: 1;
+        }
+      }
+    </style>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

@@ -1,0 +1,897 @@
+{
+  "asheville": {
+    "streets": [
+      "Alexander Drive",
+      "Asheland Avenue",
+      "Banks Avenue",
+      "Battery Park Alley",
+      "Battery Park Avenue",
+      "Battle Square",
+      "Biltmore Ave",
+      "Biltmore Avenue",
+      "Broadway Street",
+      "Buchanan Place",
+      "Buxton Ave;Buxton Avenue",
+      "Buxton Avenue",
+      "Carroll Avenue",
+      "Charlotte Street",
+      "Choctaw Street",
+      "Church Street",
+      "Circle Street",
+      "Clayton Street",
+      "College Place",
+      "College Street",
+      "Commerce Street",
+      "Courtland Avenue",
+      "Coxe Avenue",
+      "Eagle Street",
+      "East Chestnut Street",
+      "East Walnut Street",
+      "Elm Street",
+      "George Washington Carver Avenue",
+      "Haywood St",
+      "Haywood Street",
+      "Hill Street",
+      "Hilliard Avenue",
+      "Hunt Hill Place",
+      "Lyman Street",
+      "McCormick Place",
+      "McDowell Street",
+      "Merrimon Avenue",
+      "Millard Avenue",
+      "Montford Avenue",
+      "North French Broad Avenue",
+      "North Lexington Avenue",
+      "North Liberty Street",
+      "North Market Street",
+      "North Spruce Street",
+      "O Henry Avenue",
+      "Oak Plaza",
+      "Oak Street",
+      "Otis Street",
+      "Page Avenue",
+      "Patton Ave",
+      "Patton Avenue",
+      "Phifer Street",
+      "Pine Street",
+      "Rankin Avenue",
+      "Sears Alley",
+      "South Charlotte Street",
+      "South French Broad Avenue",
+      "South Lexington Avenue",
+      "South Market Street",
+      "South Pack Square"
+    ],
+    "hoods": [
+      {
+        "name": "Wind Oaks Town Homes",
+        "lat": 35.5901123,
+        "lng": -82.5409585
+      },
+      {
+        "name": "South Slope",
+        "lat": 35.5895547,
+        "lng": -82.5539375
+      }
+    ],
+    "home": {
+      "lat": 35.5895547,
+      "lng": -82.5539375,
+      "name": "South Slope"
+    }
+  },
+  "ballantyne": {
+    "streets": [
+      "15205 John J Delaney Dr",
+      "Ballantyne Commons Parkway",
+      "Ballantyne Corporate Place",
+      "Ballantyne Crossing Avenue",
+      "Ballantyne Village Way",
+      "Bowl Street",
+      "Brixham Hill Avenue",
+      "Conlan Circle",
+      "Copper Way",
+      "Don Lochman Lane",
+      "John J Delaney Drive",
+      "Johnston Road",
+      "Pineville-Matthews Road",
+      "Toringdon Way"
+    ],
+    "hoods": [
+      {
+        "name": "Ballantyne",
+        "lat": 35.0546593,
+        "lng": -80.8502463
+      }
+    ],
+    "home": {
+      "lat": 35.0546593,
+      "lng": -80.8502463,
+      "name": "Ballantyne"
+    }
+  },
+  "beaufort": {
+    "streets": [
+      "Bay Street",
+      "Bladen Street",
+      "Boundary Street",
+      "Carteret Street",
+      "Charles Street",
+      "Congress Street",
+      "Craven Street",
+      "Harrington Street",
+      "King Street",
+      "Newcastle Street",
+      "North Street",
+      "Prince Street",
+      "Scott Street",
+      "West Street",
+      "West Street EXT"
+    ],
+    "hoods": [
+      {
+        "name": "Beaufort Historic District",
+        "lat": 32.4335256,
+        "lng": -80.671773
+      },
+      {
+        "name": "The Point",
+        "lat": 32.43088,
+        "lng": -80.6694337
+      },
+      {
+        "name": "The Point",
+        "lat": 32.4337986,
+        "lng": -80.6668069
+      }
+    ],
+    "home": {
+      "lat": 32.43088,
+      "lng": -80.6694337,
+      "name": "The Point"
+    }
+  },
+  "bluffton": {
+    "streets": [
+      "Bluffton Road",
+      "Boundary Street",
+      "Burnt Church Road",
+      "Captains Cove",
+      "May River Road",
+      "Palmetto Way",
+      "Ulmer Road"
+    ],
+    "hoods": [
+      {
+        "name": "Stock Farm",
+        "lat": 32.2349372,
+        "lng": -80.8715361
+      }
+    ],
+    "home": {
+      "lat": 32.2349372,
+      "lng": -80.8715361,
+      "name": "Stock Farm"
+    }
+  },
+  "charleston": {
+    "streets": [
+      "Alexander Street",
+      "Ann Street",
+      "Anson Street",
+      "Archdale Street",
+      "Ashley Avenue",
+      "Beaufain Street",
+      "Broad Street",
+      "Bull Street",
+      "Calhoun Street",
+      "Chalmers Street",
+      "Chapel Street",
+      "Charlotte Street",
+      "Chisolm Street",
+      "Church Street",
+      "Clifford Street",
+      "Coming Street",
+      "Concord Street",
+      "Cone Street",
+      "Cumberland Street",
+      "Desportes Court",
+      "East Battery",
+      "East Bay Street",
+      "Elizabeth Street",
+      "Exchange Street",
+      "Faber Street",
+      "Fulton Street",
+      "George Street",
+      "Gillon Street",
+      "Glebe Street",
+      "Guignard Street",
+      "Hasell Street",
+      "Hayne Street",
+      "Horlbeck Alley",
+      "John Street",
+      "King Street",
+      "Laurens Street",
+      "Lenwood Boulevard",
+      "Liberty Street",
+      "Logan Street",
+      "Magazine Street",
+      "Maiden Lane",
+      "Market Street",
+      "Mary Street",
+      "Meeting Street",
+      "Montagu Street",
+      "Murray Boulevard",
+      "North Adgers Wharf",
+      "North Market Street",
+      "Orange Street",
+      "Pinckney Street",
+      "Pitt Street",
+      "Princess Street",
+      "Prioleau Street",
+      "Queen Street",
+      "Radcliffe Street",
+      "Rutledge Avenue",
+      "Smith Street",
+      "Society Street",
+      "South Adgers Wharf",
+      "South Battery"
+    ],
+    "hoods": [
+      {
+        "name": "Aquarium Wharf",
+        "lat": 32.7901988,
+        "lng": -79.9273402
+      },
+      {
+        "name": "South of Broad",
+        "lat": 32.7724944,
+        "lng": -79.9322328
+      },
+      {
+        "name": "French Quarter",
+        "lat": 32.7783184,
+        "lng": -79.929368
+      },
+      {
+        "name": "King Street Fashion District",
+        "lat": 32.782051,
+        "lng": -79.9337969
+      },
+      {
+        "name": "Ansonborough",
+        "lat": 32.7839818,
+        "lng": -79.9303071
+      },
+      {
+        "name": "Harleston Village",
+        "lat": 32.7799909,
+        "lng": -79.9402079
+      },
+      {
+        "name": "Wraggborough",
+        "lat": 32.7900412,
+        "lng": -79.9334102
+      },
+      {
+        "name": "Radcliffeborough",
+        "lat": 32.787086,
+        "lng": -79.9417753
+      },
+      {
+        "name": "Harleston Green",
+        "lat": 32.7827973,
+        "lng": -79.9426034
+      },
+      {
+        "name": "Wraggborough Square",
+        "lat": 32.7910589,
+        "lng": -79.9336977
+      }
+    ],
+    "home": {
+      "lat": 32.7783184,
+      "lng": -79.929368,
+      "name": "French Quarter"
+    }
+  },
+  "dilworth": {
+    "streets": [
+      "Arlington Avenue",
+      "Buchanan Street",
+      "Camden Road",
+      "Cleveland Avenue",
+      "E Kingston Ave",
+      "E. Park Ave",
+      "East Bland Street",
+      "East Boulevard",
+      "East Kingston Avenue",
+      "East Morehead Street",
+      "East Park Avenue",
+      "East Tremont Avenue",
+      "East Worthington Avenue",
+      "Elmhurst Road",
+      "Hawkins Street",
+      "Iverson Way",
+      "Lincoln Street",
+      "Lyndhurst Avenue",
+      "Morehead Square Drive",
+      "Park Road",
+      "Rampart Street",
+      "Remount Road",
+      "Rensselaer Avenue",
+      "South Boulevard",
+      "South Church Street",
+      "South College Street",
+      "South Mint Street",
+      "South Tryon Street",
+      "Springdale Avenue",
+      "Spruce Street",
+      "Vantage Park Drive",
+      "West Bland Street",
+      "West Boulevard",
+      "West Morehead Street",
+      "West Palmer Street",
+      "West Park Avenue",
+      "West Summit Avenue",
+      "West Tremont Avenue",
+      "West Worthington Avenue",
+      "Winnifred Street",
+      "Winona Street"
+    ],
+    "hoods": [
+      {
+        "name": "Wilmore",
+        "lat": 35.2157958,
+        "lng": -80.8657754
+      },
+      {
+        "name": "Dilworth",
+        "lat": 35.2066117,
+        "lng": -80.8509137
+      },
+      {
+        "name": "South End",
+        "lat": 35.212593,
+        "lng": -80.8588314
+      },
+      {
+        "name": "Wilmore",
+        "lat": 35.2184264,
+        "lng": -80.8661584
+      },
+      {
+        "name": "Brookhill",
+        "lat": 35.2091939,
+        "lng": -80.8693944
+      },
+      {
+        "name": "South End",
+        "lat": 35.2120141,
+        "lng": -80.8583904
+      },
+      {
+        "name": "Dilworth Historic District",
+        "lat": 35.206531,
+        "lng": -80.8499712
+      }
+    ],
+    "home": {
+      "lat": 35.2120141,
+      "lng": -80.8583904,
+      "name": "South End"
+    }
+  },
+  "columbia": {
+    "streets": [
+      "1/2 Gervais Street",
+      "Assembly Street",
+      "Barnwell Street",
+      "Blanding Street",
+      "Blossom Street",
+      "Bull Street",
+      "Calhoun Street",
+      "College Street",
+      "Devine Street",
+      "Elmwood Avenue",
+      "Gadsden Street",
+      "Gervais Street",
+      "Greene Street",
+      "Gregg Street",
+      "Hampton Street",
+      "Huger Street",
+      "Lady Street",
+      "Laurel Street",
+      "Laurens Street",
+      "Lincoln Street",
+      "Main St",
+      "Main Street",
+      "Marion Street",
+      "Park Street",
+      "Pendleton Street",
+      "Pickens Street",
+      "Richland Street",
+      "Senate Street",
+      "Sumter Street",
+      "Taylor St",
+      "Taylor Street",
+      "Taylor Street at Marion Street",
+      "Washington Street",
+      "Wayne Street"
+    ],
+    "hoods": [
+      {
+        "name": "The Vista",
+        "lat": 33.9997435,
+        "lng": -81.038527
+      },
+      {
+        "name": "Main Street District",
+        "lat": 34.005269,
+        "lng": -81.0353213
+      },
+      {
+        "name": "Governor's Hill",
+        "lat": 34.0068656,
+        "lng": -81.0427013
+      }
+    ],
+    "home": {
+      "lat": 34.005269,
+      "lng": -81.0353213,
+      "name": "Main Street District"
+    }
+  },
+  "fort-mill": {
+    "streets": [
+      "Academy Street",
+      "Clebourne Street",
+      "Dobys Bridge Road",
+      "Harris Street",
+      "Joe Louis Street",
+      "Main Street",
+      "Monroe White Street",
+      "SC 160",
+      "Spratt Street",
+      "Steele Street",
+      "Tom Hall Street",
+      "Wellness Way",
+      "White Street"
+    ],
+    "hoods": [
+      {
+        "name": "Whiteville Park",
+        "lat": 35.0129252,
+        "lng": -80.9392422
+      },
+      {
+        "name": "Old Orchid",
+        "lat": 35.0009809,
+        "lng": -80.9559096
+      },
+      {
+        "name": "Savannah",
+        "lat": 34.9999456,
+        "lng": -80.9242738
+      },
+      {
+        "name": "Kimbrell Crossing",
+        "lat": 35.0032332,
+        "lng": -80.9212372
+      },
+      {
+        "name": "McKindry",
+        "lat": 34.9982111,
+        "lng": -80.9300745
+      },
+      {
+        "name": "Ardrey Acres",
+        "lat": 35.0006435,
+        "lng": -80.9303088
+      },
+      {
+        "name": "The Meadows",
+        "lat": 35.0044279,
+        "lng": -80.934419
+      },
+      {
+        "name": "Millbank",
+        "lat": 34.9994044,
+        "lng": -80.9399674
+      },
+      {
+        "name": "Stirling",
+        "lat": 34.9962075,
+        "lng": -80.9287611
+      },
+      {
+        "name": "Friendfield",
+        "lat": 34.9963732,
+        "lng": -80.9247395
+      }
+    ],
+    "home": {
+      "lat": 35.0129252,
+      "lng": -80.9392422,
+      "name": "Whiteville Park"
+    }
+  },
+  "greenville": {
+    "streets": [
+      "Beattie Place",
+      "Buncombe Street",
+      "College Street",
+      "East Broad Street",
+      "East Camperdown Way",
+      "East Coffee Street",
+      "East Court Street",
+      "East McBee Avenue",
+      "East Mcbee Avenue",
+      "East North Street",
+      "East Washington Street",
+      "Falls Park Drive",
+      "Falls Street",
+      "Hampton Avenue",
+      "Heritage Green Place",
+      "North Academy Street",
+      "North Church Street",
+      "North Laurens Street",
+      "North Main Street",
+      "North Spring Street",
+      "Pettigru Street",
+      "River Street",
+      "Riverplace",
+      "South Laurens Street",
+      "South Main Street",
+      "Townes Street",
+      "Viola Street",
+      "West Broad Street",
+      "West McBee Avenue",
+      "West Mcbee Avenue",
+      "West North Street",
+      "West Park Avenue",
+      "West Washington Street",
+      "Williams Street"
+    ],
+    "hoods": [
+      {
+        "name": "Downtown",
+        "lat": 34.850749,
+        "lng": -82.3989611
+      },
+      {
+        "name": "Court View Townhomes",
+        "lat": 34.8515207,
+        "lng": -82.40827
+      },
+      {
+        "name": "Pettigru Street Historic District",
+        "lat": 34.849825,
+        "lng": -82.3895289
+      }
+    ],
+    "home": {
+      "lat": 34.850749,
+      "lng": -82.3989611,
+      "name": "Downtown"
+    }
+  },
+  "lake-norman": {
+    "streets": [
+      "Armour Street",
+      "Bailey Road",
+      "Birkdale Commons Parkway",
+      "Caldwell Creek Drive",
+      "Caldwell Lane",
+      "Catawba Avenue",
+      "Chartwell Center Drive",
+      "Coachmans Trace",
+      "Delburg Street",
+      "Depot Street",
+      "Griffith Street",
+      "Harbor Light Boulevard",
+      "Harbour Place Drive",
+      "Holly Crest Lane",
+      "Jetton Road",
+      "Jetton Street",
+      "Kaufinger Street",
+      "Kenton Drive",
+      "Knockando Lane",
+      "Lake Park Drive",
+      "Legion Street",
+      "Liath Way",
+      "Lindholm Drive",
+      "Liverpool Parkway",
+      "Magnolia Estates Drive",
+      "NC Highway 73",
+      "Norman Island Drive",
+      "North Cove Road",
+      "North Main Street",
+      "Northcross Drive",
+      "Old Statesville Road",
+      "One Norman Boulevard",
+      "Patterson Court Circle",
+      "Peninsula Drive",
+      "Regency Park Drive",
+      "Sam Furr Road",
+      "Sherrill Estates Road",
+      "Shipley Lane",
+      "Smith Circle",
+      "South Faulkner Way",
+      "South Main Street",
+      "South Street",
+      "Statesville Road",
+      "Tailwind Lane",
+      "Torrence Chapel Road",
+      "Townley Road",
+      "W. Catawba Ave",
+      "West Catawba Avenue",
+      "Westmoreland Road",
+      "Zion Avenue"
+    ],
+    "hoods": [
+      {
+        "name": "Caldwell",
+        "lat": 35.4536826,
+        "lng": -80.8429011
+      },
+      {
+        "name": "Hicks Crossroads",
+        "lat": 35.4263988,
+        "lng": -80.917457
+      },
+      {
+        "name": "Birkdale",
+        "lat": 35.4435194,
+        "lng": -80.882003
+      },
+      {
+        "name": "Downtown",
+        "lat": 35.4992273,
+        "lng": -80.8484612
+      },
+      {
+        "name": "Downtown",
+        "lat": 35.481643,
+        "lng": -80.8590296
+      },
+      {
+        "name": "Reserve at Langtree Plantation",
+        "lat": 35.5248053,
+        "lng": -80.8785711
+      },
+      {
+        "name": "Bailey Springs Neighborhood",
+        "lat": 35.473033,
+        "lng": -80.827115
+      }
+    ],
+    "home": {
+      "lat": 35.47710142187672,
+      "lng": -80.89430426390055,
+      "name": "Cornelius residential streets"
+    }
+  },
+  "monroe": {
+    "streets": [
+      "Cedar Street",
+      "East Franklin Street",
+      "East Windsor Street",
+      "I B Shive Drive",
+      "Indian Trail Fairview Road",
+      "Lancaster Avenue",
+      "North Johnson Street",
+      "Skyway Drive"
+    ],
+    "hoods": [
+      {
+        "name": "Monroe residential streets",
+        "lat": 34.979336327441274,
+        "lng": -80.5535644605857
+      }
+    ],
+    "home": {
+      "lat": 34.979336327441274,
+      "lng": -80.5535644605857,
+      "name": "Monroe residential streets"
+    }
+  },
+  "mount-pleasant": {
+    "streets": [
+      "Church Street",
+      "Coleman Boulevard",
+      "Haddrell Street",
+      "Hibben Street",
+      "Mill Street",
+      "Morrison Street",
+      "Pitt Street",
+      "Royall Avenue",
+      "Shrimp Boat Lane",
+      "Simmons Street",
+      "West Coleman Boulevard",
+      "Whilden Street"
+    ],
+    "hoods": [
+      {
+        "name": "Old Village Historic District",
+        "lat": 32.7873104,
+        "lng": -79.876749
+      },
+      {
+        "name": "Patriot's Province",
+        "lat": 32.7984623,
+        "lng": -79.8871369
+      },
+      {
+        "name": "Cooper Estates",
+        "lat": 32.799992,
+        "lng": -79.8787009
+      },
+      {
+        "name": "The Groves",
+        "lat": 32.8015844,
+        "lng": -79.8841819
+      },
+      {
+        "name": "The Groves Manor",
+        "lat": 32.7965806,
+        "lng": -79.8830849
+      },
+      {
+        "name": "Millwood",
+        "lat": 32.7955358,
+        "lng": -79.8809116
+      },
+      {
+        "name": "Brookgreen Meadow",
+        "lat": 32.7951866,
+        "lng": -79.8707557
+      },
+      {
+        "name": "Sunset Farms",
+        "lat": 32.7935958,
+        "lng": -79.874846
+      }
+    ],
+    "home": {
+      "lat": 32.7955358,
+      "lng": -79.8809116,
+      "name": "Millwood"
+    }
+  },
+  "spartanburg": {
+    "streets": [
+      "Advent Street",
+      "Archer Street",
+      "Dunbar Street",
+      "East Broad Street",
+      "East Daniel Morgan Avenue",
+      "East Henry Street",
+      "East Kennedy Street",
+      "East Main Street",
+      "East Saint John Street",
+      "Ezell Street",
+      "Henry Place",
+      "Magnolia Street",
+      "North Church Street",
+      "North Church Street;Dunbar Street",
+      "North Converse Street",
+      "North Dean Street",
+      "North Liberty Street",
+      "North Spring Street",
+      "South Church Street",
+      "South Converse Street;East Kennedy Street",
+      "South Daniel Morgan Avenue",
+      "South Liberty Street",
+      "South Spring Street",
+      "Wall Street",
+      "West Henry Street",
+      "West Main Street",
+      "Wood Row"
+    ],
+    "hoods": [
+      {
+        "name": "South Converse",
+        "lat": 34.942504,
+        "lng": -81.9195597
+      },
+      {
+        "name": "Hampton Heights",
+        "lat": 34.9403852,
+        "lng": -81.9328451
+      }
+    ],
+    "home": {
+      "lat": 34.9403852,
+      "lng": -81.9328451,
+      "name": "Hampton Heights"
+    }
+  },
+  "summerville": {
+    "streets": [
+      "Central Avenue",
+      "East 3rd North Street",
+      "East Hayne Street",
+      "North Cedar Street",
+      "North Gum Street",
+      "North Main",
+      "North Main Street",
+      "Parkway Avenue",
+      "South Cedar Street",
+      "South Magnolia Street",
+      "South Main Street",
+      "West 5th North\u00a0Street"
+    ],
+    "hoods": [
+      {
+        "name": "Summerville residential streets",
+        "lat": 33.01772797213582,
+        "lng": -80.17109077972508
+      }
+    ],
+    "home": {
+      "lat": 33.01772797213582,
+      "lng": -80.17109077972508,
+      "name": "Summerville residential streets"
+    }
+  },
+  "weddington": {
+    "streets": [
+      "Antioch Church Road",
+      "Ballantyne Commons Parkway",
+      "Beau Riley Road",
+      "Blakeney Professional Drive",
+      "Bonds Grove Church Road",
+      "Broomes Old Mill Road",
+      "Bryant Farms Road",
+      "Camp Verde Lane",
+      "Community House Road",
+      "Elm Lane",
+      "Golf Links Drive",
+      "Kuykendall Road",
+      "Lester Davis Road",
+      "Marvin School Road",
+      "McKee Road",
+      "New Town Road",
+      "Piper Station Drive",
+      "Providence Church Lane",
+      "Providence Farm Lane",
+      "Providence Road",
+      "Providence Road South",
+      "Rea Road",
+      "Sandy Rock Place",
+      "South Providence Road",
+      "Tom Short Road",
+      "Waverly Center Drive",
+      "Waverly Walk Avenue",
+      "Weddington Road"
+    ],
+    "hoods": [
+      {
+        "name": "Blakeney",
+        "lat": 35.0336688,
+        "lng": -80.8054305
+      },
+      {
+        "name": "Cady Lake",
+        "lat": 35.0578409,
+        "lng": -80.7959437
+      },
+      {
+        "name": "Reavencrest",
+        "lat": 35.0480133,
+        "lng": -80.8030661
+      },
+      {
+        "name": "Raeburn",
+        "lat": 35.0457627,
+        "lng": -80.8094275
+      }
+    ],
+    "home": {
+      "lat": 35.02491918203665,
+      "lng": -80.76684100738053,
+      "name": "Weddington residential streets"
+    }
+  }
+}

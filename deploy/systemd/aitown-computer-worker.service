@@ -1,0 +1,17 @@
+[Unit]
+Description=AI Town Per-Character Agent Zero Computer Worker
+After=network-online.target aitown-llm-bridge.service
+Wants=network-online.target aitown-llm-bridge.service
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ai-town
+# Install %h/.config/aitown/computer-worker.env with chmod 0600 from computer-worker.env.example
+# and keep %h/.aitown-admin-token at chmod 0600 (never commit secrets).
+EnvironmentFile=%h/.config/aitown/computer-worker.env
+ExecStart=/usr/bin/python3 %h/ai-town/scripts/computer_orchestrator.py --daemon --interval-sec 15 --require-llm --add-host-gateway --base-url http://127.0.0.1:8808
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

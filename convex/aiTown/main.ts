@@ -1,11 +1,12 @@
 import { ConvexError, v } from 'convex/values';
-import { DatabaseReader, MutationCtx, internalAction, mutation, query } from '../_generated/server';
+import { DatabaseReader, MutationCtx, internalAction, internalMutation, mutation, query } from '../_generated/server';
 import { insertInput } from './insertInput';
 import { Game } from './game';
 import { internal } from '../_generated/api';
 import { sleep } from '../util/sleep';
 import { Id } from '../_generated/dataModel';
 import { ENGINE_ACTION_DURATION } from '../constants';
+import { requireAdminToken } from '../geo/admin';
 
 export async function createEngine(ctx: MutationCtx) {
   const now = Date.now();
@@ -129,13 +130,26 @@ export const runStep = internalAction({
   },
 });
 
-export const sendInput = mutation({
+export const sendInputInternal = internalMutation({
   args: {
     worldId: v.id('worlds'),
     name: v.string(),
     args: v.any(),
   },
   handler: async (ctx, args) => {
+    return await insertInput(ctx, args.worldId, args.name as any, args.args);
+  },
+});
+
+export const sendInput = mutation({
+  args: {
+    worldId: v.id('worlds'),
+    name: v.string(),
+    args: v.any(),
+    token: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    requireAdminToken(args.token ?? '');
     return await insertInput(ctx, args.worldId, args.name as any, args.args);
   },
 });

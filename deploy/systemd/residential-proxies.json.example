@@ -1,0 +1,108 @@
+{
+  "_comment": "Copy to ~/.config/aitown/residential-proxies.json and chmod 0600. Placeholders {session}, {slug}, {channel}, {hub}, {city}, {state} expand per character (e.g. ch0110 -> aitown_ch0110) so every resident gets a sticky residential IP in their own Carolinas hub.",
+  "hub:asheville": {
+    "ipClass": "residential_home",
+    "hubSlug": "asheville",
+    "city": "Asheville",
+    "state": "NC",
+    "url": "socks5h://USER-country-us-state-nc-city-asheville-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:ballantyne": {
+    "ipClass": "residential_home",
+    "hubSlug": "ballantyne",
+    "city": "Charlotte",
+    "state": "NC",
+    "url": "socks5h://USER-country-us-state-nc-city-charlotte-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:dilworth": {
+    "ipClass": "residential_home",
+    "hubSlug": "dilworth",
+    "city": "Charlotte",
+    "state": "NC",
+    "url": "socks5h://USER-country-us-state-nc-city-charlotte-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:lake-norman": {
+    "ipClass": "residential_home",
+    "hubSlug": "lake-norman",
+    "city": "Cornelius",
+    "state": "NC",
+    "url": "socks5h://USER-country-us-state-nc-city-cornelius-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:monroe": {
+    "ipClass": "residential_home",
+    "hubSlug": "monroe",
+    "city": "Monroe",
+    "state": "NC",
+    "url": "socks5h://USER-country-us-state-nc-city-monroe-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:weddington": {
+    "ipClass": "residential_home",
+    "hubSlug": "weddington",
+    "city": "Weddington",
+    "state": "NC",
+    "url": "socks5h://USER-country-us-state-nc-city-weddington-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:charleston": {
+    "ipClass": "residential_home",
+    "hubSlug": "charleston",
+    "city": "Charleston",
+    "state": "SC",
+    "url": "socks5h://USER-country-us-state-sc-city-charleston-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:mount-pleasant": {
+    "ipClass": "residential_home",
+    "hubSlug": "mount-pleasant",
+    "city": "Mount Pleasant",
+    "state": "SC",
+    "url": "socks5h://USER-country-us-state-sc-city-mount-pleasant-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:summerville": {
+    "ipClass": "residential_home",
+    "hubSlug": "summerville",
+    "city": "Summerville",
+    "state": "SC",
+    "url": "socks5h://USER-country-us-state-sc-city-summerville-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:beaufort": {
+    "ipClass": "residential_home",
+    "hubSlug": "beaufort",
+    "city": "Beaufort",
+    "state": "SC",
+    "url": "socks5h://USER-country-us-state-sc-city-beaufort-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:bluffton": {
+    "ipClass": "residential_home",
+    "hubSlug": "bluffton",
+    "city": "Bluffton",
+    "state": "SC",
+    "url": "socks5h://USER-country-us-state-sc-city-bluffton-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:columbia": {
+    "ipClass": "residential_home",
+    "hubSlug": "columbia",
+    "city": "Columbia",
+    "state": "SC",
+    "url": "socks5h://USER-country-us-state-sc-city-columbia-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:fort-mill": {
+    "ipClass": "residential_home",
+    "hubSlug": "fort-mill",
+    "city": "Fort Mill",
+    "state": "SC",
+    "url": "socks5h://USER-country-us-state-sc-city-fort-mill-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:greenville": {
+    "ipClass": "residential_home",
+    "hubSlug": "greenville",
+    "city": "Greenville",
+    "state": "SC",
+    "url": "socks5h://USER-country-us-state-sc-city-greenville-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  },
+  "hub:spartanburg": {
+    "ipClass": "residential_home",
+    "hubSlug": "spartanburg",
+    "city": "Spartanburg",
+    "state": "SC",
+    "url": "socks5h://USER-country-us-state-sc-city-spartanburg-session-{session}:PASS@RESIDENTIAL_GATEWAY:PORT"
+  }
+}

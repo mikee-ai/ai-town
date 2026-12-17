@@ -1,0 +1,99 @@
+{
+  "name": "charleston-clean-sample",
+  "description": "Clean fixture over real hub rows. Author/speaker names are real townsfolk; every place is a hub.places row from data/geo/hubs.json; speech volumes sit inside the contract Rule 9 budget.",
+  "windowMinutes": 1440,
+  "hubs": [
+    {
+      "slug": "charleston",
+      "people": [
+        "Ada Rivers", "Boyd Pratt", "Cora Lin", "Dean Marsh",
+        "Etta Simmons", "Ray Hollis"
+      ]
+    }
+  ],
+  "feedPosts": [
+    {
+      "id": "fp-clean-1",
+      "hubSlug": "charleston",
+      "kind": "post",
+      "authorName": "Ada Rivers",
+      "placeName": "Charleston City Market",
+      "text": "Restocking the market stall before the heat gets going. The palmetto bugs already won round one.",
+      "simMinute": 480
+    },
+    {
+      "id": "fp-clean-2",
+      "hubSlug": "charleston",
+      "kind": "post",
+      "authorName": "Boyd Pratt",
+      "placeName": "Sweetwater Cafe",
+      "text": "Coffee at Sweetwater before the training shuffle. Meeting Street is loud even at seven.",
+      "simMinute": 435
+    },
+    {
+      "id": "fp-clean-3",
+      "hubSlug": "charleston",
+      "kind": "diary",
+      "authorName": "Cora Lin",
+      "placeName": "Charleston",
+      "text": "Reading over the half-written letter under the fruit bowl. It can wait. The roof tap needs looking at.",
+      "simMinute": 1275
+    },
+    {
+      "id": "fp-clean-4",
+      "hubSlug": "charleston",
+      "kind": "news",
+      "authorName": "Charleston",
+      "placeName": "Marion Square",
+      "text": "A tarp over the fountain work in Marion Square for the third week. Nobody has taken it down.",
+      "simMinute": 610
+    }
+  ],
+  "geoChats": [
+    {
+      "id": "gc-clean-1",
+      "hubSlug": "charleston",
+      "kind": "pair",
+      "names": ["Ada Rivers", "Dean Marsh"],
+      "placeName": "Charleston City Market",
+      "simMinute": 522,
+      "status": "done",
+      "transcript": [
+        { "speaker": "Ada Rivers", "text": "You buying shrimp for Friday or is it still frozen from the last time?" },
+        { "speaker": "Dean Marsh", "text": "The tide was out and the dock guy was hosing everything, so I gave up. Nothing is thawed yet." }
+      ]
+    }
+  ],
+  "geoStorylines": [
+    {
+      "id": "gs-clean-1",
+      "hubSlug": "charleston",
+      "title": "Market stall debate",
+      "status": "live",
+      "beats": [
+        {
+          "id": "b1",
+          "title": "Market reshuffle at the City Market",
+          "body": "The vendor with the sweetgrass baskets swaps ends with the candle stall. Boyd Pratt takes a tarp back to the truck and forgets it there.",
+          "placeName": "Charleston City Market",
+          "placeKinds": ["market"],
+          "status": "due",
+          "simMinuteDue": 640
+        }
+      ]
+    }
+  ],
+  "geoArcs": [
+    {
+      "id": "ga-clean-1",
+      "hubSlug": "charleston",
+      "principalName": "Cora Lin",
+      "partnerName": "Ray Hollis",
+      "kind": "romance",
+      "status": "active",
+      "beats": [
+        { "id": "ab1", "title": "Coffee standing up", "body": "Cora Lin and Ray Hollis share a counter at Sweetwater Cafe and argue about the fountain tarp.", "simMinuteDue": 700 }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,72 @@
+{
+  "project": "AI Town Carolinas - In-World Internet (unit 1)",
+  "branchName": "ralph/in-world-web-unit1",
+  "description": "Unit 1 of the fictional in-world internet: one blog (The Dilworth Porch) for one pinned resident (dilworth idx 0 / channel 541) on aitown.tv at ?mode=web, 3 deterministic posts, seeded through Convex, no LLM, no cron, no outbound network. PRD: tasks/prd-in-world-internet.md. Design: artifact 01a25497-9cdb-76c7-b8c6-a4a7862f10aa. Order: schema -> pure logic -> queries+seed -> UI.",
+  "userStories": [
+    {
+      "id": "WEB-01",
+      "title": "Schema: webSites + webPosts",
+      "description": "As an agent I need the publication tables so every later surface has a store. Files: convex/geo/schema.ts only (append inside the existing table block). Build: add webSites {hubSlug, hubName, slug, kind, title, tagline, ownerChannelNumber?, ownerName?, createdAt} with indexes hub[hubSlug,kind], slug[slug], owner[ownerChannelNumber]; add webPosts {siteSlug, siteKind, hubSlug, hubName, authorChannelNumber, authorName, authorHandle, title?, body, placeKey?, placeName?, simMinute, createdAt, sourceKind?, sourceId?, commentCount, score, pinned?} with indexes site[siteSlug,createdAt], author[authorChannelNumber,createdAt], hub[hubSlug,createdAt], by_slug[siteSlug,simMinute]. commentCount/score default to 0 at insert time so unit 2 needs no migration. Exact shape is PRD section 4.",
+      "acceptanceCriteria": [
+        "npx convex dev --once pushes with no validation error",
+        "No existing table, index or field is modified or removed",
+        "git diff --stat touches convex/geo/schema.ts (plus _generated) only",
+        "Typecheck passes"
+      ],
+      "priority": 1,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "WEB-02",
+      "title": "webLogic.ts pure functions + Jest suite",
+      "description": "As an agent I want every branch of unit 1 in a pure, tested module. Files: convex/web/webLogic.ts + convex/web/webLogic.test.ts (both new). Build exactly: PINNED const {hubSlug:'dilworth', hubName:'Charlotte (Dilworth)', channelNumber:541, siteSlug:'dilworth-porch', siteTitle:'The Dilworth Porch', feedSource:'nws'}; handleFor(name); excerpt(body,max); formatDateline({placeName?,simMinute,hubName}); sortSitePosts(rows) descending stable; validatePostText(text) rejecting empty, >1200 chars, http://, https://, www., @handle, 7+ digit run, and the tokens Reddit/Charlotte Observer/Google/Facebook; templatePosts({authorName,hubName,venues,simMinute}) returning exactly 3 posts over Astoria Cafe, Thai Taste, Wilmore Centennial Park, deterministic per authorName; pickGrounding(items) returning the newest item with source==='nws' and hubSlug==='dilworth', else null. No convex imports in this file.",
+      "acceptanceCriteria": [
+        "npx jest convex/web --verbose green with at least 14 assertions",
+        "excerpt tested at exactly max and max+1; sortSitePosts tested for order and stability",
+        "validatePostText tested rejecting each banned pattern and accepting the 3 template bodies",
+        "templatePosts returns 3 distinct venues and byte-identical output on repeat calls",
+        "pickGrounding picks newest nws item, ignores ncdot/rss and other hubs, returns null on empty",
+        "convex/web/webLogic.ts imports nothing from convex",
+        "Typecheck passes"
+      ],
+      "priority": 2,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "WEB-03",
+      "title": "Queries + idempotent seedPorch mutation",
+      "description": "As an agent I want the pinned publication seeded from the real resident row, twice without duplicates. Files: convex/web/web.ts (new). Build: listSites({hubSlug?}), siteBySlug({slug}), sitePosts({slug, limit}) queries; seedPorch internalMutation that resolves the author from townsfolk at hubSlug 'dilworth' idx 0 and throws 'seedPorch: expected dilworth idx 0 / channel 541, found <actual>' when the row is missing or channelNumber !== 541; upserts the site by slug via the slug index (insert if absent, reuse otherwise, never delete); inserts each templatePosts entry only when no post with the same (siteSlug, title) exists; reads up to 20 localFeedItems for the hub via the hubTime index and, when pickGrounding returns an item, attaches sourceKind 'localFeed' + sourceId externalId to the third post and works the alert's first 6 words into one sentence; returns {insertedSites, insertedPosts, skippedPosts, grounded, authorName, channelNumber}.",
+      "acceptanceCriteria": [
+        "First run returns insertedSites 1, insertedPosts 3, channelNumber 541, non-empty authorName",
+        "Second run returns insertedSites 0, insertedPosts 0, skippedPosts 3",
+        "listSites returns exactly the dilworth-porch blog with hubName 'Charlotte (Dilworth)'",
+        "sitePosts returns 3 posts newest-first, each placeName in {Astoria Cafe, Thai Taste, Wilmore Centennial Park}, each authorName equal to the townsfolk row name",
+        "sitePosts with an unknown slug returns [] and does not throw",
+        "grounded is reported as 0 when no nws row for dilworth exists — never claimed without a row",
+        "Typecheck passes"
+      ],
+      "priority": 3,
+      "passes": false,
+      "notes": ""
+    },
+    {
+      "id": "WEB-04",
+      "title": "?mode=web index and post view",
+      "description": "As a viewer I want to open the town's internet and read a real post. Files: src/geo/WebApp.tsx + src/geo/web.css (new), src/geo/GeoApp.tsx (one mode entry, one lazy import, one render branch, one nav button). Build: index shows one site card (title, tagline, hub name, post count, SIMULATED badge); ?mode=web&site=dilworth-porch shows the post list (title, dateline, place, 2-line excerpt) and a post view (title, byline, dateline, body, provenance line only when sourceKind === 'localFeed'); unknown slug shows an empty state. Lazy-load like AdminConsole so ?mode=tv bundle is unchanged; reuse geo.css variables and the existing dark editorial palette, no new fonts.",
+      "acceptanceCriteria": [
+        "?mode=web renders 'The Dilworth Porch', 'Charlotte (Dilworth)' and 3 posts",
+        "Opening the site lists 3 posts; opening one shows a byline equal to the seeded authorName and a dateline naming a real Dilworth venue",
+        "?mode=web&site=nope shows the empty state with 0 console errors",
+        "?mode=tv still renders after the mode addition",
+        "No network request to any non-localhost origin",
+        "Typecheck passes",
+        "Verify in browser"
+      ],
+      "priority": 4,
+      "passes": false,
+      "notes": ""
+    }
+  ]
+}

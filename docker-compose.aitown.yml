@@ -1,0 +1,41 @@
+# ai-town on spark: self-hosted Convex backend only.
+# Frontend is built by Vite and served by Caddy; cloudflared fronts that.
+services:
+  backend:
+    image: ghcr.io/convex/convex-backend:latest
+    container_name: aitown-convex-backend
+    cpuset: "0-4,10-14"
+    mem_limit: 2048m
+    memswap_limit: 3072m
+    restart: unless-stopped
+    # Host networking so the backend can reach the on-box DeepSeek server on
+    # 127.0.0.1:8080. Nothing is published; cloudflared talks to loopback.
+    network_mode: host
+    volumes:
+      - aitown-data:/convex/data
+    environment:
+      - INSTANCE_NAME=aitown
+      - INSTANCE_SECRET=${INSTANCE_SECRET:-}
+      - CONVEX_CLOUD_ORIGIN=https://aitown.tv
+      - CONVEX_SITE_ORIGIN=https://aitown.tv
+      - RUST_LOG=info
+    healthcheck:
+      test: curl -f http://localhost:3210/version
+      interval: 5s
+      start_period: 5s
+
+  dashboard:
+    image: ghcr.io/convex/convex-dashboard:latest
+    container_name: aitown-convex-dashboard
+    cpuset: "0-4,10-14"
+    mem_limit: 256m
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - NEXT_PUBLIC_DEPLOYMENT_URL=http://127.0.0.1:${PORT:-3210}
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  aitown-data:

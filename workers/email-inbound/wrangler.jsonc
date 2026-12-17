@@ -1,0 +1,10 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "aitown-email-inbound",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "vars": {
+    "AITOWN_INBOUND_URL": "https://aitown.tv/admin-api/comms/inbound",
+    "AITOWN_DELIVERABILITY_URL": "https://aitown.tv/admin-api/email/deliverability/ingest"
+  }
+}

@@ -1,0 +1,16 @@
+[Unit]
+Description=AI Town Docker Bridge for Spark LLM Tunnel (RadixArk/Qwen3.8-Flash-Next-NVFP4)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/ai-town
+Environment=LLM_BRIDGE_ROUTES=172.17.0.1:18889->127.0.0.1:18888
+EnvironmentFile=-%h/.config/aitown/llm-bridge.env
+ExecStart=/usr/bin/node %h/ai-town/deploy/llm-bridge.mjs
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

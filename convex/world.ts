@@ -11,6 +11,7 @@ import {
 import { playerId } from './aiTown/ids';
 import { kickEngine, startEngine, stopEngine } from './aiTown/main';
 import { engineInsertInput } from './engine/abstractGame';
+import { requireAdminToken } from './geo/admin';
 
 export const defaultWorldStatus = query({
   handler: async (ctx) => {
@@ -25,8 +26,10 @@ export const defaultWorldStatus = query({
 export const heartbeatWorld = mutation({
   args: {
     worldId: v.id('worlds'),
+    token: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    requireAdminToken(args.token ?? '');
     const worldStatus = await ctx.db
       .query('worldStatus')
       .withIndex('worldId', (q) => q.eq('worldId', args.worldId))
@@ -111,8 +114,10 @@ export const userStatus = query({
 export const joinWorld = mutation({
   args: {
     worldId: v.id('worlds'),
+    token: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    requireAdminToken(args.token ?? '');
     // const identity = await ctx.auth.getUserIdentity();
     // if (!identity) {
     //   throw new ConvexError(`Not logged in`);
@@ -142,8 +147,10 @@ export const joinWorld = mutation({
 export const leaveWorld = mutation({
   args: {
     worldId: v.id('worlds'),
+    token: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    requireAdminToken(args.token ?? '');
     // const identity = await ctx.auth.getUserIdentity();
     // if (!identity) {
     //   throw new Error(`Not logged in`);
@@ -169,8 +176,10 @@ export const sendWorldInput = mutation({
     engineId: v.id('engines'),
     name: v.string(),
     args: v.any(),
+    token: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    requireAdminToken(args.token ?? '');
     // const identity = await ctx.auth.getUserIdentity();
     // if (!identity) {
     //   throw new Error(`Not logged in`);

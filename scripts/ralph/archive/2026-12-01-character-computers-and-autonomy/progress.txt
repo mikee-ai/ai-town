@@ -1,0 +1,125 @@
+# Ralph Progress Log — Per-Character Computers & Autonomous Email Hardening
+Started: 2026-12-01
+
+## Codebase Patterns
+- New geo modules follow the `*Logic.ts` (pure, bun-testable) + `*.ts` (Convex handlers) + `*.test.ts` split; schema tables are appended inside the `geoTables` object in `convex/geo/schema.ts` (last entry currently `characterComputerJobs`).
+- Pure policy modules are imported directly by their `*.test.ts` — no Convex runtime needed, so `bun test convex/geo/<x>.test.ts` runs in ~40ms.
+- Branch is `ralph/character-computers-and-autonomy` (already checked out from latest HEAD). Do NOT switch back to `main`.
+- Run TypeScript verification with `npx tsc --noEmit`.
+- Run Convex geo unit tests with `bun test convex/geo/<file>.test.ts` (uses `bun:test`, fast and zero-crash when tests are focused).
+- Run Python unit tests with `python3 -m unittest scripts/<file>.py`.
+- `convex/_generated/api.d.ts` is only regenerated when `convex deploy` runs against `mikee-eq`. In `convex/geo/adminHttp.ts`, call new modules under `convex/geo/` via `(api.geo as any).<module>.<fn>` (matching `operatorAlerts` and `groundedPresence`).
+- `resolveResident(ctx.db, { channelNumber })` returns `channelNumber?: number`; always normalize with `const chNum = resident.channelNumber ?? Math.floor(args.channelNumber);`.
+- `operatorAlerts` table already exists in `convex/geo/schema.ts` — inspect its exact fields in `convex/geo/schema.ts` before inserting alerts in `US-003`.
+- Follow Karpathy guidelines: keep every module minimal, surgical, zero speculative abstractions, zero secrets in code or logs.
+- New daemons should `from computer_orchestrator import OrchestratorError, load_admin_token, redact_secrets, validate_base_url` instead of re-implementing token loading/redaction; tests insert `scripts/` into `sys.path` and import both modules directly.
+- Never scrape a bare 3-digit SMTP code out of a Postfix line — relay IP octets (`142.250.1.2`) collide. Match `said: NNN`, `(NNN d.d.d` or `NNN d.d.d` only.
+---
+
+## 2026-12-01 14:16 - US-001
+- Added `characterComputers` + `characterComputerJobs` tables (indexes on `channelNumber`, `status`, `createdAt`; jobs also `statusCreatedAt`) to `convex/geo/schema.ts`.
+- Created `convex/geo/characterComputersLogic.ts`: `characterWorkspacePaths` (ch0001..ch1620 -> `/home/mikee/aitown-computers/chXXXX/{work_dir,memory,browser-profile,knowledge}`), `canLaunchCharacterComputer` (quarantine, 15-concurrency, residential/mobile-only egress when `networkEnabled`), `validateComputerJobRequest` (prompt <=4000, mode task|shell|browser, timeout 10..1800s, memory 128..512MB), `nextJobStatus` (throws on illegal transitions).
+- Created `convex/geo/characterComputers.test.ts` (9 tests).
+- Files changed: `convex/geo/schema.ts`, `convex/geo/characterComputersLogic.ts`, `convex/geo/characterComputers.test.ts`.
+- **Learnings for future iterations:**
+  - US-002 should call `(api.geo as any).characterComputers.*` from `adminHttp.ts`; `characterComputers` table is the per-character singleton row (status 'idle' | 'running' | 'paused' | 'quarantined'), jobs reference it by `channelNumber` + `jobId`.
+  - `nextJobStatus` throws on invalid transitions — US-002 handlers should wrap in try/catch and return a `{ ok: false, error }` shape rather than propagating.
+  - Run checks as `bun test convex/geo/characterComputers.test.ts; echo "BUN_EXIT=$?"; npx tsc --noEmit; echo "TSC_EXIT=$?"` (both must print 0).
+---
+
+## 2026-12-01 14:30 - US-002
+- Created `convex/geo/characterComputers.ts`: `characterComputersHandlers` (pure, db-injected: `getCharacterComputerStatus`, `enqueueComputerJob`, `claimNextComputerJob`, `completeComputerJob`, `listComputerJobs`) plus thin Convex `query`/`mutation` exports, all gated by `requireAdminToken(args.token)`.
+  - Enqueue validates via `validateComputerJobRequest`, lazily provisions the `characterComputers` singleton (`ensureComputer`, defaults image `agent0ai/agent-zero:latest`, 512 MiB, 0.5 CPU, `ipClass: 'residential_home'`), then runs `canLaunchCharacterComputer` — returns `{ ok: false, error, reasons }` on quarantine / 15-active limit / datacenter egress / invalid prompt.
+  - Claim counts `claimed` + `running` jobs against `maxConcurrent` (default 15), picks oldest `queued` via `statusCreatedAt` index (or scoped by `channelNumber`), transitions with `nextJobStatus`, sets `workerId`/`claimedAt`/`attempts`, and flips the computer row to `running` with `activeJobId`.
+  - Complete is looked up by `channelNumber` + `jobId` (no `jobId` index exists), marks `completed` or `failed` from `exitCode`/`error`, and resets the computer row to `idle` (clears `activeJobId`, bumps `totalJobs`).
+  - Job IDs are deterministic: `<slug>-job-NNNN` from per-channel job count (no randomness, Convex-safe).
+- Wired 5 routes at the end of `registerAdminHttpRoutes` in `convex/geo/adminHttp.ts`: `GET /admin-api/computer/status`, `GET /admin-api/computer/jobs`, `POST /admin-api/computer/run`, `POST /admin-api/computer/claim`, `POST /admin-api/computer/complete` via `(api.geo as any).characterComputers.*`.
+- Extended `convex/geo/characterComputers.test.ts` with a full in-memory `makeFakeDb` (query/withIndex/order/insert/patch/get) and 5 handler tests: lifecycle, failure path, maxConcurrent blocking (15 running and 15 claimed), fail-closed enqueue (invalid prompt, oversized memory, datacenter egress, quarantine), and channel-scoped claim.
+- Files changed: `convex/geo/characterComputers.ts` (new), `convex/geo/characterComputers.test.ts`, `convex/geo/adminHttp.ts`.
+- Checks: `bun test convex/geo/characterComputers.test.ts` -> 14 pass / 0 fail; `npx tsc --noEmit` -> exit 0.
+- **Learnings for future iterations:**
+  - `androidDevices.ts` is the reference pattern: export `xHandlers` with `(db: DatabaseWriter, args)` methods and wrap in ~8-line Convex functions; tests inject a fake db whose `withIndex(name, fn)` only honors `eq(key, value)` predicates.
+  - `characterComputerJobs` has NO `jobId` index — always resolve a job through `withIndex('channelNumber', ...)` then `find(jobId)`; US-005/US-006 must send `channelNumber` on complete.
+  - `db.patch(row._id, { field: undefined })` deletes the field (used to clear `activeJobId`); the fake db mirrors that behavior.
+  - `resolveResident` throws `Character not found for channel N` when the townsfolk row is missing — fake-db tests must seed `townsfolk`.
+---
+
+## 2026-12-01 15:05 - US-003
+- Added `stalwartOutbox` to `geoTables` in `convex/geo/schema.ts` (fields: `mailId`, `hubSlug`, `idx`, `channelNumber`, `characterName`, `fromAddress`, `toAddress`, `subject`, `body`, `status`, `attempts`, `workerId`, `claimedAt`, `sentAt`, `bounceType`, `smtpCode`, `smtpResponse`, `error`, `createdAt`, `updatedAt`; indexes `status`, `channelNumber`, `createdAt`, `statusCreatedAt`).
+- Created `convex/geo/stalwartOutboxLogic.ts`:
+  - `evaluateBounceBrake({ sentCount, hardBounceCount, complaintCount, minSampleSize })` -> `{ tripped, reason, rates, sampled }`. Trips only when `sentCount >= minSampleSize` (default 10) **and** `hardBounceRate > 0.03` or `complaintRate > 0.001` (strictly greater, so exactly 3% stays safe). Counts are sanitized (negative/fractional -> 0, clamped to `sentCount`), so no divide-by-zero.
+  - `normalizeStalwartRecipient(email)` -> `{ valid, email, localPart, domain, reasons }`. Trims + lowercases; rejects control chars/whitespace (header injection), `,`/`;` (multi-recipient), multiple/zero `@`, malformed local part (leading/trailing/consecutive dots), malformed domain labels, TLD < 2 letters, local part > 64 or address > 254 chars.
+- Created `convex/geo/stalwartOutbox.test.ts` (13 tests): recipient happy paths/normalization, 19 malformed+injection rejections, over-length, clean history, empty history, >3% hard bounce, exactly-3% boundary, >0.1% complaints, both causes, minSampleSize guard, count sanitization.
+- Files changed: `convex/geo/schema.ts`, `convex/geo/stalwartOutboxLogic.ts` (new), `convex/geo/stalwartOutbox.test.ts` (new).
+- Checks: `bun test convex/geo/stalwartOutbox.test.ts` -> 13 pass / 0 fail; `npx tsc --noEmit` -> exit 0.
+- **Learnings for future iterations:**
+  - Trailing/leading whitespace (including a lone `\n`) in an address is intentionally *trimmed*, not rejected; only embedded CRLF/whitespace fails. Do not add trailing-space cases to the reject list.
+  - Brake semantics are strict `>`; `sentCount == minSampleSize - 1` never trips regardless of the rate. Keep that floor when US-004 counts `sent`/`bounced` rows — count only terminal sends (`sent` + `bounced`), and `bounceType === 'hard'` for hard bounces.
+  - US-004 should query `stalwartOutbox` via `statusCreatedAt` for claims and aggregate health with the `status` index; there is no `mailId` index, so look rows up by scanning a channel or status page, or add one if ack-by-mailId becomes hot.
+---
+
+## 2026-12-01 15:20 - US-004
+- Created `convex/geo/stalwartOutbox.ts`: `stalwartOutboxHandlers` (db-injected `enqueueStalwartMail`, `claimStalwartOutbox`, `ackStalwartDelivery`, `getStalwartHealth`) plus thin Convex `mutation`/`query` exports gated by `requireAdminToken(args.token)`.
+  - Enqueue normalizes/validates `toAddress` with `normalizeStalwartRecipient`, requires a non-blank subject/body, rejects CRLF in the subject (header injection), defaults `fromAddress` to `chXXXX@aitown.tv`, and inserts a `queued` row with deterministic mail id `<slug>-mail-NNNN`.
+  - Claim evaluates the brake first: when tripped it upserts one global `operatorAlerts` row (category `stalwart_bounce_brake`, severity high) and returns `{ ok: false, tripped: true, job: null, alertId, brake }` WITHOUT consuming the queue. Otherwise it takes the oldest `queued` row via `statusCreatedAt` (or channel-scoped), flips it to `claimed` and bumps `attempts`.
+  - Ack accepts `sent | bounced | complained | failed`; `bounced` requires `bounceType` hard|soft. Resolves the row by `channelNumber` index or by scanning `claimed` then `queued`. Re-evaluates the brake after every ack and raises the alert if it now trips.
+  - Health returns queue depth (queued/claimed/failed/cancelled) plus deliverability counters and rates.
+- Wired 4 routes at the end of `registerAdminHttpRoutes` in `convex/geo/adminHttp.ts`: `POST /admin-api/comms/stalwart/enqueue`, `POST /admin-api/comms/stalwart/claim`, `POST /admin-api/comms/stalwart/ack`, `GET /admin-api/comms/stalwart/health` via `(api.geo as any).stalwartOutbox.*`.
+- Extended `convex/geo/stalwartOutbox.test.ts` with a local `makeFakeDb` and 6 handler tests: full lifecycle, fail-closed enqueue validation, claim blocked + alert raised/deduped on a 4.76% brake, ack of a hard bounce tripping the brake (1/31 = 3.2%) and blocking the next claim, ack argument validation + soft bounce safety, and health/complaint math.
+- Files changed: `convex/geo/stalwartOutbox.ts` (new), `convex/geo/stalwartOutbox.test.ts`, `convex/geo/adminHttp.ts`, `convex/geo/schema.ts` (status comment only).
+- Checks: `bun test convex/geo/stalwartOutbox.test.ts` -> 19 pass / 0 fail; `bun test convex/geo/characterComputers.test.ts` -> 14 pass / 0 fail; `npx tsc --noEmit` -> exit 0.
+- **Learnings for future iterations:**
+  - `operatorAlertsHandlers.upsertOpenAlert` dedupes only when `channelNumber` is provided (it queries `channelCategory`); fleet-wide alerts need their own lookup on `statusTime`/open + category (see `raiseBrakeAlert`). Do not pass a fake channel as a sentinel.
+  - Brake denominator is terminal attempts = `sent` + `bounced` + `complained`; `complained` is a real status now (schema comment updated) and counts toward complaints, not hard bounces.
+  - US-007 daemon should send `{ mailId, status, bounceType, smtpCode, smtpResponse, channelNumber }` to `/admin-api/comms/stalwart/ack`; `claimed` rows with no ack are re-claimable only if explicitly requeued (no auto-timeout yet).
+---
+
+## 2026-12-01 15:35 - US-005
+- Added `emailDeliverabilityReports` to `geoTables` in `convex/geo/schema.ts` (counters only, no raw XML): `reportId`, `reportType` ('dmarc_aggregate' | 'tls_rpt'), `orgName`, `domain`, `reporterEmail?`, `dateRangeBegin?`, `dateRangeEnd?`, `totalMessages`, `spfPassCount`, `dkimPassCount`, `dmarcAlignedCount`, `tlsSuccessCount`, `tlsFailureCount`, `receivedAt`, `createdAt`, `updatedAt`; indexes `reportType`, `receivedAt`.
+- Created `convex/geo/deliverabilityLogic.ts`: `summarizeDeliverabilityReports(reports)` -> `{ reportCount, dmarcReportCount, tlsReportCount, totalMessages, spf/dkim/dmarc counts+rates, tlsSessionCount, tlsSuccessRate, healthGrade, reasons, hasData }`. DMARC messages and TLS sessions are folded separately; pass counts are clamped to each report's `totalMessages`.
+  - Grade = worst of the graded dimensions: DMARC alignment (when messages > 0) and TLS success (when sessions > 0). `>= 0.98` healthy, `>= 0.90` warning, else critical. No data -> `warning` (`hasData: false`), never a false "healthy".
+- Created `convex/geo/deliverability.ts`: `deliverabilityHandlers.ingestDeliverabilityReport` (validates reportType + non-negative finite counts, derives a deterministic `reportId` when omitted, upserts by `reportId` within the `reportType` index) and `getDeliverabilitySummary` (latest 5000 rows via `receivedAt` desc, optional `sinceMs` window). Thin Convex `mutation`/`query` exports gated by `requireAdminToken(args.token)`.
+- Wired `POST /admin-api/email/deliverability/ingest` and `GET /admin-api/email/deliverability/summary` (accepts `?sinceMs=` or `?days=`) at the end of `registerAdminHttpRoutes` via `(api.geo as any).deliverability.*`.
+- Created `convex/geo/deliverability.test.ts` (12 tests): thresholds, empty state, healthy/warning/critical grades, 98%/90% boundaries, multi-report folding + clamp of over-reported/negative counts, TLS-only grading, ingest->summary, reportId replay upsert, fail-closed validation, sinceMs window.
+- Files changed: `convex/geo/schema.ts`, `convex/geo/deliverabilityLogic.ts` (new), `convex/geo/deliverability.ts` (new), `convex/geo/deliverability.test.ts` (new), `convex/geo/adminHttp.ts`.
+- Checks: `bun test convex/geo/deliverability.test.ts` -> 12 pass / 0 fail; `npx tsc --noEmit` -> exit 0.
+- **Learnings for future iterations:**
+  - TLS-RPT rows must never contribute to `totalMessages`/SPF/DKIM/DMARC rates — only `dmarc_aggregate` rows do. Keep the two folds separate.
+  - Grade thresholds are inclusive (`>= 0.98` healthy, `>= 0.90` warning); a test that expects a DMARC *reason* needs alignment strictly below 98%, e.g. 195/200 = 97.5%.
+  - `receivedAt` is the ingest/mailbox time used by the summary window; `dateRangeBegin/End` is the reporter's own reporting period. The ingest route maps `sinceMs`/`days` query params -> `sinceMs` before calling the Convex query.
+  - Dedupe is by `reportId` scoped to a `reportType` index scan; replaying a report patches counters in place (no duplicate message counts).
+---
+
+## 2026-12-01 15:45 - US-006
+- Created `scripts/computer_orchestrator.py` (stdlib only, no deps): the worker daemon for `characterComputerJobs`.
+  - `workspace_paths(channel, base_dir)` -> `/home/mikee/aitown-computers/chXXXX/{work_dir,memory,browser-profile,knowledge}` (channels 1..1620 only, mirrors `characterWorkspacePaths` in `convex/geo/characterComputersLogic.ts`); `provision_workspace` creates the four dirs `0700` and is idempotent.
+  - `build_docker_command` -> `docker run --rm --name aitown-chXXXX --memory=512m --memory-swap=512m --cpus=0.5 --pids-limit=256 --security-opt=no-new-privileges --cap-drop=ALL`, `--network=none` when networking is off, 4 `type=bind` mounts onto `/a0/...`, `-w /a0/work_dir`, optional `HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY` forwarded from the env, prompt/mode via `A0_PROMPT`/`A0_MODE` env (no invented image CLI flags). Memory clamped 128..512 MiB, CPUs to <= 0.5.
+  - `run_docker` normalizes results: `{exit_code, output (8k cap), error (2k cap)}`, timeout -> exit 124, missing docker -> 127, everything redacted.
+  - `ComputerClient` posts to `/admin-api/computer/claim` and `/admin-api/computer/complete` with `X-Admin-Token`; `claim_payload`/`complete_payload` are pure and unit-tested. `claim_and_run_once` = claim (no job -> `{claimed: false}`) -> run -> complete.
+  - CLI: `--ch N --prompt TEXT [--dry-run]` runs one local job; `--once` polls Convex; dry-run creates nothing and calls nothing. Token from `AITOWN_ADMIN_TOKEN`/`ADMIN_TOKEN` or `~/.aitown-admin-token` (explicit token files must be `0600`); non-loopback plain `http://` base URLs refused.
+- Created `scripts/test_computer_orchestrator.py` (32 unittest cases): slug/path formatting, invalid channels, `0700` provisioning + idempotency, dry-run touching nothing, all security flags/limits/mounts, budget clamping, `--network=none`, proxy forwarding order, credential/bearer/X-Admin-Token/known-secret redaction, dry-run without a runner call, exit 0/137/124/127 paths, token file `0600` enforcement, URL validation, claim/complete payload shaping, CLI exit codes.
+- Files changed: `scripts/computer_orchestrator.py` (new), `scripts/test_computer_orchestrator.py` (new), `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`.
+- Checks: `python3 -m unittest scripts/test_computer_orchestrator.py` -> 32 pass (exit 0); `npx tsc --noEmit` -> exit 0.
+- **Learnings for future iterations:**
+  - Python scripts in this repo are stdlib-only and live directly in `scripts/`; tests are `scripts/test_<module>.py` and import the module by inserting `Path(__file__).parent` into `sys.path` (no package, no `__init__.py`).
+  - The orchestrator passes the prompt through `A0_PROMPT`/`A0_MODE` env rather than inventing an Agent Zero CLI; if the real entrypoint differs, only that env block in `build_docker_command` and `test_image_and_prompt` change.
+  - Container mounts use `--mount type=bind,source=...,target=/a0/<dir>`; the browser profile dir on disk is `browser-profile` (hyphen) but the Python key is `browser_profile`.
+  - US-007 should follow the same shape: reuse `redact_secrets`, `load_admin_token`, `validate_base_url` from `computer_orchestrator.py` (import it; no copy-paste of the token loader).
+  - Admin token must always travel in the `X-Admin-Token` header; `convex/geo/adminHttp.ts` rejects it in query params.
+---
+
+## 2026-12-01 15:58 - US-007
+- Created `scripts/stalwart_outbox_daemon.py`: the `stalwartOutbox` worker (stdlib only).
+  - `outbox_claim_payload` / `outbox_ack_payload` (pure, validated: mailId required, status in sent|bounced|complained|failed, `bounceType` required when `bounced`, smtpResponse capped at 500 / error at 1000 chars) and `dry_run_report` returning the claim body plus sent/bounced ack templates.
+  - `send_job_payload` streams `{mailId, channelNumber, fromAddress, toAddress, subject, body}` as JSON on stdin to `stalwart_send.py` (default `<repo>/scripts/stalwart_send.py`, `--send-script` override); `parse_send_output` prefers a JSON line (`{"ok","smtpCode","smtpResponse"}`) and falls back to scraping `said:`/`(NNN d.d.d`/`NNN d.d.d` replies plus the exit code. Missing script -> 127, timeout -> 124, OSError -> 126.
+  - `classify_send_result`: 5xx -> `bounced/hard`, 4xx -> `bounced/soft`, ok -> `sent`, else `failed` (with a redacted error). `StalwartClient` posts claim/ack with `X-Admin-Token`; `claim_and_send_once` skips send+ack when the brake is tripped and always acks a claimed job. CLI: `--once`, `--dry-run`, `--interval-sec` (default 30), `--channel`, `--timeout-sec`.
+- Created `scripts/relay_bounce_monitor.py`: `parse_postfix_log_lines(lines)` -> `{lines_seen, sent, hard_bounces, soft_bounces, deferred_421, other_deferred, total_attempts, bounce_rate, throttled_domains, gmail_421}`; `bounce_rate = hard / (sent + hard)` (soft/deferred still in flight). `alert_reasons` fires on rate > 3% (strict) or any Gmail 421; `build_ntfy_request`/`emit_ntfy` POST plain text to `https://ntfy.sh/dealradar-ntfy` with a Title/Priority/Tags header set, swallowing network errors. CLI: `--log` (default stdin), `--threshold`, `--topic`, `--ntfy-url`, `--json`, `--dry-run`.
+- Created `scripts/test_mail_daemons.py` (41 unittest cases): 250 OK sent, 550 5.1.1 hard bounce, 421 Gmail throttling (not a bounce), 452 soft bounce, non-421 deferral, mixed-log rate math, exactly-3% vs 30/31 boundary, ntfy request URL/body/None-when-healthy/error swallowing, CLI dry-run JSON, claim/ack payload shaping + validation, JSON/plain-text/421/failed send classification, missing-script 127, stdin JSON streaming with a temp sender, claim->send->ack sent/hard/soft/failed, tripped brake and empty queue, client header/URL checks, plain-HTTP refusal, CLI dry-run without a token.
+- Files changed: `scripts/stalwart_outbox_daemon.py` (new), `scripts/relay_bounce_monitor.py` (new), `scripts/test_mail_daemons.py` (new), `scripts/ralph/prd.json`, `scripts/ralph/progress.txt`.
+- Checks: `python3 -m unittest scripts/test_mail_daemons.py` -> 41 pass (exit 0); `npx tsc --noEmit` -> exit 0; manual pipe of 3 realistic Postfix lines -> sent=1 hard=1 deferred421=1, bounce_rate 50%, both alert reasons; daemon `--dry-run` prints claim/ack/send command.
+- **Learnings for future iterations:**
+  - `stalwart_send.py` does not exist in the repo yet. The daemon defines the contract (`--send-script`, JSON on stdin, JSON `{ok,smtpCode,smtpResponse}` on stdout, exit 0 = handed off) and fails closed with exit 127 plus a clear message when it is missing; whatever sender lands next must follow that contract or only `parse_send_output` needs to change.
+  - A deferred 421 is acknowledged as `bounced/soft` because the Convex ack has no `deferred` status; the row is terminal, so a retry needs an explicit re-enqueue.
+  - Postfix code extraction must be context-anchored (see Codebase Patterns): `142.250.1.2` contains a `250` that would otherwise be read as an OK.
+  - `bounce_rate` deliberately excludes soft bounces and 421 deferrals from both numerator and denominator; keep that when wiring the monitor output into alerts.
+---

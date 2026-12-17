@@ -2,6 +2,7 @@ import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
 import { insertInput } from './aiTown/insertInput';
 import { conversationId, playerId } from './aiTown/ids';
+import { requireAdminToken } from './geo/admin';
 
 export const listMessages = query({
   args: {
@@ -35,8 +36,10 @@ export const writeMessage = mutation({
     messageUuid: v.string(),
     playerId,
     text: v.string(),
+    token: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    requireAdminToken(args.token ?? '');
     await ctx.db.insert('messages', {
       conversationId: args.conversationId,
       author: args.playerId,

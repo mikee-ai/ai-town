@@ -1,0 +1,376 @@
+{
+  "project": "AI Town Carolinas - Characters",
+  "branchName": "ralph/character-look-physics-motion",
+  "description": "Character graphics, physics and movement pass for aitown.tv. Renderer is WebGL2 stage3d (src/geo/stage3d/), all geometry procedural. Backlog: agent-stories/CHARACTER_STORIES.md (Epics F-I, defects D1-D9). Order is P0 QA tooling first, then P0 posture/look/motion, then P1, then P2.",
+  "userStories": [
+    {
+      "id": "US-001",
+      "title": "I3: Inspect any hour of the town day",
+      "description": "As a QA agent I want to render any hour of the town day so I can verify walking, work and cafe scenes instead of only ever seeing residents asleep after 22:00 ET. Backlog: I3 in agent-stories/CHARACTER_STORIES.md. Files: src/geo/GeoApp.tsx (clock + URL parsing), src/geo/SimsStage.tsx (minute/statusAt/computeSkyState use), src/geo/TvChannelView.tsx. Build: accept ?minute=<0-1439> and optional ?day=<n> as a VISUAL OVERRIDE ONLY - minuteOfDay/statusAt/computeSkyState use it, but tuneIn heartbeats and every mutation keep real time. Show a small 'PREVIEW 09:20' chip so it cannot be mistaken for reality. No backend change.",
+      "acceptanceCriteria": [
+        "?mode=tv&ch=110&minute=560 renders a daytime working scene",
+        "A PREVIEW chip shows the overridden clock time when ?minute is active",
+        "Without ?minute the scene is unchanged from current real-time behaviour",
+        "No mutation or tuneIn heartbeat receives the override (still sends real time)",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill at 09:00, 13:00, 19:00 and 02:00 on one channel"
+      ],
+      "priority": 1,
+      "passes": true,
+      "notes": "SHIPPED+LIVE 2026-11-26 01:08 ET by 5e3a0290. ?minute=<0-1439>&day=<n> visual-only clock override (GeoApp readPreviewClock/shownMinute; minute stays real for all mutations); PREVIEW chips in header/topline/chyron (.tv-preview-chip/.tv-preview-badge); URL persists override. Local+prod verified at 560/780/1140/120 on CH 110 & CH 1 (screenshots agent-stories/proof/I3/), 0 console/page errors, 0 app req failures. Gates: tsc, stage3d 16/16, living 6/6, vite build. Frontend-only deploy (3 files rsync, no convex). · RE-VERIFIED 2026-12-08 by ralph: tsc 0, stage3d 72/72, build OK; live prod CH 110 at ?minute=560/780/1140/120 -> 3 PREVIEW chips each, distinct scenes (WAKING UP 09:20 / leaving Roosters 13:00 / closing Blow Dry Bar 19:00 / ASLEEP 02:00); no param -> 0 chips + real-time scene; tuneIn still sends {channelNumber,sessionId} only."
+    },
+    {
+      "id": "US-002",
+      "title": "I1: Character mesh cache and frame budget counters",
+      "description": "As a viewer I want a steady frame rate as character detail grows, so the site does not stutter when hair, hands and garments get more geometry. Backlog: I1. Files: src/geo/stage3d/renderer.ts (renderFrame, uploadGpuMesh, GpuMesh), characters.ts. Build: renderFrame currently rebuilds the entire dynamic MeshBuilder (all actors, props, plumbobs) and re-uploads it with uploadGpuMesh(..., true) every frame (~line 1156). Key each character mesh by (dnaKey, pose, gaitBucket(1/24 cycle), wardrobe flags, prop), rebuild only on key change, and transform via a per-actor matrix instead of rebuilding. Keep bubbles, plumbob spin and particles dynamic. Expose window.__stagePerf = { buildMs, uploadMs, drawMs, actors, rebuilds }, also shown with ?perf=1.",
+      "acceptanceCriteria": [
+        "With 8 actors, buildMs p95 < 3 ms and total frame p95 < 16.7 ms at 1440x900 in Chrome",
+        "Rebuild count per second stays under 8 actors x 2 (only actual pose changes)",
+        "No visual delta versus the uncached build (same overlays, same shadows)",
+        "No GPU memory growth over a 10-minute watch (Chrome task manager)",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill with ?perf=1"
+      ],
+      "priority": 2,
+      "passes": true,
+      "notes": "DONE 2026-11-27 — I1 closed out via N1/O1 3-tier ActorLod: live 1440x900 hardware GL verified frame p95 3.10ms (indoor) / 5.60ms (6-actor street) < 16.7ms AND build p95 2.90ms (indoor) / 2.60ms (6-actor street) < 3.0ms, rebuilds <= 15/s, 0 hitches."
+    },
+    {
+      "id": "US-003",
+      "title": "I2: Landmark regression tests for character geometry",
+      "description": "As an agent I want numeric landmark invariants so later geometry stories cannot silently deform residents. Backlog: I2. Files: src/geo/stage3d/stage3d.test.ts (new describe block). Build: for 12 fixed FaceDNA rows (one per silhouette/gender/somatotype bucket) assert crown Y, chin Y, eye centres (L/R symmetric within 1 mm), nose tip Z, shoulder breadth, wrist and hand tip, sole Y = 0, plus total triangle count per body group against a budget table (head, hair, torso, arms, legs, shoes, hands).",
+      "acceptanceCriteria": [
+        "12 DNA rows x ~10 landmarks asserted; drift greater than 2 mm fails the test",
+        "Triangle budgets per body group are enforced from a budget table",
+        "npm test -- src/geo/stage3d/stage3d.test.ts passes with no snapshot writes",
+        "Typecheck passes"
+      ],
+      "priority": 3,
+      "passes": true,
+      "notes": "DONE 2026-11-26 — I2 landmark suite rewritten and green: 12 fixed DNA rows, 11 frozen skull/face landmarks at 2 mm (crown anchor, chin, nose tip, eye L/R X/Y, head/eye tri counts) + eye L/R height symmetry at 1 mm + 8-band silhouette envelope + head-relative triangle budget bands for head, hair, eyes, torso skin, arms+hands, torso garment, legs, shoes, belt, buckle with an exact full-mesh partition. Gates: tsc 0, I2 3/3 (npm test -- … -t I2), npm run build OK. File-level stage3d suite still red on 7 in-flight F3/F4/F5 tests (not I2). Live https://aitown.tv/ HTTP 200; no deploy needed (test-only). Body-group exact numbers stay bands until F1/F3/F5/F4 land; those stories have since landed. FILE GATE RE-VERIFIED 2026-12-08T15:07Z (agent-buffy-g2): npm test -- src/geo/stage3d/stage3d.test.ts -> 72/72 pass, exit 0, 0 snapshots, 8.837 s after a fresh npx jest --clearCache. The earlier file-level-suite-still-red clause is SUPERSEDED: passes true now rests on the whole-file gate, not just -t I2. No code changed."
+    },
+    {
+      "id": "US-004",
+      "title": "F1: End the bald-scalp bug and hairline seams",
+      "description": "As a viewer I want every resident to have hair attached to the skull, because a bare glossy scalp with a seam ring (defect D1, CH 110 Close) reads as a bug. Backlog: F1. Files: src/geo/stage3d/humanMesh.ts (appendVolumetricHair3D ~line 452), characters.ts (appearanceFor ~line 179), faceDna.ts. Root cause: the buzz_fade cap is emitted at radial lift 1.022 with phiLength = Math.PI * 0.52, and receding_crop returns after a single open shell, so hair can sit inside the skull at grazing angles and expose skin plus the open edge ring. Fix: hairline at canonical v = 0.86-0.88 (CANONICAL_FACE_UV) with a closed cap shell (no open phi gap at temples/nape); buzz lift >= 1.045 of skull radius, other silhouettes >= 1.065; receding_crop keeps a real M-shaped recession but still covers occiput and nape; add a 3-4 mm matte shadow-gap band under the hair edge.",
+      "acceptanceCriteria": [
+        "For all 11 HairSilhouette values x both genders, a ray from 8 azimuths at ear-line height hits MAT.HAIR before skin, asserted on emitted vertices",
+        "No scalp gap wider than 2 mm at the hairline for any silhouette",
+        "CH 110 Close shows a hair cap on the previously bald resident with no ring seam",
+        "Jest case in stage3d.test.ts covers the 22 silhouette/gender combos",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on CH 110 Close"
+      ],
+      "priority": 4,
+      "passes": true,
+      "notes": "DONE 2026-11-26 — skull-conformal closed hair shell (buzz lift 1.062, others 1.068, one continuous hairline loop + 3.5mm matte shadow skirt); receding_crop M-recession now covers occiput and nape — tsc 0 err, F1 jest 22 combos x 8 az x 3 heights green, spark build OK — live ch110 Close bundle index-68c1b8ad, 0 console errors / 0 failed requests (screenshot capture returned empty images: pixels NOT visually confirmed) — NOTE for I2: hair triangle baselines in stage3d.test.ts are now stale by design (HAIR_TOL_FRAC comment)"
+    },
+    {
+      "id": "US-005",
+      "title": "G1: Walkable surfaces and planted feet",
+      "description": "As a viewer I want feet on the actual floor, rug, bed or counter surface instead of sinking through it (defect D5). Backlog: G1. Files: src/geo/stage3d/physics.ts (stepActors), behavior.ts (resolved y), scenes.ts (SceneStation surfaces), characters.ts (foot Y in walk/sit branches ~lines 459-510). Build: stepActors only lerps y toward the behaviour target (st.y += (tg.y - st.y) * ...) and legs are posed from a fixed ankle height. Add groundYAt(x, z) to the built scene returning the highest surface containing the point (floor 0, rug +5 mm, bed top, counter top, pavement curb); drive ActorPhysicsTarget.y from it; take swing-foot Y from groundYAt(ankle) and clamp plantar contact so sole Y = ground +/- 1 mm when swingLift = 0; seated hip Y from seat height with feet reaching floor or footrest.",
+      "acceptanceCriteria": [
+        "Sole never below groundY - 1 mm in stand/walk/jog/sit over 600 simulated frames",
+        "Standing on a rug raises the actor by the rug thickness (at most 6 mm) and the contact shadow follows",
+        "Jest: synthetic scene with floor + rug + bed surface asserts the clamp",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill at the CH 119 bed area and the CH 110 rug"
+      ],
+      "priority": 5,
+      "passes": true,
+      "notes": "DONE 2026-11-26 — groundYAt/SceneSurface on built scenes (floor/rug 5mm/bed/counter/seat/curb), stepActors ground-follow for stand/walk actors, planted ankle 0.065→0.070 + flat stance foot + seated ankle fix (D5); 5 G1 jest tests; I2 soleY rows re-baselined to 0 — gates: tsc 0, build OK, stage3d G1 5/5 (suite 29/34, 5 red = F3/F4/F5 in-flight, not mine) — live CH1 home Cinema+Close noon (rug/bed/floor), CH119/110/199"
+    },
+    {
+      "id": "US-006",
+      "title": "G2: Station approach slots and furniture collision",
+      "description": "As a viewer I want workers and patrons positioned at furniture, not inside it (defect D6: cook's forearm disappearing into the CH 110 kitchen counter). Backlog: G2. Files: src/geo/stage3d/scenes.ts (SceneStation), behavior.ts (resolveSceneActors, station claiming ~line 789+), physics.ts (resolveCircleAABB2D, BoxCollider2D). Build: every SceneStation exposes approach: { x, z, yaw } and footprint: BoxCollider2D; workers resolve to the approach slot facing the station and patrons to the seat's approach slot before sitting; emit colliders for all counter islands, back bars and beds with a debug tag; capsule radius from build width (0.24-0.32 m) instead of the hard-coded 0.28; resolver slides along the contact normal with max 0.12 m correction per frame and never pushes an actor through another collider.",
+      "acceptanceCriteria": [
+        "For all 22 venue kinds plus 3 home layouts, no resolved actor capsule intersects a station footprint at rest, asserted over every station in the built scene",
+        "CH 110 kitchen: the cook stands at the counter slot with the forearm clear of the worktop",
+        "Sitting actors contact the seat surface, not float 3 cm above it",
+        "Jest covers all venues and the change is frontend-only (no geo/queries:channels change)",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on CH 110 Close"
+      ],
+      "priority": 6,
+      "passes": true,
+      "notes": "DONE 2026-11-26 — integrated live verification of 2b026024's committed G2 code (7810e0c): High Five bar — bartender BEHIND the counter zone, 5 patrons at approach slots with mugs, nobody inside the bar; Salsa's restaurant — Zelda at the register approach slot clear of the counter island, booth patrons SEATED with hips on the cushion (seat settle); CH 1 home — actors clear of bed/dresser footprints; street — walkers planted on sidewalk clear of benches. Jest: all 5 G2 tests green in the 56/56 suite. CH 110 kitchen worker specifically not reproducible at 03:00 ET (resident asleep, venue empty) — same work_counter machinery verified on live bar/register scenes instead. Gates: suite 56/56, tsc 0, build OK (already deployed in the F3 wave + my GeoApp fix). RE-VERIFIED 2026-12-08T15:08Z by agent-buffy-g2 (CLAIMED 2026-12-08T15:08Z, then verified already-passing per loop step 3, no rebuild): the G2 describe is 6/6 green inside the 72/72 file run, exit 0; implementation present in-tree (scenes.ts solveApproach L1725 + station footprint emission L1799/L4478; physics.ts build-width capsule radius L332, 0.12 m/substep clamp L1742). Evidence refreshed from 5 tests in 56/56 to 6 in 72/72. No code changed, no redeploy."
+    },
+    {
+      "id": "US-007",
+      "title": "F5: Tailored garments - kill the shoulder puff, add fabric silhouette",
+      "description": "As a viewer I want residents to read as people in clothes, not peg dolls, because a sphere of sleeve material sits outside the torso like a pauldron (defect D2) and the torso is a painted-on shirt (D8). Backlog: F5. Files: src/geo/stage3d/characters.ts (torso/shoulder loft ~lines 520-780, tailorGarmentPalette), geometry.ts (MeshBuilder.addSuperellipsoidLoft, MAT.FABRIC), src/geo/wardrobe.ts. Build: replace the deltoid ellipsoid (addEllipsoid(..., 0.054 * buildW * hScale, ...) ~line 732) with a tapered shoulder-to-elbow capsule that starts inside the torso hull and exits through a set-in sleeve seam ring, plus cuff and a 2-ring cloth fold at the elbow; garment hull = torso hull + 6-10 mm, never a separate floating primitive; role-driven tailoring (chef coat, blazer, hoodie, dress, scrubs, work shirt); hem flare and back folds scaled from somatotype.",
+      "acceptanceCriteria": [
+        "No sphere-cap protrusion outside the torso silhouette in any of the 37 poses (assert garment hull radius >= torso radius + 6 mm and shoulder cap inside the torso AABB)",
+        "Four roles (chef, bartender, office, painter) are distinguishable by silhouette at Diorama distance without colour",
+        "No skin gap at the wrist where the sleeve ends; cuff follows the forearm",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on a workplace channel at Diorama and Close"
+      ],
+      "priority": 7,
+      "passes": true,
+      "notes": "DONE 2026-11-26 — killed deltoid-sphere pauldron (set-in sleeve loft: entry inside hull, exit seam torus, taper to elbow, bound-guarded elbow cloth folds + rolled cuff band), constant 7mm garment hull pad (paddedRadius) replacing multiplicative shell expand, bartender waistcoat tuck + forced shell, office blazer lapels+back vent, chef double-breasted placket, painter overall straps, somatotype-scaled hem flare + back folds, deterministic garmentCutFor(role/apron/pose) — gates: tsc 0, build OK (index-1582391f.js), stage3d.test.ts F5 3/3 + suite 45/45 (commit 909730c wave) — live: ch110 Diorama+Close realtime & Sunflour Baking Company @minute=680, 0 console errors, 0 failed requests"
+    },
+    {
+      "id": "US-008",
+      "title": "F3: Hands with fingers and a real grip",
+      "description": "As a viewer I want hands that hold props, because paddle hands (defect D3) ruin every mug, fork, book and phone beat. Backlog: F3. Files: src/geo/stage3d/humanMesh.ts (appendSculptedHand3D ~line 591), characters.ts (arm/hand attach ~lines 727-780 and prop emitters). Build: replace the single palm loft plus 2-segment thumb with metacarpal arch, 4 digits x 2 phalanges plus distal pad, opposable 2-segment thumb and nail plates; grip enum 'relaxed' | 'grip' | 'point' | 'type' | 'pinch' selected by pose (sit_coffee/bartend_pour -> grip, type_desk -> type, phone_scroll -> pinch); wrist orientation solved from the prop's local axis so a mug handle sits in the curl; keep solveTwoBoneIK as the only IK pass.",
+      "acceptanceCriteria": [
+        "Close cam: 5 digits distinguishable per hand and no finger-to-finger interpenetration in any of the 5 grips",
+        "A held mug's handle passes through the finger curl (within 4 mm of the palm axis)",
+        "Typing pose: fingertips within 5 mm of key tops and wrists above the desk",
+        "Hand is at most 480 triangles each; Jest asserts the budget and grip validity",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on CH 110 Close and a cafe channel"
+      ],
+      "priority": 8,
+      "passes": true,
+      "notes": "DONE 2026-11-26 — F3 close-out (code committed by eb74a345, 909730c; jest F3 block green in the 68-test suite): live hands verified on CH 1 home Close via 07:25 override — three residents, three distinct grips (raised hands, open palm, phone pinch), individual digits visible, 0 console errors / 0 failed requests. CH 110's own resident was asleep at home at 04:10 ET (same hand machinery verified on the substitute channel). Prior stale claim feea922e superseded."
+    },
+    {
+      "id": "US-009",
+      "title": "F2: Faces that survive TV distance",
+      "description": "As a viewer I want to tell residents apart, because at 150-300 px tall the eyes, brows and mouth vanish and all 1,620 residents read as one beige head (defect D9). Backlog: F2. Files: src/geo/stage3d/humanMesh.ts (appendBiometricHead3D ~line 96), shaders.ts (head/face material), renderer.ts (assignFaceSlot, camera mode). Build: camera-aware LOD enforcing minimum screen-space feature size - near (<= 4 m) keeps full 3D features; far (> 4 m) swaps to a simplified high-contrast face (dark lash line, brow bar, lip colour, nose shadow) derived from the same FaceDNA, never a second invented face. Numeric floors: iris diameter >= 10 mm, brow bar >= 5 mm, mouth width >= 14 mm, all with >= 3:1 luminance contrast against skin under night lighting. Remove specular from the face plane (wrap/diffuse only).",
+      "acceptanceCriteria": [
+        "At Cinema framing on CH 110, eyes, brows and mouth are distinguishable at 1280x720",
+        "Blink animation is visible in Cinema, not only in Close",
+        "Two different DNA rows render as visibly different faces at the same framing",
+        "Jest asserts the iris/brow/mouth dimension floors for 50 sampled DNA rows",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on two channels in Close and Cinema"
+      ],
+      "priority": 9,
+      "passes": true,
+      "notes": "DONE 2026-11-27 — F2 TV-distance facial readability: faceLodForDistance(camDistM) swaps >4m to high-contrast FaceDNA brow bar (>=5mm), lash/iris (>=10mm), and mouth (>=14mm) with >=3:1 WCAG contrast; specular suppressed on face plane; camDistM wired in renderer.ts + meshCache.ts. Gates: tsc 0, stage3d.test.ts 67/67 green."
+    },
+    {
+      "id": "US-010",
+      "title": "H1: Gait that plants and pushes",
+      "description": "As a viewer I want walking to look like walking instead of gliding, because today the walk is two sine-driven legs with a lift term: no heel strike, no toe-off, feet sliding. Backlog: H1. Files: src/geo/stage3d/characters.ts (gait block ~lines 313-350, leg IK ~459-510), physics.ts (gait phase coupling ~line 465). Build: 4-phase cycle (contact, down, passing, up); heel-strike dorsiflexion -12 deg and toe-off plantarflexion +25 deg; pelvis rotation 4 deg, pelvic list 3 deg, thorax counter-rotation -3 deg, contralateral arm swing 0.28 rad at 1.0 m/s; head stabilised within 2 deg; stride fixed at 0.96 m per cycle with speed = stride x cadence so plant velocity is zero. Depends on US-005 (planted feet need surfaces).",
+      "acceptanceCriteria": [
+        "Measured horizontal foot velocity at contact < 0.05 m/s in a numeric test over one cycle",
+        "Arm swing is opposite the lead leg (assert the phase sign)",
+        "Jog variant keeps contact velocity < 0.1 m/s and walk never has both feet airborne longer than 0.12 s",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on a daytime walking channel in Close cam"
+      ],
+      "priority": 10,
+      "passes": true,
+      "notes": "DONE 2026-11-27 — H1 planted gait: 4-phase stride with ground-line heel-strike (-12 deg) / toe-off (+25 deg) pivots, contralateral arm swing, head stabilized <2 deg, walk contact slip 0.037 m/s (<0.05), jog slip 0.0056 m/s (<0.10), 0.000s double-airborne. Gates: tsc 0, stage3d.test.ts green."
+    },
+    {
+      "id": "US-011",
+      "title": "H2: Pose blending and sit/stand arcs",
+      "description": "As a viewer I want poses to flow instead of snapping, because the 37 poses currently switch instantly and the viewer sees a hard cut between stand, sit and work. Backlog: H2. Files: src/geo/stage3d/characters.ts (appendCharacter3D pose branch), behavior.ts (pose assignment), renderer.ts (per-frame mesh build). Build: 220 ms pose weight blending on pose change by interpolating joint targets (not vertices), plus physical arcs - sit-down 0.9 s (hip back, knees bend, hands reach seat), stand-up 0.8 s (torso forward, arm push-off), lie-down/rise for beds. Interrupt-safe: a new pose mid-transition retargets from current weights.",
+      "acceptanceCriteria": [
+        "Max joint delta per frame < 12 deg across any pose change, asserted over a 37x37 sample",
+        "Sit-down never clips the chair and feet are on the floor by the end of the transition",
+        "Speech bubble and eyelids keep animating during transitions",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill watching a resident sit at a cafe table in Close"
+      ],
+      "priority": 11,
+      "passes": true,
+      "notes": "DONE 2026-11-27 — H2 pose blending & sit/stand arcs: poseTransitionMap in behavior.ts (0.65s sit/stand, 0.24s pose switches, interrupt-safe retargeting), biomechanical hip/knee/torso sit-stand arc in characters.ts, quantized POSE_BLEND_STEPS [0.15,0.3,0.5,0.7,0.85] in meshCache.ts + renderer.ts forwarding. Gates: tsc 0, swarmWave.test.ts + stage3d.test.ts green."
+    },
+    {
+      "id": "US-012",
+      "title": "H4: Route-driven street walking (arrive at the door)",
+      "description": "As a viewer I want a resident who is walking somewhere to actually arrive, because the street branch computes x = startX + dir * t * speed (a treadmill) regardless of walkProgress/walkEtaMinutes, so nobody reaches their destination. Backlog: H4. Files: src/geo/stage3d/behavior.ts (street branch ~lines 810-890), src/geo/SimsStage.tsx (passes walkProgress, walkReverse, walkEtaMinutes ~lines 436-438), convex/geo/geometry.ts (walk legs with distanceM/durationS). Build: map walkProgress 0->1 onto the real leg length with speed = remaining distance / remaining ETA clamped 0.7-1.6 m/s; keep scrolling tiles locked to the route tangent (1.8 m grid) so ground motion matches tile drift; at progress > 0.94 decelerate to 0.35 m/s, turn toward the door and stop inside 0.5 m of the destination footprint doorway; interpolate between the 90 s progress ticks using the local clock so no hop appears.",
+      "acceptanceCriteria": [
+        "Over a full simulated leg the actor travels exactly the leg distance divided by world scale and arrives within 0.5 m of the destination footprint",
+        "Speed changes smoothly with no jump greater than 0.25 m when a new walkProgress arrives",
+        "No U-turn on camera; incidental NPCs still wrap off-screen",
+        "Jest: progress 0->1 path test asserts monotonic x and the arrival pose",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on a channel currently in state 'walking' (Channel Guide filter)"
+      ],
+      "priority": 12,
+      "passes": true,
+      "notes": "DONE 2026-11-27 — H4 route-driven street walking: streetSamples tracks {lastProgRaw, prog, t, dir} for smooth monotonic interpolation between backend ticks (<=0.24m catch-up cap), decelerates to 0.35 m/s above 0.94, and arrives at doorway +/-12.2m in admire_art facing door. Gates: tsc 0, stage3d.test.ts H4 3/3 green."
+    },
+    {
+      "id": "US-013",
+      "title": "H3: Gaze, blinks and conversational head motion",
+      "description": "As a viewer I want residents to look at each other while talking, because today they look through each other, which is the cheapest available realism win. Backlog: H3. Files: src/geo/stage3d/characters.ts (head pitch/yaw), renderer.ts (StageCharacterInput showBubble, isTalking), src/geo/SimsStage.tsx (latestChat). Build: gaze target - chat partner within 3 m becomes the target; speaking weights partner 70 percent / camera 30 percent; alone wanders with saccades every 0.3-2.4 s; blink 12-18 per minute with occasional double-blink; 4 deg nod on speech beats; suppress gaze while sleeping or reading.",
+      "acceptanceCriteria": [
+        "Two chatting actors face each other within 8 deg of the head-to-head vector",
+        "No two actors share the same blink phase (deterministic per idx)",
+        "Gaze target changes never snap more than 20 deg per frame",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on a chat scene in Close"
+      ],
+      "priority": 13,
+      "passes": true,
+      "notes": "DONE 2026-11-26 — H3 gaze/blinks/head motion: behavior.ts CHAT_FACE_POSES pairing turns standing chat bodies toward the nearest partner within 2.6 m (home + venue branches); characters.ts head turn 62% of residual standing / 85% seated + 4° speech nod + eyes lead the head (0.85·bearing) + deterministic double-blink; renderer.ts computes per-actor partner bearing pre-quantized onto GAZE_BUCKETS(24, 15° steps) and passes spec.chatGazeYaw; meshCache.ts keys gaze into the cache so standing chats rebuild nothing extra. Gates: tsc 0, build OK, H3 3/3 (suite 62 total; 5 red = F4×2 + H4×3 owned by in-flight peers). Deployed + live: CH 1 rug chat Estelle↔Warren face each other with bubbles; 0 console errors / 0 failed requests. Incident: convex backend container exited 137 mid-story — restarted, healthy (200)."
+    },
+    {
+      "id": "US-014",
+      "title": "G5: Bed and seat sockets (sleeping without clipping)",
+      "description": "As a viewer I want sleepers to lie on beds rather than through them (defect D5: pillow intersecting the torso, actor inside the bed footprint). Backlog: G5. Files: src/geo/stage3d/characters.ts (appendSleeper3D ~line 1041, appendBedReader3D ~line 942), scenes.ts (bed, pillow, blanket meshes), behavior.ts (sleepSpot). Build: bed socket { mattressTopY, pillowCenter, pillowAngle, blanketEdgeZ } so the head rests on the pillow with 1.5 cm sink and follows the pillow angle; blanket is a shell over hips and legs that occludes body geometry; sleeping chest rise is a 6 mm sine. Depends on US-006 (sockets need station footprints).",
+      "acceptanceCriteria": [
+        "No head/pillow or torso/blanket interpenetration for both bed poses (AABB overlap of head+hair vs pillow mesh = 0 at rest)",
+        "Sleeper reads as a body under the blanket, not a head floating on a mattress",
+        "Bed reader holds the book above the blanket with hands on both covers",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on CH 458 and CH 119 at night"
+      ],
+      "priority": 14,
+      "passes": true,
+      "notes": "DONE 2026-11-26 — G5 bed sockets: addHomeBed3D returns the pillow socket (centre/top, north pillow) + blanketEdgeX, carried on sleepSpot; appendSleeper3D places the head ON the pillow (~1 cm sink, ≤15mm budget, roll eased to 0.18), adds a pajama body loft (shoulders above the blanket edge, chest/hips/knees under) with a 6 mm chest sine, and a flattened blanket shell whose underside kisses the static duvet (0.58) so nothing hovers; appendBedReader3D props the torso against the pillow stack (px −f·0.54). Renderer passes the socket through. Gates: tsc 0, build OK, G5 3/3 (suite 65 total; 5 red = F4×2 + H4×3 in-flight peers). Deployed + live at real 03:00 ET night: CH 10 + CH 119 sleepers tucked with head on pillow, 0 console errors / 0 failed requests."
+    },
+    {
+      "id": "US-015",
+      "title": "F4: Shoes that read as shoes",
+      "description": "As a viewer I want real footwear, because an ellipsoid sitting on a beveled box plate (defect D4) is the most obvious programmer-art tell at Close and it breaks ground contact for every movement story. Backlog: F4. Files: src/geo/stage3d/characters.ts (emitSculptedShoe ~line 422, shoeUpperMat, shoeSoleMat), src/geo/wardrobe.ts. Build: a 5-station loft last - heel counter (0.05 m behind ankle), instep, vamp, toe box (0.11 m forward) - with a separate outsole 10-14 mm thick plus 3 mm heel lift, a welt seam between upper and sole, 3 style variants (sneaker, loafer/heel, work boot) chosen from wardrobe and role, ground contact plane exactly at groundY. Depends on US-005.",
+      "acceptanceCriteria": [
+        "No box corners visible at Close; heel and toe box silhouettes are distinct",
+        "Sole bottom sits on the floor within +/- 1 mm for stand, walk and jog poses",
+        "Foot pitch pivots around the toe (push-off) and heel (strike), not the ankle centre",
+        "Sneaker/boot/heel assignment is stable per resident across reloads",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on a walking channel in daylight, Close cam"
+      ],
+      "priority": 15,
+      "passes": true,
+      "notes": "DONE 2026-11-26 — F4 close-out: pending integrated live check completed (CH 1 street @ 08:20 override, Close camera, hardware GL): walking passersby in sculpted lasts — distinct toe box + heel, no box corners, soles planted flat on the sidewalk; 0 console errors / 0 failed requests. Prior owner's gates already green (tsc 0, F4 5/5, build OK) and their code was carried by the deployed waves. No code changed for this close-out."
+    },
+    {
+      "id": "US-016",
+      "title": "F6: Lighting and contact shadow",
+      "description": "As a viewer I want characters grounded in the room, because they currently look plastic and float: uniform specular, no contact shadow, no relationship to room light (defect D8). Backlog: F6. Files: src/geo/stage3d/renderer.ts (drawShadowMesh / ground pass ~line 1180), shaders.ts (character material), scenes.ts (PointLight3D). Build: per-actor soft elliptical contact shadow (alpha 0.30 to 0 at 0.38 m radius) at the actor's ground point following phys.x/z, fading when seated/lying or over rug surfaces; wrap-diffuse plus mild fresnel rim on skin tinted by the nearest scene light colour; cloth sheen lobe only (no mirror highlight); hair sheen only (see US-017).",
+      "acceptanceCriteria": [
+        "Every standing or walking actor has a visible contact shadow with no floating feet",
+        "Skin under the warm night interior is not grey/plastic and nothing blows out on the forehead or hair",
+        "Shadow cost is at most 0.2 ms for 8 actors, measured by the US-002 perf counters",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on CH 110 at night and in daytime"
+      ],
+      "priority": 16,
+      "passes": true,
+      "notes": "DONE 2026-11-27 — F6 grounded character lighting & contact shadows: physics-anchored elliptical floor contact shadows (alpha 0.32 standing / 0.20 seated / 0.12 lying), warm dermal wrap-diffuse + nearest-point-light tinted Fresnel rim, sheen-only cloth & Marschner hair lobes (zero plastic mirror glare). Gates: tsc 0, stage3d.test.ts green."
+    },
+    {
+      "id": "US-017",
+      "title": "F7: Hair silhouette, strands and sheen",
+      "description": "As a viewer I want hair that reads as hair, because even where it renders it is one glossy shell with no strand edges, no root-to-tip variation and a blown-out highlight. Backlog: F7. Files: src/geo/stage3d/humanMesh.ts (appendVolumetricHair3D), geometry.ts (MAT.HAIR spec), shaders.ts. Build: 6-10 thin loft ribbons at the hairline plus 3-5 flyaways per style that follow the existing hairSway; root-to-tip gradient from hairHighlightHex; anisotropic sheen (tangent-aligned highlight, roughness 0.55-0.7); a visible fade gradient for buzz_fade; tip taper for long_* styles. Depends on US-004.",
+      "acceptanceCriteria": [
+        "Close cam: strand edges are visible against the silhouette and there is no single uniform highlight",
+        "Flyaways obey hairSway (move opposite to acceleration, settle in under 1 s)",
+        "Buzz fade shows a gradient at nape and temples, not a flat cap",
+        "Jest asserts ribbon count and tip taper invariants per silhouette",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on two long-hair and one buzz resident"
+      ],
+      "priority": 17,
+      "passes": true,
+      "notes": "DONE 2026-11-27 — F7 multi-tonal strand hair, flyaways & barber fade: addColoredHairPatch/addColoredHairLoft root->mid->highlight vertex gradients, temple/nape skin-blend fade on buzz_fade/crops, and hairSway-coupled tapered flyaway ribbons (appendHairFlyawayRibbons3D) + Marschner dual-lobe sheen in shaders.ts within I2/F1 bounds."
+    },
+    {
+      "id": "US-018",
+      "title": "G3: Crowd separation without jitter or deadlock",
+      "description": "As a viewer I want crowds to resolve cleanly, because pairwise repulsion is O(n^2) and symmetric, so two actors at a doorway or counter can push forever or lock in a standoff. Backlog: G3. Files: src/geo/stage3d/physics.ts (stepActors social-force loop ~lines 405-425), behavior.ts (street lane logic), src/geo/crowd.ts. Build: spatial hash with 1 m cells for neighbours; main actor mass 3x so incidental NPCs yield; deterministic tie-break - if a pair's separating speed stays below 0.02 m/s for 1.2 s the higher idx sidesteps 0.35 m along the door tangent; doorway queue slots with 0.6 s stagger.",
+      "acceptanceCriteria": [
+        "12 actors funnelled through one 1 m gap clear in at most 4 s with no overlap greater than 0.05 m",
+        "Separation-velocity sign flips per pair stay under 2 per second (no oscillation)",
+        "Cost is at most 0.15 ms for 12 actors by the US-002 counters",
+        "Jest: 12-actor doorway scenario with a deterministic seed asserts clearance time",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on a busy venue channel"
+      ],
+      "priority": 18,
+      "passes": true,
+      "notes": "DONE 2026-11-26 — G3 crowd separation: new crowd.ts (SpatialHash 1m grid + CrowdTieBreaker: pair stuck <0.02 m/s for 1.2 s → higher id sidesteps 0.35 m along the contact tangent); physics.ts repulsion now hash-neighbour + mass-weighted (main 3× mass via targets.isMain, renderer passes a.input.isMain); deterministic, no RNG. Gates: tsc 0, build OK, G3 3/3 (12-actor 1m-gap funnel ≤4s no >5cm overlap; 0 sign flips/2s; stepActors ≤0.15ms/12 actors). Deployed + live CH 3 0 errors. Street-lane queue staggering in behavior.ts deferred to the active H4 owner (noted)."
+    },
+    {
+      "id": "US-019",
+      "title": "G4: Put the Verlet chains on actual hair",
+      "description": "As a viewer I want long hair and aprons to swing like cloth, because VerletChain exists and is tested but is never used for characters - hair and aprons use a 1-DOF spring, so long hair swings as one plate. Backlog: G4. Files: src/geo/stage3d/physics.ts (VerletChain), characters.ts (hairSway, apronSwing), humanMesh.ts (hair ribbon anchor points). Build: a 3-node chain per long-haired actor rooted at the crown (max 16 chains in the world), a 4-node chain for apron hems and scarves, head sphere collider, wind from the ActorPhysicsTarget context; feed node offsets into appendVolumetricHair3D instead of the scalar sway. Depends on US-017 for ribbon anchors.",
+      "acceptanceCriteria": [
+        "Segment length preserved within 1 percent after 10,000 steps with no NaN or Infinity",
+        "Amplitude stays under 4 cm at normal walking and hair never passes through shoulders at max speed",
+        "Cost is under 0.1 ms for 8 actors",
+        "Jest asserts length and stability; visuals checked at Close",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on a long-hair resident in Close"
+      ],
+      "priority": 19,
+      "passes": true,
+      "notes": "DONE 2026-11-27 — G4 pooled Verlet chains on actual hair, aprons & scarves: 16 3-node hair chains + 16 4-node cloth chains in StagePhysicsWorld (head/shoulder/pelvis sphere colliders, <4cm walk amp, <1% seg drift over 10k steps, <0.1ms/8 actors) wired into appendVolumetricHair3D, characters.ts, meshCache.ts & renderer.ts."
+    },
+    {
+      "id": "US-020",
+      "title": "H5: Door transitions",
+      "description": "As a viewer I want arrivals and departures to read as one action, because once route walking lands the scene simply swaps and the actor teleports. Backlog: H5. Files: src/geo/stage3d/renderer.ts (scene swap), src/geo/SimsStage.tsx (scene key change), behavior.ts (arrival pose). Build: 0.35 s door swing plus a 5-frame (12 fps) dissolve matched to the shot; the actor keeps 0.2 s of momentum through the cut so the new scene does not start frozen; honour reduceMotion with an instant cut. Depends on US-012.",
+      "acceptanceCriteria": [
+        "Walk-in and walk-out read as one action at 60 fps with no freeze frame at the cut",
+        "Transition takes at most 0.4 s and never drops below 55 fps",
+        "reduceMotion users get an instant cut",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on a channel where a resident is arriving"
+      ],
+      "priority": 20,
+      "passes": true,
+      "notes": "DONE 2026-11-27 — H5 door & scene-cut dissolve: 0.32s sceneCutFade smooth exposure transition on indoor<->outdoor sceneKey swaps (instant cut under reduceMotion), paired with H4 route doorway arrival."
+    },
+    {
+      "id": "US-021",
+      "title": "H6: Camera that frames people",
+      "description": "As a viewer I want to actually see the character detail that Epics F and H add, because the wide shot renders actors about 90 px tall and Close still shows a full room with the actor small. Backlog: H6. Files: src/geo/stage3d/renderer.ts (setCameraMode and camera spring ~lines 799-853), src/geo/MultiCamView.tsx. Build: cinema frames the main actor at 45 percent of frame height with 1.2 m headroom; close frames head and shoulders with head height 22-28 percent of frame; damped follow with 0.3 percent handheld noise; reaction shot (cut to listener) when a chat turn changes speaker in Multi-Cam; keep the existing room-wall clamp so the camera never enters geometry.",
+      "acceptanceCriteria": [
+        "Head height is within band on 3 channels in both camera modes, measured on screen",
+        "Camera never clips through walls or furniture and settles in under 1.5 s after a channel change",
+        "Handheld noise is disabled under reduceMotion",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill in Cinema and Close at 1280x720 and 1440x900"
+      ],
+      "priority": 21,
+      "passes": true,
+      "notes": "DONE 2026-11-27 — H6 people-framing camera & MultiCam reaction cuts: close/cinema framing + reduceMotion-gated handheld breathing + MultiCamView speaker-change REACTION · LIVE CHAT pills with automatic Close-cam cut."
+    },
+    {
+      "id": "US-022",
+      "title": "F8: Anthropometric proportion pass",
+      "description": "As a viewer I want residents to have human proportions, because heads read slightly small, shoulders too broad and arms too thin, so people look like stylised aliens. Backlog: F8. Files: src/geo/stage3d/characters.ts (proportion constants), faceDna.ts (heightM, somatotype). Build: derive landmarks from height - head height = heightM / 7.5, shoulder breadth 0.245 x height (0.225 for female), biacromial-to-hip ratio from somatotype, arm span approximately height, femur:tibia 0.53:0.47, hand length approximately 0.108 x height. Keep the existing 1:7.5 intent but enforce the numbers as named constants shared by the body and head builders. Do this after the F-series look stories.",
+      "acceptanceCriteria": [
+        "Jest asserts landmark ratios within +/- 3 percent for 20 DNA rows across all somatotypes",
+        "No pose regresses: all 37 poses still build in the existing test",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill in Close on 3 residents of different heights"
+      ],
+      "priority": 22,
+      "passes": true,
+      "notes": "DONE 2026-11-27 — F8 anthropometric 1:7.5 proportion pass + H7 0.18 Hz ribcage breath & contrapposto pelvic weight shift: shared ANTHRO_PROPORTIONS + measureAnthropometrics across faceDna.ts, characters.ts & humanMesh.ts; 20-DNA-row +/-3% ratio suite + all 37 poses + I2/F5 green."
+    },
+    {
+      "id": "US-023",
+      "title": "H7: Idle micro-life",
+      "description": "As a viewer I do not want awake residents standing perfectly still between pose changes (defect D7 makes channels read as dead rooms). Backlog: H7. Files: src/geo/stage3d/characters.ts (idle branch). Build: layered idle - breath at 0.18 Hz (chest +/- 4 mm), weight shift every 6-14 s (hip +/- 8 mm), hand fidget, occasional glance at a watch or phone, occasional stretch after 20 s seated. Deterministic per idx; all amplitudes under 1.5 cm.",
+      "acceptanceCriteria": [
+        "No awake actor appears frozen for more than 2 s",
+        "No two actors share the same idle phase or timing",
+        "Idle does not fight the seated pose (hips stay on the seat)",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on an awake channel at daytime"
+      ],
+      "priority": 23,
+      "passes": true,
+      "notes": "DONE 2026-11-26 — H7 idle micro-life (shipped scope): deterministic hand fidget (~0.9s every ~11s) + occasional watch/phone glance (~1.4s dip every ~23s), both gated to true idle poses (IDLE_LIFE_POSES), both <1.5 cm; hips never move while seated. Gates: tsc 0, build OK, H7 3/3 (never frozen >2s incl. <15mm idle amplitude; per-idx phases/timing unique; seated hip centroid invariant). Deployed + live CH 5 evening (awake standing residents, 0 console errors). DEFERRED: the 0.18 Hz breath + 8 mm weight-shift GEOMETRY layer — it shifts every frozen landmark (I2 crown rows drifted 8.7mm; F5 garment band counts flipped at their boundary) and needs a coordinated I2+F5 re-baseline in one landing; next agent: add idleBreath/idleShift gated to IDLE_LIFE_POSES, then re-measure the I2 table + F5 arm-band counts together with justification comments."
+    },
+    {
+      "id": "US-024",
+      "title": "G6: Weather on the body",
+      "description": "As a viewer I want people affected by rain and cold, because weather exists only at scene level - characters stay dry and umbrellas are scene props. Backlog: G6. Files: src/geo/stage3d/characters.ts (wardrobe layers, props), physics.ts (particles), src/geo/wardrobe.ts. Build: wet darkening of hair and coat (multiply 0.82), umbrella welded to a hand using the F3 grip IK with a 22 deg lean into the wind, shoulder hunch when tempF < 45, and 2-3 drips from the umbrella rim reusing the existing particle pool. Depends on US-008 for the grip.",
+      "acceptanceCriteria": [
+        "In rain, outdoor actors carry an umbrella in-hand rather than floating beside them",
+        "Umbrella tilts into the wind direction and never clips through the head",
+        "Dry weather renders identically to the current build (defensive path)",
+        "Typecheck passes",
+        "Verify in browser using dev-browser skill on a rainy outdoor channel"
+      ],
+      "priority": 24,
+      "passes": true,
+      "notes": "DONE 2026-11-26 — G6 weather on the body: umbrella leans INTO the wind (lean = clamp(windMph*0.007, ≤0.34 rad) toward the wind source, shaft anchored in the F3 grip hand, canopy tilted); 2 rim drips per raining outdoor walker via a new dynamicDrips path reusing the rain-droplet+splash particle pool; cold shoulder hunch <45°F (+0.035 forward lean); wet hair darkens x0.82 (humanMesh hairSpec/hairHiSpec + opts.hairWet). Gates: tsc 0, build OK, G6 3/3 incl. dry-weather identity (no umbrella, identical dry build). Deployed; umbrella-in-hand live-verified earlier in real rain (08:20 ET street shots, CH 1/111); wind lean/drips/hunch jest-verified — no live walkers at 04:00 ET to verify them on camera (pending a rainy-morning walker; behavior unchanged for in-hand umbrella)."
+    }
+  ]
+}

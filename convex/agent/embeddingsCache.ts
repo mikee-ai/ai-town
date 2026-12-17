@@ -51,19 +51,25 @@ export async function fetchBatch(ctx: ActionCtx, texts: string[]) {
   };
 }
 
-async function hashText(text: string) {
+async function hashText(text: string): Promise<ArrayBuffer> {
   const textEncoder = new TextEncoder();
   const buf = textEncoder.encode(text);
+  let digest: Uint8Array;
   if (typeof crypto === 'undefined') {
     // Ugly, ugly hax to get ESBuild to not try to bundle this node dependency.
     const f = () => 'node:crypto';
     const crypto = (await import(f())) as typeof import('crypto');
     const hash = crypto.createHash('sha256');
     hash.update(buf);
-    return hash.digest().buffer;
+    digest = new Uint8Array(hash.digest());
   } else {
-    return await crypto.subtle.digest('SHA-256', buf);
+    digest = new Uint8Array(await crypto.subtle.digest('SHA-256', buf));
   }
+  // Convex `v.bytes()` needs a standalone ArrayBuffer. Node digests are views into a
+  // pooled buffer, so copy the exact digest bytes out instead of exposing the pool.
+  const out = new ArrayBuffer(digest.byteLength);
+  new Uint8Array(out).set(digest);
+  return out;
 }
 
 export const getEmbeddingsByText = internalQuery({

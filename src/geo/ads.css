@@ -1,0 +1,226 @@
+/* AI Town · Ads — self-serve manager. Dark editorial, lime accent. */
+
+.ads-wrap {
+  --ads-bg: #0a0b0f;
+  --ads-panel: #12141a;
+  --ads-line: #23262f;
+  --ads-ink: #e8ebf0;
+  --ads-muted: #8b91a0;
+  --ads-lime: #d8ff3e;
+  min-height: 100vh;
+  background: var(--ads-bg);
+  color: var(--ads-ink);
+  padding: 28px clamp(14px, 3vw, 44px) 64px;
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+
+.ads-head h1 {
+  font-size: clamp(24px, 3.4vw, 38px);
+  letter-spacing: -0.02em;
+  margin: 0 0 8px;
+}
+
+.ads-head p {
+  max-width: 62ch;
+  color: var(--ads-muted);
+  line-height: 1.5;
+  margin: 0 0 22px;
+}
+
+.ads-head b {
+  color: var(--ads-lime);
+  letter-spacing: 0.06em;
+  font-size: 0.85em;
+}
+
+.ads-card {
+  background: var(--ads-panel);
+  border: 1px solid var(--ads-line);
+  border-radius: 0;
+  padding: 18px clamp(14px, 2vw, 22px);
+  margin: 0 0 16px;
+  max-width: 860px;
+}
+
+.ads-card h2 {
+  font-size: 15px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ads-muted);
+  margin: 0 0 14px;
+}
+
+.ads-card label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ads-muted);
+  margin: 0 0 12px;
+  flex: 1;
+  min-width: 140px;
+}
+
+.ads-card input,
+.ads-card select {
+  background: #0c0e13;
+  border: 1px solid var(--ads-line);
+  color: var(--ads-ink);
+  padding: 9px 10px;
+  font: inherit;
+  font-size: 13px;
+  border-radius: 0;
+}
+
+.ads-card input[type='color'] {
+  padding: 2px;
+  height: 36px;
+}
+
+.ads-row {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ads-placements {
+  border: 1px dashed var(--ads-line);
+  padding: 10px 12px 4px;
+  margin: 0 0 14px;
+}
+
+.ads-placements legend {
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ads-muted);
+  padding: 0 6px;
+}
+
+.ads-chip {
+  flex-direction: row !important;
+  align-items: center;
+  gap: 8px !important;
+  display: inline-flex !important;
+  font-size: 12px !important;
+  color: var(--ads-ink) !important;
+  margin-right: 14px !important;
+}
+
+.ads-btn {
+  background: transparent;
+  border: 1px solid var(--ads-line);
+  color: var(--ads-ink);
+  padding: 9px 14px;
+  font: inherit;
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  cursor: pointer;
+  border-radius: 0;
+}
+
+.ads-btn:hover {
+  border-color: var(--ads-muted);
+}
+
+.ads-btn.primary {
+  background: var(--ads-lime);
+  border-color: var(--ads-lime);
+  color: #0a0b0f;
+  font-weight: 600;
+}
+
+.ads-btn.small {
+  padding: 5px 9px;
+  font-size: 11px;
+}
+
+.ads-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.ads-note {
+  color: var(--ads-muted);
+  font-size: 12px;
+  margin: 0 0 12px;
+}
+
+.ads-error {
+  max-width: 860px;
+  border-left: 3px solid #ff5a5a;
+  background: #1a0f10;
+  color: #ffb4b4;
+  padding: 10px 12px;
+  margin: 0 0 16px;
+  font-size: 13px;
+}
+
+.ads-balance {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  border-bottom: 1px solid var(--ads-line);
+  padding: 0 0 12px;
+  margin: 0 0 14px;
+  color: var(--ads-muted);
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.ads-balance strong {
+  font-size: 26px;
+  color: var(--ads-lime);
+  letter-spacing: -0.01em;
+}
+
+.ads-pill {
+  font-size: 11px;
+  border: 1px solid var(--ads-line);
+  color: var(--ads-muted);
+  padding: 2px 6px;
+  margin-left: 8px;
+}
+
+.key-card code {
+  display: block;
+  background: #0c0e13;
+  border: 1px solid var(--ads-lime);
+  color: var(--ads-lime);
+  padding: 10px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  margin: 0 0 8px;
+}
+
+.ads-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.ads-table th {
+  text-align: left;
+  color: var(--ads-muted);
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-size: 10px;
+  padding: 0 8px 8px;
+  border-bottom: 1px solid var(--ads-line);
+}
+
+.ads-table td {
+  padding: 9px 8px;
+  border-bottom: 1px solid #191c23;
+  vertical-align: top;
+}
+
+.ads-sub {
+  display: block;
+  color: var(--ads-muted);
+  font-size: 11px;
+  margin-top: 2px;
+}

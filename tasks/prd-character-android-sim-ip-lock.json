@@ -1,0 +1,31 @@
+{
+  "project": "ai-town-character-android-sim-ip-lock",
+  "targetDomain": "https://aitown.tv",
+  "userStories": [
+    {
+      "id": "DEV-1",
+      "title": "Pure 1:1 Android fingerprint, SIM telephony, sticky-IP, and Carolinas metro geo-lock engine",
+      "passes": true
+    },
+    {
+      "id": "DEV-2",
+      "title": "Convex characterDevices vault, 1,620 provisioning, SOCKS5 comms tunnel, and /admin-api/devices routes",
+      "passes": true
+    },
+    {
+      "id": "DEV-3",
+      "title": "spark ARM64 Redroid + SIM + netns kill-switch orchestrator and pytest suite",
+      "passes": true
+    },
+    {
+      "id": "DEV-4",
+      "title": "AdminConsole dedicated Android phone + sticky-IP/geo-lock UI and public handset indicator",
+      "passes": true
+    },
+    {
+      "id": "DEV-5",
+      "title": "Two-axis code review, spark deploy, 1,620 phone attachment, and live Chromium verification",
+      "passes": true
+    }
+  ]
+}
