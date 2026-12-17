@@ -334,6 +334,21 @@ test('aitown-serve proxies /voice/tts to the Convex HTTP action', async (t) => {
   assert.equal(preflight.status, 204);
   assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://aitown.tv');
 
+  const wwwPreflight = await fetch(`http://127.0.0.1:${appPort}/voice/tts`, {
+    method: 'OPTIONS',
+    headers: { Origin: 'https://www.aitown.tv' },
+  });
+  assert.equal(wwwPreflight.status, 204);
+  assert.equal(wwwPreflight.headers.get('access-control-allow-origin'), 'https://www.aitown.tv');
+
+  const wwwSpoken = await fetch(`http://127.0.0.1:${appPort}/voice/tts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://www.aitown.tv' },
+    body: JSON.stringify({ text: 'Hello from www.', voiceId: 'mikee' }),
+  });
+  assert.equal(wwwSpoken.status, 200);
+  assert.equal(wwwSpoken.headers.get('access-control-allow-origin'), 'https://www.aitown.tv');
+
   const spoken = await fetch(`http://127.0.0.1:${appPort}/voice/tts`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: 'https://aitown.tv' },

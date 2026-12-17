@@ -12,11 +12,22 @@ import { clamp, hash32 } from './math';
 export type BubbleActor = {
   channelNumber: number;
   name: string;
+  /** Screen position of the head, in canvas pixels. The bubble draws here. */
   x: number;
   y: number;
   isMain: boolean;
   showBubble: boolean;
   sleeping?: boolean;
+  /**
+   * World position in metres. Pairing uses it when both people carry it, so
+   * zooming the camera does not change who is close enough to talk.
+   */
+  wx?: number;
+  wz?: number;
+  /** Persona hints. They only flavour ambient lines, never the pairing. */
+  role?: string;
+  archetype?: string;
+  traits?: string[];
 };
 
 export type BubbleLine = {
@@ -63,6 +74,8 @@ export type ChatLineTiming = {
 const LINE_GAP_MS = 420;
 const BUCKET_MS = 5200;
 const PAIR_RADIUS_PX = 260;
+/** A cafe table plus a step: close enough to talk without raising a voice. */
+const PAIR_RADIUS_M = 4.5;
 const MAX_AMBIENT_PAIRS = 3;
 
 /** Per-line durations: short replies stay short, long lines get a beat more. */
@@ -119,7 +132,7 @@ const STREET: readonly Exchange[] = [
   ['Walking or driving?', "Walking. Parking downtown's a joke."],
   ["I'm late for the thing at the library.", "You're always late for the thing."],
   ['Was that the 3:10 bus?', 'Ran right past me.'],
-  ['They repave the block Monday.', 'So the detour gets worse. Great.'],
+  ["They're repaving the block Monday.", 'So the detour gets worse. Great.'],
 ];
 
 const PARK: readonly Exchange[] = [
@@ -202,6 +215,101 @@ const COLD: readonly Exchange[] = [
   ["The heater's making that noise again.", 'Let it warm up first.'],
 ];
 
+type PersonaTag = 'care' | 'teach' | 'food' | 'fix' | 'office' | 'creative' | 'retail' | 'outdoors';
+
+const PERSONA_RULES: readonly [PersonaTag, RegExp][] = [
+  ['care', /nurse|doctor|medic|therap|care|vet\b|pharmac|dental|health/i],
+  ['teach', /teach|tutor|librar|coach|professor|student|school|principal|aide/i],
+  ['food', /chef|cook|baker|barista|server|wait|bartend|kitchen|butcher/i],
+  ['fix', /mechanic|repair|plumb|electric|contractor|carpenter|handyman|technician|maint/i],
+  ['office', /account|clerk|admin|attorney|lawyer|realtor|bank|insurance|manager|analyst|engineer/i],
+  ['creative', /artist|musician|writer|design|photo|actor|dancer|potter|woodwork/i],
+  ['retail', /retail|store|cashier|sales|\bshop\b|florist|stylist|barber/i],
+  ['outdoors', /farmer|landscap|garden|park|forest|deliver|driver|mail|postal/i],
+];
+
+/** Lines that only make sense between two people who share a kind of work. */
+const PERSONA: Record<PersonaTag, readonly Exchange[]> = {
+  care: [
+    ['You pick up the shift Thursday?', 'Only if you take the morning.'],
+    ['Room four is still waiting on labs.', 'I know. I already called.'],
+    ['Did you eat anything?', "At ten. I'll eat after this."],
+    ['Mrs. Hargrove asked for you again.', 'She always does.'],
+    ['You want me to cover the desk?', 'Ten minutes. Then I need it back.'],
+    ['He asked for the good pen again.', 'Hide it.'],
+  ],
+  teach: [
+    ['You got the copies made?', 'Two minutes before the bell.'],
+    ['Third period was quiet today.', 'That never happens.'],
+    ['They moved the assembly to Friday.', 'Of course they did.'],
+    ['You still have my marker?', 'On your desk, under the stack.'],
+    ['You have the room key?', 'Front office. Same drawer.'],
+    ['They cut the copy budget again.', 'Then we share.'],
+  ],
+  food: [
+    ['Two more plates on the rail.', 'I see them.'],
+    ["We're low on the good bread.", "I'll call it in."],
+    ["That's the last of the soup.", 'Then take it off the board.'],
+    ['You take the early prep?', 'If you close.'],
+    ['The walk-in is running warm.', 'I will call the guy.'],
+    ['Table six sent it back.', 'What did they order?'],
+  ],
+  fix: [
+    ['That pump is going to fail.', "It already failed. I'm waiting on a part."],
+    ['You got the torque spec?', 'On the bench, third page.'],
+    ['The breaker tripped again.', "Something's drawing too much."],
+    ["One more hour on this and I'm done.", 'You said that at noon.'],
+    ['You want me to hold the light?', 'Point it at the coupling.'],
+    ['That noise is not normal.', 'It has been normal for a year.'],
+  ],
+  office: [
+    ["The order's still not in the system.", "I'll re-send it."],
+    ['Did the contract come back?', "Signed. It's in the folder."],
+    ['They want it by end of day.', 'Then they should have asked Monday.'],
+    ['You taking the call?', "You take it. I'm on the other one."],
+    ['Did you send the revised sheet?', 'Ten minutes ago.'],
+    ['The meeting moved again.', 'To when?'],
+  ],
+  creative: [
+    ["The light's better after four.", 'Then we shoot after four.'],
+    ["I can't get this line right.", 'Read it back to me.'],
+    ["That's the take.", 'Watch the last ten seconds again.'],
+    ['You finish the print?', "Three pulls. The second one's the keeper."],
+    ['The client wants it warmer.', 'Everything warmer.'],
+    ['You save the outtakes?', 'All of them.'],
+  ],
+  retail: [
+    ['The sale tags end tonight.', "I'll start pulling them."],
+    ['Do we have this in a medium?', 'Two in the back.'],
+    ['Register four is down.', 'Use three and tell the line.'],
+    ['You see the count sheet?', "On the counter. I'm almost done."],
+    ['Someone left a cart in the aisle.', 'I will get it.'],
+    ['The delivery is short again.', 'Count it twice.'],
+  ],
+  outdoors: [
+    ['The back fence needs a new post.', "It's on the list."],
+    ["The truck's running late.", 'Then everything is running late.'],
+    ['You want the last cut?', 'No, leave the shade.'],
+    ["It'll rain before we finish.", 'We finish anyway.'],
+    ['The gate was open again.', 'I will fix the latch.'],
+    ['We are losing the light.', 'Ten more minutes.'],
+  ],
+};
+
+/** `{name}` becomes the listener's first name when the line is drawn. */
+const NAME_CALLS: readonly Exchange[] = [
+  ['{name}, you want the last one?', 'Take it. I had one earlier.'],
+  ['{name}, you got a minute?', 'After this. Give me two.'],
+  ['{name}, you going to the thing?', "I'll be there. Late."],
+  ['{name}, the usual?', 'You know it.'],
+  ['{name}, you hear that?', 'I heard it.'],
+  ['{name}, you parked on the street?', "Where else? There's no lot."],
+  ['{name}, did you get the text?', 'This morning. I forgot to answer.'],
+  ['{name}, how was the drive?', 'Long. Same as always.'],
+  ['{name}, did you lock the door?', 'On my way out.'],
+  ['{name}, you want a coffee?', 'Only if you are going.'],
+];
+
 const MORNING: readonly Exchange[] = [
   ["You're up early.", "Couldn't sleep. Beat the traffic, at least."],
   ['Coffee first, then talking.', "That's fair."],
@@ -273,17 +381,50 @@ function weatherPool(scene: BubbleScene): readonly Exchange[] | null {
   return null;
 }
 
-/** The exchange is stable for two buckets so the reply answers the right line. */
+/** First matching persona tag for a resident, or null for a plain townsperson. */
+export function personaTagFor(actor: {
+  role?: string;
+  archetype?: string;
+  traits?: string[];
+}): PersonaTag | null {
+  const haystack = `${actor.role ?? ''} ${actor.archetype ?? ''} ${(actor.traits ?? []).join(' ')}`;
+  if (!haystack.trim()) return null;
+  for (const [tag, re] of PERSONA_RULES) {
+    if (re.test(haystack)) return tag;
+  }
+  return null;
+}
+
+/**
+ * Pick one exchange for a pair. It is stable for two buckets so the reply
+ * answers the right line. One turn in four uses the listener's name; with a
+ * shared job tag, half the turns use shop talk.
+ */
 export function ambientExchange(
   scene: BubbleScene,
   pairSeed: number,
   slot: number,
+  people?: readonly Pick<BubbleActor, 'name' | 'role' | 'archetype' | 'traits'>[],
 ): Exchange {
   const h = hash32(pairSeed + Math.imul(slot + 1, 0x9e3779b1));
+  if (people && people.length) {
+    // Shop talk needs a shared job, or a nurse asks a stranger about her shift.
+    const tagA = personaTagFor(people[0] ?? {});
+    const tagB = personaTagFor(people[1] ?? {});
+    const tag = tagA && tagA === tagB ? tagA : null;
+    const roll = h % 4;
+    if (roll === 0) return NAME_CALLS[(h >>> 5) % NAME_CALLS.length];
+    if (tag && roll <= 2) return PERSONA[tag][(h >>> 9) % PERSONA[tag].length];
+  }
   const special = weatherPool(scene);
   if (special && (h & 3) === 0) return special[h % special.length];
   const pool = poolFor(scene.kind);
   return pool[h % pool.length];
+}
+
+function firstName(name: string): string {
+  const first = name.trim().split(/\s+/)[0] ?? '';
+  return first || name.trim();
 }
 
 export function ambientSolo(scene: BubbleScene, seed: number, slot: number): string {
@@ -307,8 +448,18 @@ function findActor(actors: BubbleActor[], name: string): BubbleActor | null {
   return actors.find((a) => normalizeName(a.name).split(' ')[0] === firstName) ?? null;
 }
 
+function hasWorld(a: BubbleActor): boolean {
+  return typeof a.wx === 'number' && typeof a.wz === 'number' && Number.isFinite(a.wx) && Number.isFinite(a.wz);
+}
+
 function distance(a: BubbleActor, b: BubbleActor): number {
+  if (hasWorld(a) && hasWorld(b)) return Math.hypot((a.wx as number) - (b.wx as number), (a.wz as number) - (b.wz as number));
   return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+/** Allowed distance for this pair, in the same unit `distance` returned. */
+function pairRadius(a: BubbleActor, b: BubbleActor): number {
+  return hasWorld(a) && hasWorld(b) ? PAIR_RADIUS_M : PAIR_RADIUS_PX;
 }
 
 export type BubbleFrameInput = {
@@ -385,12 +536,14 @@ export function buildBubbleFrame(input: BubbleFrameInput): BubbleFrame {
     const lo = Math.min(a.channelNumber, b.channelNumber);
     const hi = Math.max(a.channelNumber, b.channelNumber);
     const pairSeed = lo * 7919 + hi * 104729;
-    const exchange = ambientExchange(input.scene, pairSeed, slot);
+    const exchange = ambientExchange(input.scene, pairSeed, slot, [a, b]);
     const speaker = turn === 0 ? a : b;
+    const listener = turn === 0 ? b : a;
+    const text = exchange[turn].replace(/\{name\}/g, firstName(listener.name));
     const line: BubbleLine = {
       channelNumber: speaker.channelNumber,
       speaker: speaker.name,
-      text: exchange[turn],
+      text,
       isMain: speaker.isMain,
       source: 'ambient',
       sinceMs,
@@ -406,13 +559,13 @@ export function buildBubbleFrame(input: BubbleFrameInput): BubbleFrame {
   const main = actors.find((a) => a.isMain && !a.sleeping);
   if (main && !busy.has(main.channelNumber) && !bubbles.has(main.channelNumber)) {
     let best: BubbleActor | null = null;
-    let bestDistance = PAIR_RADIUS_PX;
+    let bestScore = 1;
     for (const b of actors) {
       if (b === main || b.sleeping || busy.has(b.channelNumber) || bubbles.has(b.channelNumber)) continue;
-      const d = distance(main, b);
-      if (d < bestDistance) {
+      const score = distance(main, b) / pairRadius(main, b);
+      if (score < bestScore) {
         best = b;
-        bestDistance = d;
+        bestScore = score;
       }
     }
     if (best) addPair(main, best);
@@ -432,13 +585,13 @@ export function buildBubbleFrame(input: BubbleFrameInput): BubbleFrame {
     if (paired.has(a.channelNumber)) continue;
 
     let best: BubbleActor | null = null;
-    let bestDistance = PAIR_RADIUS_PX;
+    let bestScore = 1;
     for (const b of candidates) {
       if (b === a || paired.has(b.channelNumber)) continue;
-      const d = distance(a, b);
-      if (d < bestDistance) {
+      const score = distance(a, b) / pairRadius(a, b);
+      if (score < bestScore) {
         best = b;
-        bestDistance = d;
+        bestScore = score;
       }
     }
     if (!best) continue;

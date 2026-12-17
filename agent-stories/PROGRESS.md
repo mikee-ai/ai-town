@@ -795,13 +795,88 @@ Goal: "work on the locations to make them look real like ?mode=tv&ch=199 — wha
 - **Why it closes the loop:** `sim.pickConversation`, `life`, `chat`, the TV view, the guide, the map
   and the share metadata all call `statusAt` with the full resident row, so the participants are now
   co-located at the beat venue and the next chat can happen there.
-- **Gates:** `npx tsc --noEmit` 0 · new `convex/geo/intent.test.ts` **11/11** (statusAt window, plan
+- **Projections:** the client calls `statusAt` with a projected row, not the db row, so a projection
+  that drops the field hides the move. `queries.consequenceFields` is now the one place the field is
+  named, spread into `sanitizePublicResident` (TV view, hub, share card), `channels`, `channelsChunk`,
+  `multiCam` and `watchChannel.neighbors` (the TV's "near you now" crowd). The legacy `channels` guide
+  projection and the neighbor rows had missed the field; both now have it, and `NeighborLite` in
+  `src/geo/types.ts` names it so the client type matches the payload.
+- **Share-card clock:** `channelShareMeta` defaulted a missing `minute` to UTC epoch minutes, a
+  different clock from every other reader. It now defaults to `currentSimMinute(ctx)`; callers that
+  pass the live clock (the `/channel-meta` route) are unchanged. A paused, anchored clock pins the
+  test: with the old default the same channel renders "Home · Asheville" instead of the beat venue,
+  so the regression cannot come back silently.
+- **One guard more:** `buildBeatIntent` now refuses a blank `sourceId` as well as a blank venue, so
+  the writer can never report a write that `statusAt` would reject on read. `assignBeatIntent` lost
+  the unused `hubSlug`/`idx` fields from its parameter type.
+- **Gates:** `npx tsc --noEmit` 0 · new `convex/geo/intent.test.ts` **16/16** (statusAt window, plan
   fallback, no next-day replay, malformed row, positionAt moves, writer patches, writer refuses a
-  blank venue, `parkCast` parks both arc participants on the tick minute, an unknown cast member is
-  skipped). `convex/geo/arc.test.ts` 4/4. Producer suites (`director.test.ts`, `living.test.ts`) still
-  cannot import `_generated/*` under the current jest config — pre-existing, same on HEAD.
-- **Headless channel check:** `node scripts/intent-channel-check.mjs` reads the live channel payload,
-  bundles the real code, renders in headless Chrome and asserts the move. On channel 541 (Lily Hartley,
-  Dilworth): plan = home at 35.21651,-80.86514; with the active storyline beat "The photographs go up
-  on the corkboard at Milk Cha-Cha" → at Milk Cha-Cha, 35.21314,-80.85874, activity = the beat title.
-  PASS. Not deployed: the script reads production read-only, and no schema push or migration was run.
+  blank venue or source, `parkCast` parks both arc participants, an unknown cast member is skipped,
+  the real `arc.applyTick` moves both arc participants, the real `director.tick` moves the storyline
+  cast, all five public projections keep the intent, the TV payload moves the neighbors, the share
+  card reads the town clock). `convex/geo/arc.test.ts` 4/4, `director.test.ts` 7/7,
+  `living.test.ts` 16/16, `bun test convex/geo/security.test.ts` 3/3. The earlier producer-suite
+  blocker was a stale jest cache, not the config: the suites pass with `--no-cache` on the same tree.
+  Both producer tests were mutation-checked: deleting the `parkCast` call in `director.fireBeat` or the
+  field in `watchChannel.neighbors` makes the focused test fail, then pass again when restored.
+- **Headless channel check:** `node scripts/intent-channel-check.mjs` reads the live channel payload
+  and the live town clock (`geo/sim:clock`), bundles the real code, renders in headless Chrome and
+  asserts the move at the minute the screen renders. On channel 541 (Lily Hartley, Dilworth) at
+  4:05 PM: plan = home at 35.21651,-80.86514; with the active storyline beat "The photographs go up
+  on the corkboard at Milk Cha-Cha" → at Milk Cha-Cha, 35.21314,-80.85874, activity = the beat title,
+  and the body position equals the venue coordinates (not only a different point). PASS.
+- **Duration choice:** the event row stays live six hours so chat context keeps the headline, but the
+  cast is held at the venue for 90 minutes. Six hours would freeze people through meals and the walk
+  home; 90 minutes is long enough for a conversation and a beat to be seen. The window is absolute,
+  so the extra event time cannot replay the move.
+- **Not deployed:** the script reads production read-only, and no schema push or migration was run.
+- **Commit scope:** this record is committed with the unit's own files and hunks. Two pieces stay with
+  their owners' in-flight work: `convex/geo/director.ts` (new and untracked — the `parkCast` call in its
+  `fireBeat` is in the shared tree, not in this commit) and the day-plan rewrite in `convex/geo/geometry.ts`
+  (only the unit's 11 lines are committed, so the committed `statusAt` is the older plan with the intent
+  read in front of it). The gate numbers above ran on the shared working tree, not on the commit snapshot
+  alone; the unit's new test also imports untracked siblings (`schedules`, `director`, `hubs.json`).
+
+## Night guard, first-live-beat wins, walk-in (agent-buffy-aliveness, 2026-12-14)
+- **Night guard:** `parkCast` now refuses every move between **1 AM and 6 AM** town time
+  (`isNightSimMinute`). The beat text is written first by its producer, so an arc beat at 3 AM still
+  advances the stage, keeps its headline and stays ready to play; nobody is woken to stand at a venue.
+  The guard sits in the one producer primitive, so a director storyline beat inherits it too. The
+  window is a deliberate choice: 1 AM excludes a late-evening beat and 6 AM lets the town wake first.
+- **First live beat wins:** `assignBeatIntent` reads the row it is about to patch and skips a resident
+  who already carries an intent from a **different source** that has not expired
+  (`holdsLiveIntent`). A second storyline can no longer yank a body that is out on the first one. A
+  re-fire from the same source still refreshes its own window, and an expired window frees the row.
+  `parkCast` returns the rows it really wrote, so a blocked move is not counted.
+- **Walk-in:** `statusAt` opens an intent window with `WALK_IN_MINUTES = 15` of `walking` status toward
+  the venue, then the venue itself. The plan owns the origin; the beat never invents one. The walk
+  starts from the body's **real position on the beat minute**, not from a place name: the walking
+  status carries `walkFromSimMinute`, and `positionAt` asks the plan for its position at that minute.
+  So a beat that fires mid-leg starts where the body stands (no jump to the leg end), and a beat at a
+  venue the plan is already walking to keeps the rest of that walk (no snap to the door). A resident
+  the plan already has at the venue does not walk at all.
+- **Walk path:** straight line between the two coordinates (`legIndex: -1`); there is no routed leg
+  between a plan stop and a beat venue. The duration is a fixed 15 minutes whatever the distance, so
+  a far venue is walked faster than a real 4.5 km/h pace. The exit (beat end back to the plan) still
+  snaps; that is the next unit.
+- **Timing choice:** the walk starts on the beat minute, so the cast is co-located 15 minutes after
+  the beat airs and stands at the venue for the last 75 of the 90-minute window. Starting the walk
+  before the beat needs the beat to be known in advance (a scheduler change), not a read change.
+- **Gates:** `npx tsc --noEmit` 0 · `convex/geo/intent.test.ts` **25/25** (9 new: walk-in status and
+  body, mid-leg start at the body's own position, a plan already walking to the venue, no walk when
+  already there, other-source block + release, same-source refresh, 3 AM arc keeps its text with zero
+  intent writes, 1 AM vs 6 AM boundary) · `arc.test.ts` + `director.test.ts` + `living.test.ts` 27/27 ·
+  `bun test convex/geo/security.test.ts` 3/3.
+- **Headless live check:** `node scripts/intent-channel-check.mjs` now proves both halves on channel
+  541 at 6:49 PM: an intent that started 15 minutes ago puts Lily Hartley at the beat venue
+  (35.21083,-80.85675, activity = the beat title); an intent that started 5 minutes ago shows
+  `walking from 134 E. Park Ave, Apt 1A · Wilmore to Charlotte (Dilworth)` at 35.21462,-80.86236 with
+  **progress 0.333** (5/15 asserted, not only "somewhere between"), between the home start
+  35.21651,-80.86514 and the venue. PASS.
+- **Not verified:** the 3D/TV scene was not watched. The live check bundles the local code and asserts
+  the computed status, progress and body position; the rendered walk on screen and the on-foot look
+  are unconfirmed. Nothing was deployed and no schema change was made (the walk-in needs no new field).
+- **Commit scope:** this record is committed with the unit's own files and the walk-in hunks of
+  `geometry.ts`. The day-plan rewrite in `geometry.ts` and all other in-flight edits stay with their
+  owners. The gates ran on the shared working tree, not on the commit snapshot alone; `intent.test.ts`
+  also imports untracked siblings (`schedules`, `director`, `hubs.json`).

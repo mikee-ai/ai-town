@@ -32,7 +32,10 @@
 ## Town voice (speech bubbles + TTS)
 - The 3D stage draws each speaker's current line above their head. Live `geoChats` transcripts play line by line; nearby chatting pairs use short, coherent ambient exchanges, and a resident chatting alone reads as a phone call.
 - Preferred audio is `api.mikee.ai/voice` through the Convex HTTP action `POST /voice/tts`. The action reads `MIKEE_VOICE_API_KEY`, or `LLM_API_KEY` when that is unset. Browser speech is the fallback, so a missing key still speaks, just plainer.
+- Pairs are chosen by scene metres (`wx`/`wz`), not screen pixels, so zoom never changes who talks. Ambient lines prefer the pair's shared work (nurse, cook, teacher…) and often address each other by first name.
+- Voice playback lives in `src/geo/voice/useTownVoice.ts`; the handler that tests call lives in `convex/geo/voiceHandler.ts` (route wiring stays in `voiceHttp.ts`).
 - Set a dedicated key with `npx convex env set MIKEE_VOICE_API_KEY <key>`. Never put the voice key in a `VITE_` variable.
+- Optional hard gate: set the same random `MIKEE_VOICE_PROXY_SECRET` in the Convex env and the static server's env. `/voice/tts` then refuses direct calls to the public Convex URL; the static proxy adds the header. Set both or neither, or voice falls back to browser speech.
 
 ## Viewer URL params (QA)
 - `?mode=tv|multicam|guide|map`, `?ch=<1-1620>`, `?town=<slug>` — shareable navigation state (rewritten on every nav).

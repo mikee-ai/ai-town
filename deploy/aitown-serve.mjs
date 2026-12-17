@@ -19,6 +19,9 @@ const COMPRESSIBLE = new Set(['.html', '.js', '.mjs', '.css', '.json', '.svg']);
 const META_TTL_MS = 60_000;
 const MAX_ADMIN_BODY_BYTES = 2 * 1024 * 1024; // 2 MiB
 const MAX_VOICE_BODY_BYTES = 4 * 1024; // one short spoken line
+const VOICE_RATE_WINDOW_MS = 60_000;
+const VOICE_RATE_MAX_PER_IP = 20;
+const VOICE_RATE_MAX_ALL = 180;
 const DEFAULT_CANONICAL_ORIGIN = 'https://aitown.tv';
 const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
@@ -358,11 +361,35 @@ export function createAitownServer(options = {}) {
     await sendPayload(req, res, body, ext, cacheControl, status);
   }
 
+  // A second gate in front of Convex: per-caller and a shared ceiling, so one
+  // script cannot spend the voice key for the whole town.
+  const voiceHitsByIp = new Map();
+  let voiceHitsAll = [];
+  function voiceRateOk(ip, now = Date.now()) {
+    voiceHitsAll = voiceHitsAll.filter((at) => now - at < VOICE_RATE_WINDOW_MS);
+    const recent = (voiceHitsByIp.get(ip) ?? []).filter((at) => now - at < VOICE_RATE_WINDOW_MS);
+    if (recent.length >= VOICE_RATE_MAX_PER_IP || voiceHitsAll.length >= VOICE_RATE_MAX_ALL) {
+      voiceHitsByIp.set(ip, recent);
+      return false;
+    }
+    recent.push(now);
+    voiceHitsByIp.set(ip, recent);
+    voiceHitsAll.push(now);
+    if (voiceHitsByIp.size > 500) {
+      for (const [key, hits] of voiceHitsByIp) {
+        if (!hits.some((at) => now - at < VOICE_RATE_WINDOW_MS)) voiceHitsByIp.delete(key);
+      }
+    }
+    return true;
+  }
+
   function voiceCors(req) {
     const origin = String(req.headers.origin ?? '');
     const allowed =
       !origin ||
       origin === canonicalOrigin ||
+      origin === 'https://aitown.tv' ||
+      origin === 'https://www.aitown.tv' ||
       /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
     return {
       allowed,
@@ -438,12 +465,29 @@ export function createAitownServer(options = {}) {
       String(req.headers['x-forwarded-for'] ?? '').split(',')[0].trim() ||
       req.socket.remoteAddress ||
       'local';
+    if (!voiceRateOk(clientIp)) {
+      const msg = Buffer.from(JSON.stringify({ error: 'rate_limited' }));
+      res.writeHead(429, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'Retry-After': '60',
+        ...SECURITY_HEADERS,
+        ...cors.headers,
+        'Content-Length': msg.length,
+      });
+      res.end(msg);
+      return;
+    }
+
     const forwardHeaders = {
       'Content-Type': String(req.headers['content-type'] ?? 'application/json'),
       Accept: 'audio/mpeg',
       'x-forwarded-for': clientIp,
       'x-real-ip': clientIp,
     };
+    if (process.env.MIKEE_VOICE_PROXY_SECRET) {
+      forwardHeaders['x-aitown-proxy'] = process.env.MIKEE_VOICE_PROXY_SECRET;
+    }
     if (req.headers.origin) forwardHeaders.Origin = String(req.headers.origin);
 
     try {

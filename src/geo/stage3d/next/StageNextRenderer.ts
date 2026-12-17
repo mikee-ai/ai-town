@@ -3349,6 +3349,11 @@ export class StageNextRenderer {
           hovered: act.input.channelNumber > 0 && input.hoveredCh === act.input.channelNumber,
           showBubble: act.showBubble,
           sleeping: act.sleeping,
+          wx: headPos[0],
+          wz: headPos[2],
+          role: act.input.role,
+          archetype: act.input.archetype,
+          traits: act.input.traits,
         });
       }
     }

@@ -125,6 +125,8 @@ export type Resident = {
   currentGoal?: string;
   favoritePlaceId?: string;
   favoritePlaceName?: string;
+  /** A live arc/storyline beat: `statusAt` shows this resident at the beat venue. */
+  currentIntent?: unknown;
   householdNote?: string;
   contactEmail?: string;
   phone?: string;
@@ -198,6 +200,8 @@ export type NeighborLite = {
   homeName: string;
   homeLat: number;
   homeLng: number;
+  /** The same consequence field the star carries, so a beat moves the crowd too. */
+  currentIntent?: unknown;
 };
 
 export type ResidentStateDoc = {

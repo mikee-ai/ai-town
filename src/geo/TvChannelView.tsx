@@ -17,6 +17,7 @@ import TeaserCard from './TeaserCard';
 import Timeline from './Timeline';
 import { resolveCharacterStory } from './characterStories';
 import type { BubbleLine } from './stage3d/chatter';
+import { useTownVoice } from './voice/useTownVoice';
 import { saveViewerHandle, storedViewerHandle, viewerSessionId } from './episodeFallback';
 import ProfileCard from './ProfileCard';
 import { resolveSocialUrl } from './social';
@@ -316,7 +317,6 @@ export default function TvChannelView({
   const [nudgeBusy, setNudgeBusy] = useState(false);
   const [nudgeMsg, setNudgeMsg] = useState<string | null>(null);
 
-  const lastSpokenRef = useRef<string>('');
   const ambientRef = useRef<AmbientSoundEngine | null>(null);
   const handleLiveLine = useCallback((line: BubbleLine | null) => setLiveLine(line), []);
 
@@ -687,52 +687,24 @@ export default function TvChannelView({
   toggleAudioRef.current = toggleAudio;
 
   // Stage voice: SimsStage reports each line as it starts (a live transcript
-  // or an ambient exchange). The api.mikee.ai voice proxy is tried first;
+  // or an ambient exchange). The hook tries the api.mikee.ai voice proxy first;
   // browser speech covers a missing key or an offline voice service. Imported
   // on demand so the first paint stays light.
-  useEffect(() => {
-    if (!audioOn) return;
-    if (!liveLine) {
-      void import('./voice/tts').then(({ cancelTownVoice }) => cancelTownVoice());
-      return;
-    }
-    if (lastSpokenRef.current === liveLine.signature) return;
-    lastSpokenRef.current = liveLine.signature;
-    let cancelled = false;
-    void import('./voice/tts').then(({ speakTownLine }) => {
-      if (!cancelled) void speakTownLine({ text: liveLine.text, channelNumber: liveLine.channelNumber });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [audioOn, liveLine]);
-
-  // Map mode has no 3D stage: keep the selected channel audible with its last
-  // transcript line, then fall back to the resident's current thought.
-  useEffect(() => {
-    if (!audioOn || camMode === 'sims' || !resident) return;
+  const mapVoiceText = useMemo(() => {
+    if (!audioOn || camMode === 'sims' || !resident) return null;
     const latestChat = payload?.chats?.[0];
     const latestLine = latestChat?.transcript?.[latestChat.transcript.length - 1];
     const fresh = Boolean(latestChat && Date.now() - (latestChat.createdAt ?? 0) < 120_000);
-    const text = fresh && latestLine ? latestLine.text : vitals?.thought;
-    if (!text) return;
-    const channelNumber = resident.channelNumber;
-    const sig = `map:${channelNumber}:${text}`;
-    if (lastSpokenRef.current === sig) return;
-    lastSpokenRef.current = sig;
-    // No cleanup cancellation here: this effect re-runs on every query update,
-    // and an in-flight dynamic import must still reach the speaker.
-    void import('./voice/tts').then(({ speakTownLine }) => {
-      void speakTownLine({ text, channelNumber });
-    });
+    return (fresh && latestLine ? latestLine.text : vitals?.thought) ?? null;
   }, [audioOn, camMode, payload?.chats, resident, vitals?.thought]);
 
-  // A channel change must not speak the previous resident's last line. Keep
-  // the current line across an audio toggle so unmuting speaks right away.
-  useEffect(() => {
-    setLiveLine(null);
-    void import('./voice/tts').then(({ cancelTownVoice }) => cancelTownVoice());
-  }, [resident?.channelNumber]);
+  useTownVoice({
+    enabled: audioOn,
+    liveLine,
+    mapText: mapVoiceText,
+    channelNumber: resident?.channelNumber ?? null,
+    onChannelReset: () => setLiveLine(null),
+  });
 
   useEffect(() => {
     return () => {
@@ -741,7 +713,6 @@ export default function TvChannelView({
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         window.speechSynthesis.cancel();
       }
-      void import('./voice/tts').then(({ cancelTownVoice }) => cancelTownVoice());
     };
   }, []);
 

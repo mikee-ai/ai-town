@@ -255,6 +255,12 @@ export type ProjectedOverlayItem = {
   hovered: boolean;
   showBubble: boolean;
   sleeping: boolean;
+  /** Head position in scene metres; the bubble scheduler pairs by this. */
+  wx?: number;
+  wz?: number;
+  role?: string;
+  archetype?: string;
+  traits?: string[];
 };
 
 export type StagePerfReport = {
@@ -2435,6 +2441,11 @@ export class Stage3DRenderer {
             hovered: false,
             showBubble: false,
             sleeping: true,
+            wx: sc.sleepSpot.x,
+            wz: sc.sleepSpot.z,
+            role: ch.role,
+            archetype: ch.archetype,
+            traits: ch.traits,
           });
         }
         continue;
@@ -2680,9 +2691,17 @@ export class Stage3DRenderer {
             hovered: isHovered,
             showBubble: act.showBubble,
             sleeping: false,
+            wx: res.headPos[0],
+            wz: res.headPos[2],
+            role: ch.role,
+            archetype: ch.archetype,
+            traits: ch.traits,
           });
         }
-      } else if (act.showBubble) {
+      } else {
+        // Always report the star's head. The bubble scheduler learns that the
+        // star is on screen from this list; gating it on `showBubble` would
+        // deadlock the pairing that is supposed to set it.
         const pr = projectPoint3D(res.headPos, viewProj, this.lastCssW, this.lastCssH);
         if (pr.visible) {
           overlays.push({
@@ -2692,8 +2711,13 @@ export class Stage3DRenderer {
             channelNumber: ch.channelNumber,
             isMain: true,
             hovered: false,
-            showBubble: true,
+            showBubble: act.showBubble,
             sleeping: false,
+            wx: res.headPos[0],
+            wz: res.headPos[2],
+            role: ch.role,
+            archetype: ch.archetype,
+            traits: ch.traits,
           });
         }
       }

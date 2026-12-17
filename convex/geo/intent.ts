@@ -12,7 +12,7 @@
  */
 
 import { Doc } from '../_generated/dataModel';
-import { buildBeatIntent, type TownIntent } from './intentLogic';
+import { buildBeatIntent, holdsLiveIntent, isNightSimMinute, type TownIntent } from './intentLogic';
 
 type Db = {
   patch: (id: any, value: any) => Promise<any>;
@@ -33,13 +33,17 @@ export interface BeatIntentWrite {
 
 /**
  * Park one resident at the beat venue. Returns the row written, or null when
- * the beat has no venue (nothing is patched in that case).
+ * the beat has no venue or another source's live intent already holds the row
+ * (nothing is patched in either case).
  */
 export async function assignBeatIntent(
   ctx: { db: Db },
-  resident: Pick<Doc<'townsfolk'>, '_id' | 'hubSlug' | 'idx'>,
+  resident: Pick<Doc<'townsfolk'>, '_id'> & { currentIntent?: unknown },
   input: BeatIntentWrite,
 ): Promise<TownIntent | null> {
+  // First live beat wins. Another source's beat already has this person out, so
+  // this one leaves the row alone instead of yanking a body that is on screen.
+  if (holdsLiveIntent(resident.currentIntent, input.simMinute, input.sourceId)) return null;
   const intent = buildBeatIntent(input);
   if (!intent) return null;
   await ctx.db.patch(resident._id, { currentIntent: intent });
@@ -60,12 +64,17 @@ export interface CastParkInput {
 
 /**
  * The one producer primitive both beat paths use: park every cast member at the
- * venue. Returns how many rows were written, so a caller can report it.
+ * venue. Returns how many rows were really written, so a caller can report it;
+ * the town night and a held row both come back as zero.
  */
 export async function parkCast(
   ctx: { db: Db },
   input: CastParkInput,
 ): Promise<number> {
+  // Night guard: after 1 AM a line of story is not a reason to wake the town.
+  // The caller has already written the text (the town event or the arc stage);
+  // this only refuses the move, so the beat still airs and the cast stays in bed.
+  if (isNightSimMinute(input.simMinute)) return 0;
   if (!input.venue?.name) return 0;
   let written = 0;
   for (const person of input.cast) {

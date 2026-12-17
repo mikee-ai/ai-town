@@ -2,7 +2,35 @@ import { v } from 'convex/values';
 import { query } from '../_generated/server';
 import { stripMarkdownSecrets } from './characterComputersLogic';
 import { dayOf, minuteOfDay, statusAt } from './geometry';
-import { easternMinute } from './sim';
+import { isTownIntent } from './intentLogic';
+import { currentSimMinute, easternMinute } from './sim';
+
+/**
+ * The consequence field every public resident projection must carry.
+ * Each client view asks `statusAt` with a projected row, so a projection that
+ * drops `currentIntent` shows the day plan instead of the beat. Keep the field
+ * in this one helper and spread it into every projection. The keys are listed
+ * one by one on purpose: this is a public allowlist, so a key added to the
+ * stored object later cannot become public by being spread. A malformed row is
+ * dropped here, the same rule `statusAt` applies on read.
+ */
+export function consequenceFields(resident: { currentIntent?: unknown }) {
+  if (!isTownIntent(resident.currentIntent)) return { currentIntent: undefined };
+  const intent = resident.currentIntent;
+  return {
+    currentIntent: {
+      kind: intent.kind,
+      placeName: intent.placeName,
+      placeId: intent.placeId,
+      placeKind: intent.placeKind,
+      reason: intent.reason,
+      sourceId: intent.sourceId,
+      fromSimMinute: intent.fromSimMinute,
+      untilSimMinute: intent.untilSimMinute,
+      createdAt: intent.createdAt,
+    },
+  };
+}
 
 /**
  * Explicitly projects safe public resident fields and sanitizes `persona`:
@@ -46,9 +74,7 @@ export function sanitizePublicResident(resident: any, hubOrder: number) {
     currentGoal: resident.currentGoal,
     favoritePlaceId: resident.favoritePlaceId,
     favoritePlaceName: resident.favoritePlaceName,
-    // The consequence engine: a due beat parks this resident at its venue, and
-    // every view asks `statusAt` with this projection.
-    currentIntent: resident.currentIntent,
+    ...consequenceFields(resident),
     householdNote: resident.householdNote,
     website: resident.website,
     socials: resident.socials,
@@ -110,7 +136,7 @@ export const channelsChunk = query({
       archetype: r.archetype,
       showTitle: r.showTitle,
       favoritePlaceName: r.favoritePlaceName,
-      currentIntent: r.currentIntent,
+      ...consequenceFields(r),
       day: r.day,
       weekendDay: r.weekendDay,
     }));
@@ -214,6 +240,7 @@ export const channels = query({
         archetype: r.archetype,
         showTitle: r.showTitle,
         favoritePlaceName: r.favoritePlaceName,
+        ...consequenceFields(r),
         day: r.day,
         weekendDay: r.weekendDay,
       })),
@@ -381,6 +408,7 @@ export const watchChannel = query({
         homeName: r.homeName,
         homeLat: r.homeLat,
         homeLng: r.homeLng,
+        ...consequenceFields(r),
       })),
     };
   },
@@ -423,7 +451,7 @@ export const multiCam = query({
           avatar: resident.avatar,
           showTitle: resident.showTitle,
           currentGoal: resident.currentGoal,
-          currentIntent: resident.currentIntent,
+          ...consequenceFields(resident),
           homeName: resident.homeName,
           day: resident.day,
           weekendDay: resident.weekendDay,
@@ -620,7 +648,8 @@ export const channelShareMeta = query({
       .withIndex('hub', (q) => q.eq('hubSlug', hub.slug))
       .unique();
 
-    const simMin = args.minute ?? Math.floor(Date.now() / 60000);
+    // The share card must use the same town clock as the screen it previews.
+    const simMin = args.minute ?? (await currentSimMinute(ctx));
     const nowMin = minuteOfDay(simMin);
     const nowDay = dayOf(simMin);
     const st = statusAt(resident, nowMin, nowDay);

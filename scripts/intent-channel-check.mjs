@@ -7,7 +7,8 @@
  *
  * The check is read-only and needs no deployment, so it runs before the schema
  * or the cron changes reach production:
- *   1. read the channel payload (resident, hub, places) from the live query API,
+ *   1. read the channel payload (resident, hub, places) and the live town clock
+ *      from the query API, so the check runs at the minute the screen renders,
  *   2. take a real active storyline beat's venue as the intent,
  *   3. bundle the real `statusAt` / `positionAt` / `buildBeatIntent` code,
  *   4. render the before/after in headless Chrome and assert the DOM.
@@ -15,8 +16,8 @@
  * Usage:
  *   node scripts/intent-channel-check.mjs [--channel 541] [--url https://aitown.tv]
  *
- * Exit 0 only when the resident moved to the beat venue, the plan is different,
- * and the rendered body position changed.
+ * Exit 0 only when the resident walks toward the beat venue and then stands at
+ * it, the plan is a different place, and the rendered body position moves.
  */
 
 import { execFile } from 'node:child_process';
@@ -43,20 +44,23 @@ const CHROME =
   process.env.GOOGLE_CHROME ||
   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
-async function queryChannel() {
+async function query(path, args) {
   const response = await fetch(`${BASE_URL}/api/query`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({
-      path: 'geo/queries:watchChannel',
-      args: { channelNumber: CHANNEL },
-      format: 'json',
-    }),
+    body: JSON.stringify({ path, args, format: 'json' }),
   });
-  if (!response.ok) throw new Error(`query answered HTTP ${response.status}`);
+  if (!response.ok) throw new Error(`${path} answered HTTP ${response.status}`);
   const body = await response.json();
-  if (body.status !== 'success') throw new Error(`query failed: ${body.errorMessage ?? 'unknown'}`);
+  if (body.status !== 'success') throw new Error(`${path} failed: ${body.errorMessage ?? 'unknown'}`);
   return body.value;
+}
+
+/** The live town clock the screen renders with: anchored or paused wins over the wall clock. */
+async function queryClock() {
+  const clock = await query('geo/sim:clock', {});
+  if (!clock || !Number.isFinite(clock.minute)) throw new Error('the town clock has no minute');
+  return clock;
 }
 
 /** The venue the beat names, resolved against the hub's real places. */
@@ -75,28 +79,45 @@ function pickVenue(payload) {
 
 const entry = `
 import { statusAt, positionAt } from ${JSON.stringify(join(root, 'convex/geo/geometry.ts'))};
-import { buildBeatIntent } from ${JSON.stringify(join(root, 'convex/geo/intentLogic.ts'))};
+import { WALK_IN_MINUTES, buildBeatIntent } from ${JSON.stringify(join(root, 'convex/geo/intentLogic.ts'))};
 
 const data = window.__AITOWN__;
 const simMinute = data.simMinute;
 const minute = ((simMinute % 1440) + 1440) % 1440;
 const day = Math.floor(simMinute / 1440);
-const plan = statusAt(data.resident, minute, day);
-const intent = buildBeatIntent({
-  kind: 'storyline-beat',
-  placeName: data.venue.name,
-  placeId: data.venue.id,
-  placeKind: data.venue.kind,
-  reason: data.reason,
-  sourceId: 'storyline:headless-check',
-  simMinute: simMinute - 10,
-  now: Date.now(),
-});
-const moved = intent ? statusAt({ ...data.resident, currentIntent: intent }, minute, day) : plan;
-const planPos = positionAt(data.resident, data.hub, minute, day);
+// The plan baseline is the day plan, never the intent the live row may carry.
+const planAgent = { ...data.resident, currentIntent: undefined };
+const plan = statusAt(planAgent, minute, day);
+const planPos = positionAt(planAgent, data.hub, minute, day);
+const beat = (sourceId, startSimMinute) =>
+  buildBeatIntent({
+    kind: 'storyline-beat',
+    placeName: data.venue.name,
+    placeId: data.venue.id,
+    placeKind: data.venue.kind,
+    reason: data.reason,
+    sourceId,
+    simMinute: startSimMinute,
+    now: Date.now(),
+  });
+// An intent that started a full walk ago: the cast has arrived.
+const intent = beat('storyline:headless-check', simMinute - WALK_IN_MINUTES);
+const moved = intent ? statusAt({ ...planAgent, currentIntent: intent }, minute, day) : plan;
 const movedPos = intent
-  ? positionAt({ ...data.resident, currentIntent: intent }, data.hub, minute, day)
+  ? positionAt({ ...planAgent, currentIntent: intent }, data.hub, minute, day)
   : planPos;
+// An intent that started five minutes ago: the cast is on the street.
+const walkStart = simMinute - 5;
+const walkIntent = beat('storyline:headless-walk', walkStart);
+const walking = walkIntent
+  ? statusAt({ ...planAgent, currentIntent: walkIntent }, minute, day)
+  : plan;
+const walkingPos = walkIntent
+  ? positionAt({ ...planAgent, currentIntent: walkIntent }, data.hub, minute, day)
+  : planPos;
+const walkStartMinute = ((walkStart % 1440) + 1440) % 1440;
+const walkStartDay = Math.floor(walkStart / 1440);
+const walkStartPos = positionAt(planAgent, data.hub, walkStartMinute, walkStartDay);
 
 const cell = (id, value) => {
   const el = document.getElementById(id);
@@ -108,6 +129,7 @@ cell('resident', data.resident.name);
 cell('channel', data.channel);
 cell('venue', data.venue.name);
 cell('reason', data.reason);
+cell('town-clock', data.clockLabel);
 cell('town-minute', \`\${day}:\${String(Math.floor(minute / 60)).padStart(2, '0')}:\${String(minute % 60).padStart(2, '0')}\`);
 cell('plan-place', plan.state === 'at' ? plan.placeName : plan.state === 'walking' ? 'walking to ' + plan.toName : 'home');
 cell('moved-place', moved.state === 'at' ? moved.placeName : moved.state);
@@ -115,6 +137,10 @@ cell('moved-activity', moved.state === 'at' ? (moved.activity ?? '') : '');
 cell('plan-pos', \`\${round(planPos.lat)},\${round(planPos.lng)}\`);
 cell('moved-pos', \`\${round(movedPos.lat)},\${round(movedPos.lng)}\`);
 cell('venue-pos', \`\${round(data.venue.lat)},\${round(data.venue.lng)}\`);
+cell('walk-place', walking.state === 'walking' ? \`walking from \${walking.fromName} to \${walking.toName}\` : walking.state);
+cell('walk-progress', walking.state === 'walking' ? Number(walking.progress).toFixed(3) : '');
+cell('walk-start-pos', \`\${round(walkStartPos.lat)},\${round(walkStartPos.lng)}\`);
+cell('walk-pos', \`\${round(walkingPos.lat)},\${round(walkingPos.lng)}\`);
 document.title = 'intent-check-ready';
 `;
 
@@ -126,6 +152,7 @@ function html(bundle, data) {
   <dl>
     <dt>channel</dt><dd id="channel"></dd>
     <dt>resident</dt><dd id="resident"></dd>
+    <dt>town clock</dt><dd id="town-clock"></dd>
     <dt>town minute</dt><dd id="town-minute"></dd>
     <dt>beat venue</dt><dd id="venue"></dd>
     <dt>beat activity</dt><dd id="reason"></dd>
@@ -135,6 +162,10 @@ function html(bundle, data) {
     <dt>plan position</dt><dd id="plan-pos"></dd>
     <dt>position with intent</dt><dd id="moved-pos"></dd>
     <dt>venue position</dt><dd id="venue-pos"></dd>
+    <dt>walk-in status</dt><dd id="walk-place"></dd>
+    <dt>walk-in progress</dt><dd id="walk-progress"></dd>
+    <dt>walk-in start position</dt><dd id="walk-start-pos"></dd>
+    <dt>walk-in position</dt><dd id="walk-pos"></dd>
   </dl>
   <script>window.__AITOWN__ = ${JSON.stringify(data)};</script>
   <script>${bundle}</script>
@@ -156,12 +187,13 @@ function textBetween(dom, id) {
 async function main() {
   if (!existsSync(CHROME)) throw new Error(`Chrome not found at ${CHROME}`);
 
-  const payload = await queryChannel();
+  const [payload, clock] = await Promise.all([query('geo/queries:watchChannel', { channelNumber: CHANNEL }), queryClock()]);
   if (!payload?.resident || !payload?.hub) throw new Error('channel payload has no resident or hub');
   const venue = pickVenue(payload);
   if (!venue?.place) throw new Error('no real hub place available for the intent');
 
-  const simMinute = Math.floor(Date.now() / 60_000);
+  // The same minute the live screen renders, so the check proves the live channel.
+  const simMinute = Math.floor(clock.minute);
   const reason = venue.beat
     ? venue.beat.title
     : `Heading to ${venue.place.name} for the afternoon`;
@@ -170,9 +202,9 @@ async function main() {
     resident: payload.resident,
     hub: payload.hub,
     simMinute,
+    clockLabel: clock.label ?? '',
     venue: venue.place,
     reason,
-    beat: venue.beat ? { title: venue.beat.title, placeName: venue.beat.placeName } : null,
   };
 
   const bundled = await esbuild.build({
@@ -225,6 +257,10 @@ async function main() {
     planPos: textBetween(dom, 'plan-pos'),
     movedPos: textBetween(dom, 'moved-pos'),
     venuePos: textBetween(dom, 'venue-pos'),
+    walkPlace: textBetween(dom, 'walk-place'),
+    walkProgress: textBetween(dom, 'walk-progress'),
+    walkStartPos: textBetween(dom, 'walk-start-pos'),
+    walkPos: textBetween(dom, 'walk-pos'),
   };
 
   const failures = [];
@@ -238,17 +274,52 @@ async function main() {
   }
   if (!observed.movedActivity) failures.push('the beat activity did not reach the status');
   if (observed.movedPos === observed.planPos) failures.push('the rendered position did not move');
+  // The name is not enough: the body must render at the venue's own coordinates.
+  const [movedLat, movedLng] = observed.movedPos.split(',').map(Number);
+  const [venueLat, venueLng] = observed.venuePos.split(',').map(Number);
+  if (!Number.isFinite(movedLat) || !Number.isFinite(movedLng)) {
+    failures.push(`the moved position is not a coordinate pair: ${observed.movedPos || '(none)'}`);
+  } else if (Math.abs(movedLat - venueLat) > 0.001 || Math.abs(movedLng - venueLng) > 0.001) {
+    failures.push(`the body moved to ${observed.movedPos}, not the venue at ${observed.venuePos}`);
+  }
+  // The walk-in: five minutes in, the body is between the plan and the venue.
+  if (!observed.walkPlace.startsWith('walking from')) {
+    failures.push(`the walk-in is not a walk: ${observed.walkPlace || '(none)'}`);
+  }
+  if (!observed.walkPlace.includes(data.venue.name)) {
+    failures.push(`the walk-in does not head for ${data.venue.name}: ${observed.walkPlace || '(none)'}`);
+  }
+  // Five minutes into a fifteen-minute walk is one third of the way.
+  const progress = Number(observed.walkProgress);
+  if (!Number.isFinite(progress) || Math.abs(progress - 1 / 3) > 0.01) {
+    failures.push(`the walk progress ${observed.walkProgress || '(none)'} is not 5/15`);
+  }
+  const [walkLat, walkLng] = observed.walkPos.split(',').map(Number);
+  const [walkStartLat, walkStartLng] = observed.walkStartPos.split(',').map(Number);
+  if (![walkLat, walkLng, walkStartLat, walkStartLng].every(Number.isFinite)) {
+    failures.push(`the walk-in positions are not coordinate pairs: ${observed.walkStartPos} -> ${observed.walkPos}`);
+  } else {
+    if (Math.hypot(walkLat - walkStartLat, walkLng - walkStartLng) <= 0.00001) {
+      failures.push(`the walk-in starts at the venue already: ${observed.walkPos}`);
+    }
+    if (Math.hypot(walkLat - venueLat, walkLng - venueLng) <= 0.00001) {
+      failures.push(`the walk-in has already arrived: ${observed.walkPos}`);
+    }
+  }
 
   console.log(`channel ${observed.channel} — ${observed.resident}`);
+  console.log(`town clock: ${data.clockLabel} (minute ${simMinute})`);
   console.log(`beat venue: ${observed.venue} (${observed.venuePos})`);
   console.log(`plan place: ${observed.planPlace} at ${observed.planPos}`);
   console.log(`with intent: ${observed.movedPlace} at ${observed.movedPos}`);
   console.log(`activity: ${observed.movedActivity}`);
+  console.log(`walk-in (5 min in): ${observed.walkPlace} at ${observed.walkPos} (progress ${observed.walkProgress})`);
+  console.log(`walk-in started at ${observed.walkStartPos}`);
   if (failures.length) {
     console.error(`FAIL: ${failures.join('; ')}`);
     process.exit(1);
   }
-  console.log('PASS: the beat moves the resident to its venue');
+  console.log('PASS: the cast walks toward the beat venue and arrives at it');
 }
 
 main().catch((error) => {

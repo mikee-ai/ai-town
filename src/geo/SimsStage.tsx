@@ -212,6 +212,17 @@ function wrapBubbleLines(ctx: CanvasRenderingContext2D, text: string, maxWidth: 
   return lines;
 }
 
+/** Box already occupied by a drawn bubble, in CSS pixels. */
+type BubbleBox = { x: number; y: number; w: number; h: number };
+
+/** The GPS card is a DOM layer over the right edge of the stage canvas. */
+const HUD_GPS_RESERVE_PX = 200;
+const HUD_GPS_MIN_CANVAS_PX = 900;
+
+function hudSafeRight(W: number): number {
+  return W >= HUD_GPS_MIN_CANVAS_PX ? HUD_GPS_RESERVE_PX : 8;
+}
+
 /** A readable two-line conversation bubble anchored above the speaker's head. */
 function drawSpeechBubble(
   ctx: CanvasRenderingContext2D,
@@ -219,6 +230,7 @@ function drawSpeechBubble(
   y: number,
   bubble: BubbleLine,
   W: number,
+  placed: BubbleBox[] = [],
 ) {
   const maxTextW = W < 420 ? 126 : 164;
   ctx.save();
@@ -230,8 +242,27 @@ function drawSpeechBubble(
   const label = bubble.speaker.split(' ')[0].toUpperCase();
   const width = Math.ceil(Math.max(bodyW, ctx.measureText(label).width) + 16);
   const height = 27 + lines.length * 13;
-  const bx = Math.max(4, Math.min(W - width - 4, x - width / 2));
-  const by = Math.max(4, y - 30 - height);
+  // Keep the whole bubble left of the GPS card, so the line never hides under it.
+  const bx = Math.max(4, Math.min(W - hudSafeRight(W) - width - 4, x - width / 2));
+  let by = Math.max(4, y - 30 - height);
+
+  // Pairs standing close produce bubbles on top of each other. Lift the newer
+  // one until it clears, so both lines stay readable.
+  for (let guard = 0; guard < 4; guard++) {
+    const hit = placed.find(
+      (box) =>
+        bx < box.x + box.w + 4 &&
+        bx + width + 4 > box.x &&
+        by < box.y + box.h + 4 &&
+        by + height + 4 > box.y,
+    );
+    if (!hit) break;
+    const lifted = hit.y - height - 6;
+    if (lifted < 4) break;
+    by = lifted;
+  }
+  placed.push({ x: bx, y: by, w: width, h: height });
+
   const alpha = 0.15 + 0.85 * Math.min(1, Math.max(0, bubble.sinceMs) / 200);
 
   ctx.globalAlpha = alpha;
@@ -270,6 +301,9 @@ function drawProjectedHud(
   bubbles: Map<number, BubbleLine> = new Map(),
 ) {
   ctx.clearRect(0, 0, W, H);
+  // Speech draws after the nameplates, so a bubble is never hidden by another
+  // resident's pill or typing dots.
+  const speech: { it: ProjectedOverlayItem; bubble: BubbleLine }[] = [];
   for (let i = 0; i < items.length; i++) {
     const it = items[i];
 
@@ -291,7 +325,7 @@ function drawProjectedHud(
     // the pair has nothing to say yet.
     const bubble = bubbles.get(it.channelNumber);
     if (bubble && W >= 300) {
-      drawSpeechBubble(ctx, it.x, it.y, bubble, W);
+      speech.push({ it, bubble });
     } else if (it.showBubble && W >= 340) {
       ctx.save();
       ctx.translate(it.x + 20, it.y - 34);
@@ -339,6 +373,9 @@ function drawProjectedHud(
       ctx.restore();
     }
   }
+
+  const placed: BubbleBox[] = [];
+  for (const { it, bubble } of speech) drawSpeechBubble(ctx, it.x, it.y, bubble, W, placed);
 }
 
 export default function SimsStage({
@@ -941,6 +978,11 @@ export default function SimsStage({
             isMain: o.isMain,
             showBubble: o.showBubble,
             sleeping: o.sleeping,
+            wx: o.wx,
+            wz: o.wz,
+            role: o.role,
+            archetype: o.archetype,
+            traits: o.traits,
           })),
           chat: chatNow,
           chatStartedAtMs,
@@ -1035,6 +1077,11 @@ export default function SimsStage({
             isMain: o.isMain,
             showBubble: o.showBubble,
             sleeping: o.sleeping,
+            wx: o.wx,
+            wz: o.wz,
+            role: o.role,
+            archetype: o.archetype,
+            traits: o.traits,
           })),
           chat: chatNow,
           chatStartedAtMs,

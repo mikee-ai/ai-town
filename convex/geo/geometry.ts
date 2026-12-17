@@ -1,6 +1,6 @@
 import type { Doc } from '../_generated/dataModel';
 import { nightActivityFor } from './dayPlan';
-import { activeIntent, intentStatus } from './intentLogic';
+import { activeIntent, intentStatus, intentWalkIn, type TownIntent } from './intentLogic';
 import { facetsFor, hashUnit, shapeFor } from './lifeShapes';
 
 export type DayStop = Doc<'townsfolk'>['day'][number];
@@ -309,6 +309,12 @@ export type AgentStatus =
       progress: number;
       etaMinutes: number;
       distanceM: number;
+      /**
+       * Set on the walk-in to a beat venue: the beat's town minute. `positionAt`
+       * starts the walk from where the plan really put the body then, so a beat
+       * that fires mid-leg does not snap the walk to the end of that leg.
+       */
+      walkFromSimMinute?: number;
     }
   | {
       state: 'home';
@@ -317,6 +323,52 @@ export type AgentStatus =
       until?: number;
       activity?: string;
     };
+
+/**
+ * The walk-in: on the opening minutes of an intent the resident is on the
+ * street, not at the door. The day plan still owns where the walk starts, so a
+ * beat never invents an origin. Returns null when the plan already has them at
+ * the venue; then the intent status stands for the whole window.
+ */
+function walkInStatus(
+  agent: Pick<Doc<'townsfolk'>, 'day' | 'homeName'> & {
+    idx?: number;
+    weekendDay?: Doc<'townsfolk'>['day'];
+    workplace?: string;
+    currentIntent?: unknown;
+  },
+  intent: TownIntent,
+  walk: { progress: number; arrivalSimMinute: number },
+): AgentStatus | null {
+  const startMinute = intent.fromSimMinute % MINUTES_PER_DAY;
+  const startDay = Math.floor(intent.fromSimMinute / MINUTES_PER_DAY);
+  // The plan, not the beat, says where this body starts the walk.
+  const origin = statusAt({ ...agent, currentIntent: undefined }, startMinute, startDay);
+  // A plan that is already on the street keeps its own leg as the label; the
+  // body itself starts from its real point on that leg (see `positionAt`).
+  const fromName = origin.state === 'walking' ? origin.fromName : origin.placeName;
+  const fromPlaceId =
+    origin.state === 'walking' ? origin.fromPlaceId : origin.state === 'at' ? origin.placeId : 'home';
+  const toPlaceId = intent.placeId ?? `intent:${intent.sourceId}`;
+  // Two equal ends are not a walk; the `at` status is the honest answer.
+  if (fromPlaceId === toPlaceId || fromName === intent.placeName) return null;
+  const span = Math.max(1, walk.arrivalSimMinute - intent.fromSimMinute);
+  return {
+    state: 'walking',
+    fromName,
+    toName: intent.placeName,
+    fromPlaceId,
+    toPlaceId,
+    // No routed leg exists between a plan stop and a beat venue; `positionAt`
+    // interpolates from the body's beat-minute position to the venue.
+    legIndex: -1,
+    reverse: false,
+    progress: walk.progress,
+    etaMinutes: Math.max(0, Math.round(span * (1 - walk.progress))),
+    distanceM: 0,
+    walkFromSimMinute: intent.fromSimMinute,
+  };
+}
 
 /** Where a resident is at a given minute of the town day. */
 export function statusAt(
@@ -331,10 +383,15 @@ export function statusAt(
   dayNumber = 0,
 ): AgentStatus {
   // The consequence engine runs before the plan: a beat that is due has already
-  // put this resident at its venue. The window is absolute town minutes, so it
-  // is checked against the unshifted day clock, not the resident's shifted one.
+  // changed this resident's day. The window is absolute town minutes, so it is
+  // checked against the unshifted day clock, not the resident's shifted one.
   const intent = activeIntent(agent.currentIntent, minute, dayNumber);
-  if (intent) return intentStatus(intent, dayNumber);
+  if (intent) {
+    // The window opens with the walk to the venue, not with a body at the door.
+    const walk = intentWalkIn(intent, minute, dayNumber);
+    const walked = walk ? walkInStatus(agent, intent, walk) : null;
+    return walked ?? intentStatus(intent, dayNumber);
+  }
 
   const shift = dayShift(agent.idx ?? 0, dayNumber);
   const shifted = (((minute - shift) % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY;
@@ -490,6 +547,22 @@ export function positionAt(
       lng: pt.lng + sp.dLng,
       placeName: status.placeName,
       walking: false,
+    };
+  }
+
+  // The walk-in to a beat venue starts where the body really was on the beat
+  // minute, so a beat that fires mid-leg does not snap the walk to the leg end.
+  if (status.walkFromSimMinute !== undefined) {
+    const fromMinute = ((status.walkFromSimMinute % MINUTES_PER_DAY) + MINUTES_PER_DAY) % MINUTES_PER_DAY;
+    const fromDay = Math.floor(status.walkFromSimMinute / MINUTES_PER_DAY);
+    const fromPos = positionAt({ ...agent, currentIntent: undefined }, hub, fromMinute, fromDay);
+    const toPos = resolvePlaceCoords(status.toPlaceId, status.toName, agent, hub);
+    const t = Math.min(1, Math.max(0, status.progress));
+    return {
+      lat: fromPos.lat + (toPos.lat - fromPos.lat) * t,
+      lng: fromPos.lng + (toPos.lng - fromPos.lng) * t,
+      placeName: status.toName,
+      walking: true,
     };
   }
 
